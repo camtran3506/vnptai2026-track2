@@ -12,7 +12,10 @@ from typing import Any
 MAX_REASONING_LOG_CHARS = 8_000
 MAX_TOOL_ARGS_LOG_CHARS = 4_000
 MAX_TOOL_RESULT_LOG_CHARS = 4_000
-OLD_TOOL_RESULT_COMPACT_CHARS = 600
+OLD_TOOL_RESULT_COMPACT_CHARS = 800
+ROLLING_TOOL_RESULT_THRESHOLD = 4_000
+ROLLING_TOOL_RESULT_KEEP_CHARS = 2_000
+DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 32_000
 
 
 def _now_iso() -> str:
@@ -27,30 +30,43 @@ def _cap_text(value: str | None, limit: int) -> str | None:
     return value[:limit] + f"\n... [truncated {len(value) - limit} chars]"
 
 
-def _sanitize_for_log(value: Any) -> Any:
-    """Ensure base64 image data URIs never enter trajectory.json."""
+def _sanitize_for_log(value: Any, secrets: tuple[str, ...] = ()) -> Any:
+    """Ensure base64 image data URIs and API secrets never enter trajectory.json."""
     if isinstance(value, str):
         if value.startswith("data:image/") and ";base64," in value:
             return "[image_data_uri omitted]"
-        return value
+        out = value
+        for secret in secrets:
+            if secret and secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        return out
     if isinstance(value, list):
-        return [_sanitize_for_log(item) for item in value]
+        return [_sanitize_for_log(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {k: _sanitize_for_log(v) for k, v in value.items()}
+        return {k: _sanitize_for_log(v, secrets) for k, v in value.items()}
     return value
 
 
 class TrajectoryLogger:
     """Atomically writes lean per-step trajectory.json into self.logs_dir."""
 
-    def __init__(self, logs_dir: Path, metadata: dict[str, Any]) -> None:
+    def __init__(
+        self,
+        logs_dir: Path,
+        metadata: dict[str, Any],
+        secrets: list[str] | None = None,
+    ) -> None:
         self._logs_dir = Path(logs_dir)
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         self._path = self._logs_dir / "trajectory.json"
+        self._secrets: tuple[str, ...] = tuple(
+            dict.fromkeys(s for s in (secrets or []) if isinstance(s, str) and len(s) >= 4)
+        )
         now = _now_iso()
+        clean_meta = _sanitize_for_log(metadata, self._secrets)
         self._data: dict[str, Any] = {
             "metadata": {
-                **metadata,
+                **clean_meta,
                 "started_at": now,
                 "updated_at": now,
             },
@@ -68,6 +84,10 @@ class TrajectoryLogger:
     @property
     def path(self) -> Path:
         return self._path
+
+    @property
+    def totals(self) -> dict[str, int]:
+        return dict(self._data["totals"])
 
     def record_llm_step(
         self,
@@ -89,11 +109,12 @@ class TrajectoryLogger:
         sanitized_calls = []
         for call in tool_calls or []:
             fn = call.get("function") or {}
+            args_clean = _sanitize_for_log(fn.get("arguments"), self._secrets)
             sanitized_calls.append(
                 {
                     "id": call.get("id"),
                     "name": fn.get("name"),
-                    "arguments": _cap_text(fn.get("arguments"), MAX_TOOL_ARGS_LOG_CHARS),
+                    "arguments": _cap_text(args_clean, MAX_TOOL_ARGS_LOG_CHARS),
                 }
             )
 
@@ -109,8 +130,11 @@ class TrajectoryLogger:
                     "completion_tokens": comp_t,
                     "total_tokens": total_t,
                 },
-                "content": _sanitize_for_log(content),
-                "reasoning_content": _cap_text(reasoning_content, MAX_REASONING_LOG_CHARS),
+                "content": _sanitize_for_log(content, self._secrets),
+                "reasoning_content": _cap_text(
+                    _sanitize_for_log(reasoning_content, self._secrets),
+                    MAX_REASONING_LOG_CHARS,
+                ),
                 "tool_calls": sanitized_calls,
                 "tool_results": [],
             }
@@ -132,7 +156,10 @@ class TrajectoryLogger:
             {
                 "tool_call_id": r.get("tool_call_id"),
                 "name": r.get("name"),
-                "output": _cap_text(_sanitize_for_log(r.get("output")), MAX_TOOL_RESULT_LOG_CHARS),
+                "output": _cap_text(
+                    _sanitize_for_log(r.get("output"), self._secrets),
+                    MAX_TOOL_RESULT_LOG_CHARS,
+                ),
                 "has_image": bool(r.get("has_image")),
                 "is_error": bool(r.get("is_error")),
             }
@@ -141,17 +168,30 @@ class TrajectoryLogger:
         self._data["metadata"]["updated_at"] = _now_iso()
         self._flush()
 
-    def record_error(self, *, step: int, model: str, error_type: str, message: str) -> None:
-        self._data["steps"].append(
-            {
-                "step": step,
-                "timestamp": _now_iso(),
-                "model": model,
-                "response_id": None,
-                "error_type": error_type,
-                "error_message": _cap_text(message, 2000),
-            }
-        )
+    def record_error(
+        self,
+        *,
+        step: int,
+        model: str,
+        error_type: str,
+        message: str,
+        status_code: int | None = None,
+        error_code: str | None = None,
+        response_id: str | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "step": step,
+            "timestamp": _now_iso(),
+            "model": model,
+            "response_id": response_id,
+            "error_type": error_type,
+            "error_message": _cap_text(_sanitize_for_log(message, self._secrets), 2000),
+        }
+        if status_code is not None:
+            entry["status_code"] = status_code
+        if error_code is not None:
+            entry["error_code"] = _sanitize_for_log(error_code, self._secrets)
+        self._data["steps"].append(entry)
         self._data["metadata"]["updated_at"] = _now_iso()
         self._flush()
 
@@ -193,6 +233,15 @@ def _estimate_chars(messages: list[dict[str, Any]]) -> int:
     return total
 
 
+def _is_multimodal_user_message(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    return isinstance(content, list) and any(
+        isinstance(part, dict) and part.get("type") == "image_url" for part in content
+    )
+
+
 def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group messages after [system, user] into atomic turn units.
 
@@ -213,6 +262,10 @@ def _group_turns(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
                 i += 1
             # Keep any trailing tool messages just in case
             while i < n and messages[i].get("role") == "tool":
+                group.append(messages[i])
+                i += 1
+            # Keep immediately following multimodal user follow-up images attached to this turn.
+            while i < n and _is_multimodal_user_message(messages[i]):
                 group.append(messages[i])
                 i += 1
             groups.append(group)
@@ -239,12 +292,46 @@ def _strip_images_in_message(msg: dict[str, Any]) -> bool:
     return changed
 
 
-def _truncate_tool_message(msg: dict[str, Any], limit: int = OLD_TOOL_RESULT_COMPACT_CHARS) -> bool:
+def estimate_messages_tokens(
+    messages: list[dict[str, Any]],
+    last_prompt_tokens: int = 0,
+) -> int:
+    """Estimate prompt token count conservatively for Vietnamese/JSON messages."""
+    est_chars = _estimate_chars(messages)
+    if est_chars <= 0:
+        return 0
+    if last_prompt_tokens > 0:
+        observed_cpt = max(1.0, min(4.0, est_chars / float(last_prompt_tokens)))
+    else:
+        observed_cpt = 2.5
+    return int(est_chars / observed_cpt)
+
+
+def _truncate_text_head_tail(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 80:
+        return text[:limit] + f"\n... [compacted {len(text) - limit} chars]"
+    head = int((limit - 45) * 0.6)
+    tail = max(20, (limit - 45) - head)
+    omitted = len(text) - (head + tail)
+    if omitted <= 0:
+        return text
+    return f"{text[:head]}\n... [compacted {omitted} chars] ...\n{text[-tail:]}"
+
+
+def _truncate_tool_message(
+    msg: dict[str, Any],
+    limit: int = OLD_TOOL_RESULT_COMPACT_CHARS,
+    *,
+    min_len_to_compact: int | None = None,
+) -> bool:
     if msg.get("role") != "tool":
         return False
+    threshold = limit if min_len_to_compact is None else max(limit, min_len_to_compact)
     content = msg.get("content")
-    if isinstance(content, str) and len(content) > limit:
-        msg["content"] = content[:limit] + f"\n... [compacted {len(content) - limit} chars]"
+    if isinstance(content, str) and len(content) > threshold:
+        msg["content"] = _truncate_text_head_tail(content, limit)
         return True
     if isinstance(content, list):
         changed = False
@@ -252,8 +339,8 @@ def _truncate_tool_message(msg: dict[str, Any], limit: int = OLD_TOOL_RESULT_COM
         for part in content:
             if isinstance(part, dict) and part.get("type") == "text":
                 txt = part.get("text") or ""
-                if len(txt) > limit:
-                    new_parts.append({"type": "text", "text": txt[:limit] + f"\n... [compacted {len(txt) - limit} chars]"})
+                if len(txt) > threshold:
+                    new_parts.append({"type": "text", "text": _truncate_text_head_tail(txt, limit)})
                     changed = True
                 else:
                     new_parts.append(part)
@@ -272,22 +359,26 @@ def compact_messages(
     *,
     force: bool = False,
     keep_recent_groups: int = 4,
+    reserve_output_tokens: int = 4096,
+    soft_token_limit: int | None = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Compact conversation history before hitting the model's context limit.
+    """Compact conversation history with rolling observation masking and token ceilings.
+
+    Tier 1 (always runs when len(groups) > 1):
+    - Strips images from all turn groups except the latest 1 group.
+    - Trims older (> keep_recent_groups) oversized tool outputs (> 4,000 chars) down to
+      2,000 chars using head+tail truncation so full policy PDFs/rules stay intact.
+
+    Tier 2 (runs when force=True or above soft/hard token ceiling):
+    - Compacts older tool outputs down to 500 chars.
+    - Drops oldest complete atomic turn groups to stay within budget.
+    - Applies last-resort truncation if still oversized or force=True made no change.
 
     Guarantees:
     - Always preserves messages[0] (system) and messages[1] (task instruction).
     - Never splits an assistant tool_calls message from its matching tool messages.
-    - Returns (new_messages, did_compact).
     """
     if len(messages) <= 2:
-        return messages, False
-
-    est_chars = _estimate_chars(messages)
-    token_trigger = int(context_limit * 0.72)
-    char_trigger = int(context_limit * 2.5)
-    should_compact = force or last_prompt_tokens >= token_trigger or est_chars >= char_trigger
-    if not should_compact:
         return messages, False
 
     header = copy.deepcopy(messages[:2])
@@ -296,37 +387,92 @@ def compact_messages(
         return messages, False
 
     changed = False
-    cutoff = max(0, len(groups) - keep_recent_groups)
 
-    # Pass 1: strip images and shorten tool outputs in older groups.
-    for g in groups[:cutoff]:
-        for msg in g:
-            if _strip_images_in_message(msg):
-                changed = True
-            if _truncate_tool_message(msg):
-                changed = True
-
-    # Also drop images from even earlier recent groups if forced or still huge.
-    rebuilt = header + [m for g in groups for m in g]
-    if force or _estimate_chars(rebuilt) >= int(context_limit * 2.2):
-        # Leave at most the latest 1 group with images intact when forcing.
-        img_cutoff = max(0, len(groups) - (1 if force else 2))
-        for g in groups[:img_cutoff]:
+    # Tier 1: Rolling observation masking (always keeps prompt lean for TPM scoring).
+    if len(groups) > 1:
+        for g in groups[:-1]:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
 
+    rolling_cutoff = max(0, len(groups) - max(1, keep_recent_groups))
+    for g in groups[:rolling_cutoff]:
+        for msg in g:
+            if _truncate_tool_message(
+                msg,
+                limit=ROLLING_TOOL_RESULT_KEEP_CHARS,
+                min_len_to_compact=ROLLING_TOOL_RESULT_THRESHOLD,
+            ):
+                changed = True
+
+    # Compute current token pressure using original message sizes vs last_prompt_tokens.
+    effective_limit = max(4096, context_limit - max(0, reserve_output_tokens))
+    orig_chars = _estimate_chars(messages)
+    if last_prompt_tokens > 0 and orig_chars > 0:
+        observed_cpt = max(1.0, min(4.0, orig_chars / float(last_prompt_tokens)))
+    else:
+        observed_cpt = 2.5
+
+    def _rebuild(with_note: bool = False) -> list[dict[str, Any]]:
+        prefix = header + ([note] if with_note else [])
+        return prefix + [m for g in groups for m in g]
+
+    note = {"role": "user", "content": "[Earlier turns compacted to fit context window]"}
+    tier1_rebuilt = _rebuild(with_note=False)
+    tier1_tokens = int(_estimate_chars(tier1_rebuilt) / observed_cpt)
+
+    if soft_token_limit is not None and soft_token_limit > 0:
+        soft_limit = min(int(soft_token_limit), int(effective_limit * 0.65))
+    else:
+        soft_limit = int(effective_limit * 0.72)
+
+    need_tier2 = force or last_prompt_tokens >= soft_limit or tier1_tokens >= soft_limit
+    if not need_tier2:
+        if not changed:
+            return messages, False
+        return tier1_rebuilt, True
+
+    # Tier 2: Aggressive compaction under soft/hard token ceiling.
+    target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
+    target_chars = int(target_tokens * observed_cpt)
+
+    # Pass 1: truncate tool outputs in groups older than the latest 2 groups.
+    tier2_cutoff = max(0, len(groups) - 2)
+    for g in groups[:tier2_cutoff]:
+        for msg in g:
+            if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
+                changed = True
+
     # Pass 2: drop oldest complete turn groups while keeping recent groups intact.
-    rebuilt = header + [m for g in groups for m in g]
-    target_chars = int(context_limit * 1.8) if force else int(context_limit * 2.2)
+    rebuilt = _rebuild(with_note=False)
     dropped = 0
     min_keep = 1 if force else min(2, len(groups))
-    while len(groups) > min_keep and (force and dropped == 0 or _estimate_chars(rebuilt) > target_chars):
+    while len(groups) > min_keep and ((force and dropped == 0) or _estimate_chars(rebuilt) > target_chars):
         groups.pop(0)
         dropped += 1
         changed = True
-        note = {"role": "user", "content": "[Earlier turns compacted to fit context window]"}
-        rebuilt = header + [note] + [m for g in groups for m in g]
+        rebuilt = _rebuild(with_note=True)
+
+    # Pass 3: last resort when still over target or force=True made no change yet.
+    rebuilt = _rebuild(with_note=(dropped > 0))
+    if _estimate_chars(rebuilt) > target_chars or (force and not changed):
+        for g in groups:
+            for msg in g:
+                if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
+                    changed = True
+        rebuilt = _rebuild(with_note=(dropped > 0))
+    if _estimate_chars(rebuilt) > target_chars or (force and not changed):
+        for g in groups:
+            for msg in g:
+                if _strip_images_in_message(msg):
+                    changed = True
+        rebuilt = _rebuild(with_note=(dropped > 0))
+    if _estimate_chars(rebuilt) > target_chars or (force and not changed):
+        for g in groups:
+            for msg in g:
+                if _truncate_tool_message(msg, limit=300):
+                    changed = True
+        rebuilt = _rebuild(with_note=(dropped > 0))
 
     if not changed:
         return messages, False

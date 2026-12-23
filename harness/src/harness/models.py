@@ -96,6 +96,61 @@ def normalize_reasoning(reasoning: str | None) -> str:
     return str(reasoning).strip().lower()
 
 
+def get_fallback_models(
+    current_full_id: str,
+    env_models_raw: str | None,
+) -> list[tuple[str, str]]:
+    """Return other allowed models from VNPTAI_MODELS as (full_id, short_name) pairs.
+
+    Preserves VNPTAI_MODELS order and never includes any model outside VNPTAI_MODELS.
+    """
+    allowed = parse_allowed_models(env_models_raw)
+    current_clean = _strip_provider_prefix((current_full_id or "").strip()).lower()
+    fallbacks: list[tuple[str, str]] = []
+    seen: set[str] = {current_clean}
+    for full_id in allowed:
+        key = full_id.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        fallbacks.append((full_id, full_id.split("/")[-1]))
+    return fallbacks
+
+
+def step_down_reasoning(short_name: str, current_reasoning: str | None) -> str | None:
+    """Return a lower reasoning setting for the given model, or None if already off."""
+    norm = normalize_reasoning(current_reasoning)
+    if norm in _OFF_VALUES:
+        return None
+    if short_name == "v-pro":
+        if norm == "xhigh":
+            return "medium"
+        if norm == "medium":
+            return "low"
+        if norm == "low":
+            return "off"
+        if norm in _ON_VALUES:
+            return "low"
+        return "off"
+    # v-swift, v-flash, or any toggle-based model
+    return "off"
+
+
+def default_tool_choice_for_model(
+    short_name: str,
+    requested_tool_choice: str | None,
+) -> str:
+    """Resolve tool_choice, defaulting to 'required' for v-flash per PDF §3.5."""
+    raw = (requested_tool_choice or "").strip().lower()
+    if raw:
+        if raw not in {"auto", "required"}:
+            raise ValueError(
+                f"Unsupported tool_choice {requested_tool_choice!r}; expected 'auto' or 'required'."
+            )
+        return raw
+    return "required" if short_name == "v-flash" else "auto"
+
+
 def build_completion_kwargs(
     short_name: str,
     reasoning: str | None = "off",

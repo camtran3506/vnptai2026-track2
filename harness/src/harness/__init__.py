@@ -1,6 +1,6 @@
-"""Minimal LangGraph + LangSmith baseline harness for VNPT AI Track 2."""
+"""Lightweight single-agent harness for VNPT AI Hackathon 2026 Track 2."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .agent import BaselineAgent
 

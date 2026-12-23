@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import posixpath
 import shlex
 import tempfile
 from dataclasses import dataclass
@@ -12,32 +13,29 @@ from pathlib import Path
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
-from langsmith import traceable
 from PIL import Image
 
-MAX_TEXT_OUTPUT_CHARS = 12_000
-MAX_PNG_BYTES = 450_000
+MAX_TEXT_OUTPUT_CHARS = 6_000
+MAX_STDERR_CHARS = 2_000
+MAX_PNG_BYTES = 300_000
+DEFAULT_IMAGE_MAX_SIDE = 1024
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": (
-                "Execute a bash command inside the task Docker container. "
-                "Use for Python scripts, file inspection, curl/HTTP calls, PDF/Excel/CSV tools, "
-                "and GUI automation (e.g. xdotool, import, gui.local HTTP API)."
-            ),
+            "description": "Run a bash command in the container (Python, curl, PDF/Excel tools, GUI API).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "The bash command to execute.",
+                        "description": "Bash command.",
                     },
                     "timeout_sec": {
                         "type": "integer",
-                        "description": "Command timeout in seconds (1 to 180, default 60).",
+                        "description": "Timeout 1-180s (default 60).",
                     },
                 },
                 "required": ["command"],
@@ -49,23 +47,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": (
-                "Read a UTF-8 text file from the task container with 1-indexed line numbers."
-            ),
+            "description": "Read a UTF-8 text file with 1-indexed line numbers.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute path inside the container.",
+                        "description": "Absolute container path.",
                     },
                     "start_line": {
                         "type": "integer",
-                        "description": "First line to read (1-indexed, default 1).",
+                        "description": "Start line (default 1).",
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "Last line to read (inclusive, default 200).",
+                        "description": "End line inclusive (default start_line+199).",
                     },
                 },
                 "required": ["path"],
@@ -77,20 +73,17 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": (
-                "Write UTF-8 text content to a file in the task container, creating parent "
-                "directories if needed."
-            ),
+            "description": "Write a UTF-8 text file, creating parent directories.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute destination path inside the container.",
+                        "description": "Absolute destination path.",
                     },
                     "content": {
                         "type": "string",
-                        "description": "Full UTF-8 text content to write.",
+                        "description": "Full UTF-8 content.",
                     },
                 },
                 "required": ["path", "content"],
@@ -101,28 +94,51 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "view_image",
-            "description": (
-                "Load an image file (PNG/JPEG/etc.) from the task container so you can visually "
-                "inspect it. Optionally crop before resizing."
-            ),
+            "name": "edit_file",
+            "description": "Replace one unique text snippet inside an existing UTF-8 file.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute path to the image inside the container.",
+                        "description": "Absolute container path.",
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact unique text to replace.",
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": "Inspect a PNG/JPEG image; optionally crop before resizing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute image path.",
                     },
                     "max_side": {
                         "type": "integer",
-                        "description": "Maximum width or height in pixels after resizing (default 1280).",
+                        "description": "Max width/height px (default 1024).",
                     },
                     "crop": {
                         "type": "array",
                         "items": {"type": "integer"},
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional crop box [x1, y1, x2, y2] in original pixel coordinates.",
+                        "description": "Optional [x1, y1, x2, y2] crop box.",
                     },
                 },
                 "required": ["path"],
@@ -134,16 +150,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "finish",
-            "description": (
-                "Call this when all required outputs and side effects in the container are complete "
-                "and verified."
-            ),
+            "description": "Stop once all required container outputs and state changes are complete and verified.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "summary": {
                         "type": "string",
-                        "description": "Brief summary of completed actions and verified outputs.",
+                        "description": "Brief summary of completed outputs.",
                     },
                 },
                 "required": ["summary"],
@@ -174,8 +187,36 @@ def truncate_middle(text: str, limit: int = MAX_TEXT_OUTPUT_CHARS) -> str:
     return f"{text[:half]}\n... [truncated {omitted} chars] ...\n{text[-half:]}"
 
 
+def _looks_binary_text(text: str) -> bool:
+    """Detect raw binary or garbled non-text output accidentally dumped to stdout."""
+    if not text:
+        return False
+    sample = text[:4096]
+    if "\x00" in sample:
+        return True
+    if len(sample) >= 200:
+        bad = sum(
+            1
+            for c in sample
+            if c == "\ufffd" or (ord(c) < 32 and c not in "\n\r\t")
+        )
+        if bad / len(sample) > 0.10:
+            return True
+    return False
+
+
+_ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
+    "run_shell": {"command", "timeout_sec"},
+    "read_file": {"path", "start_line", "end_line"},
+    "write_file": {"path", "content"},
+    "edit_file": {"path", "old_text", "new_text"},
+    "view_image": {"path", "max_side", "crop"},
+    "finish": {"summary"},
+}
+
+
 def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[str, Any] | None, str | None]:
-    """Parse tool JSON arguments and check required keys/basic types."""
+    """Parse tool JSON arguments and check required keys/parameter names/basic types."""
     if not isinstance(arguments_json, str):
         return None, f"Error: arguments for {tool_name} must be a JSON string."
     raw = arguments_json.strip() or "{}"
@@ -185,6 +226,17 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         return None, f"Error: invalid JSON arguments for {tool_name}: {exc}"
     if not isinstance(args, dict):
         return None, f"Error: arguments for {tool_name} must be a JSON object."
+
+    allowed_keys = _ALLOWED_TOOL_PARAMS.get(tool_name)
+    if allowed_keys is None:
+        return None, f"Error: unknown tool '{tool_name}'."
+    unknown_keys = sorted(set(args.keys()) - allowed_keys)
+    if unknown_keys:
+        return (
+            None,
+            f"Error: unexpected parameter(s) {unknown_keys} for {tool_name}. "
+            f"Allowed parameters: {sorted(allowed_keys)}.",
+        )
 
     if tool_name == "run_shell":
         if not isinstance(args.get("command"), str) or not args["command"].strip():
@@ -204,6 +256,13 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
             return None, "Error: write_file requires a non-empty string 'path'."
         if not isinstance(args.get("content"), str):
             return None, "Error: write_file requires a string 'content'."
+    elif tool_name == "edit_file":
+        if not isinstance(args.get("path"), str) or not args["path"].strip():
+            return None, "Error: edit_file requires a non-empty string 'path'."
+        if not isinstance(args.get("old_text"), str) or not args["old_text"]:
+            return None, "Error: edit_file requires a non-empty string 'old_text'."
+        if not isinstance(args.get("new_text"), str):
+            return None, "Error: edit_file requires a string 'new_text'."
     elif tool_name == "view_image":
         if not isinstance(args.get("path"), str) or not args["path"].strip():
             return None, "Error: view_image requires a non-empty string 'path'."
@@ -229,7 +288,7 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
 
 def _encode_image(
     local_path: Path,
-    max_side: int = 1280,
+    max_side: int = DEFAULT_IMAGE_MAX_SIDE,
     crop: list[int | float] | None = None,
 ) -> tuple[str, str]:
     """Open, optionally crop/resize, and base64-encode an image.
@@ -268,7 +327,15 @@ def _encode_image(
 
         if len(raw) > MAX_PNG_BYTES:
             buf = io.BytesIO()
-            rgb = img.convert("RGB") if img.mode != "RGB" else img
+            if img.mode in ("RGBA", "LA", "P"):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
             rgb.save(buf, format="JPEG", quality=85, optimize=True)
             raw = buf.getvalue()
             mime = "image/jpeg"
@@ -282,38 +349,58 @@ def _encode_image(
 
 
 class ToolExecutor:
-    """Executes the 5 harness tools inside a Harbor Docker container."""
+    """Executes the 6 harness tools inside a Harbor Docker container."""
 
     def __init__(self, environment: BaseEnvironment) -> None:
         self._env = environment
 
-    @traceable(run_type="tool", name="container_tool")
-    async def execute(self, tool_name: str, arguments_json: str) -> ToolResult:
+    async def execute(
+        self,
+        tool_name: str,
+        arguments_json: str,
+        *,
+        max_timeout_sec: int | None = None,
+    ) -> ToolResult:
         args, err = _parse_and_validate_args(tool_name, arguments_json)
         if err is not None or args is None:
             return ToolResult(text=err or "Error: invalid arguments.", is_error=True)
 
         try:
             if tool_name == "run_shell":
+                timeout_sec = int(args.get("timeout_sec") or 60)
+                if max_timeout_sec is not None:
+                    timeout_sec = min(timeout_sec, max(1, int(max_timeout_sec)))
                 return await self._run_shell(
                     command=args["command"],
-                    timeout_sec=int(args.get("timeout_sec") or 60),
+                    timeout_sec=timeout_sec,
                 )
             if tool_name == "read_file":
+                start_line = int(args.get("start_line") or 1)
+                end_line = (
+                    int(args["end_line"])
+                    if args.get("end_line") is not None
+                    else start_line + 199
+                )
                 return await self._read_file(
                     path=args["path"],
-                    start_line=int(args.get("start_line") or 1),
-                    end_line=int(args.get("end_line") or 200),
+                    start_line=start_line,
+                    end_line=end_line,
                 )
             if tool_name == "write_file":
                 return await self._write_file(
                     path=args["path"],
                     content=args["content"],
                 )
+            if tool_name == "edit_file":
+                return await self._edit_file(
+                    path=args["path"],
+                    old_text=args["old_text"],
+                    new_text=args["new_text"],
+                )
             if tool_name == "view_image":
                 return await self._view_image(
                     path=args["path"],
-                    max_side=int(args.get("max_side") or 1280),
+                    max_side=int(args.get("max_side") or DEFAULT_IMAGE_MAX_SIDE),
                     crop=args.get("crop"),
                 )
             if tool_name == "finish":
@@ -335,9 +422,18 @@ class ToolExecutor:
         stderr = res.stderr or ""
         parts = [f"exit_code: {res.return_code}"]
         if stdout:
-            parts.append(f"stdout:\n{truncate_middle(stdout)}")
+            if _looks_binary_text(stdout):
+                parts.append(
+                    f"stdout:\n[binary/non-text output suppressed ({len(stdout)} chars). "
+                    "Do not cat binary files; use pdftotext, python3, file, or view_image.]"
+                )
+            else:
+                parts.append(f"stdout:\n{truncate_middle(stdout)}")
         if stderr:
-            parts.append(f"stderr:\n{truncate_middle(stderr, limit=4000)}")
+            if _looks_binary_text(stderr):
+                parts.append(f"stderr:\n[binary/non-text stderr suppressed ({len(stderr)} chars)]")
+            else:
+                parts.append(f"stderr:\n{truncate_middle(stderr, limit=MAX_STDERR_CHARS)}")
         if not stdout and not stderr:
             parts.append("(no output)")
         return ToolResult(text=truncate_middle("\n".join(parts)), is_error=(res.return_code != 0))
@@ -380,7 +476,7 @@ class ToolExecutor:
         return ToolResult(text=f"{header}\n{body}")
 
     async def _write_file(self, path: str, content: str) -> ToolResult:
-        parent = os.path.dirname(path) or "."
+        parent = posixpath.dirname(path) or "."
         mkdir_res = await self._env.exec(
             command=f"mkdir -p {shlex.quote(parent)}",
             timeout_sec=30,
@@ -403,10 +499,51 @@ class ToolExecutor:
 
         return ToolResult(text=f"Wrote {len(data)} bytes to {path}.")
 
+    async def _edit_file(self, path: str, old_text: str, new_text: str) -> ToolResult:
+        fd, tmp_name = tempfile.mkstemp(prefix="vnpt_edit_")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            try:
+                await self._env.download_file(source_path=path, target_path=tmp_path)
+                raw = tmp_path.read_bytes()
+            except Exception as exc:
+                return ToolResult(text=f"Error reading {path}: {exc}", is_error=True)
+
+            if b"\x00" in raw[:4096]:
+                return ToolResult(
+                    text=f"Error: {path} appears to be a binary file; edit_file only supports UTF-8 text.",
+                    is_error=True,
+                )
+
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                return ToolResult(text=f"Error decoding {path} as UTF-8: {exc}", is_error=True)
+
+            occurrences = text.count(old_text)
+            if occurrences == 0:
+                return ToolResult(text=f"Error: old_text not found in {path}.", is_error=True)
+            if occurrences > 1:
+                return ToolResult(
+                    text=(
+                        f"Error: old_text matched {occurrences} times in {path}; "
+                        "include more surrounding context so it is unique."
+                    ),
+                    is_error=True,
+                )
+
+            updated = text.replace(old_text, new_text, 1)
+            tmp_path.write_bytes(updated.encode("utf-8"))
+            await self._env.upload_file(source_path=tmp_path, target_path=path)
+            return ToolResult(text=f"Edited {path} ({len(old_text)} -> {len(new_text)} chars).")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
     async def _view_image(
         self,
         path: str,
-        max_side: int = 1280,
+        max_side: int = DEFAULT_IMAGE_MAX_SIDE,
         crop: list[int | float] | None = None,
     ) -> ToolResult:
         fd, tmp_name = tempfile.mkstemp(prefix="vnpt_img_")
