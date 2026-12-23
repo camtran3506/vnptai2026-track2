@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vnpt-track2-harness"
+version = "0.1.0"
+description = "Minimal LangGraph + LangSmith baseline harness for VNPT AI Hackathon 2026 Track 2"
+requires-python = ">=3.12"
+dependencies = [
+    "openai>=1.50",
+    "langgraph>=0.3",
+    "langsmith>=0.3",
+    "pillow>=10.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
