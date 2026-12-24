@@ -78,6 +78,7 @@ class TrajectoryLogger:
             },
             "stop_reason": None,
             "steps": [],
+            "waits": [],
         }
         self._flush()
 
@@ -192,6 +193,27 @@ class TrajectoryLogger:
         if error_code is not None:
             entry["error_code"] = _sanitize_for_log(error_code, self._secrets)
         self._data["steps"].append(entry)
+        self._data["metadata"]["updated_at"] = _now_iso()
+        self._flush()
+
+    def record_wait(
+        self,
+        step: int,
+        model: str,
+        reason: str,
+        wait_sec: float,
+    ) -> None:
+        """Record a rate-limit or pacing sleep event cleanly without inflating step count."""
+        waits = self._data.setdefault("waits", [])
+        waits.append(
+            {
+                "step": int(step),
+                "timestamp": _now_iso(),
+                "model": model,
+                "reason": _cap_text(_sanitize_for_log(reason, self._secrets), 200),
+                "wait_sec": round(max(0.0, float(wait_sec)), 2),
+            }
+        )
         self._data["metadata"]["updated_at"] = _now_iso()
         self._flush()
 
@@ -427,7 +449,13 @@ def compact_messages(
             return header + groups[0] + [note] + [m for g in groups[1:] for m in g]
         return header + [note] + [m for g in groups for m in g]
 
-    note = {"role": "user", "content": "[Earlier turns compacted to fit context window]"}
+    note = {
+        "role": "user",
+        "content": (
+            "[Earlier turns compacted to fit context window — check /tmp/facts.md and "
+            "/app/output/ to recover any earlier notes or staged results before repeating work]"
+        ),
+    }
     tier1_rebuilt = _rebuild(with_note=False)
     tier1_tokens = int(_estimate_chars(tier1_rebuilt) / observed_cpt)
 

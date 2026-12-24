@@ -28,6 +28,7 @@ from harness.ratelimit import (
     DEFAULT_WINDOW_SEC,
     SAFE_MAX_RPM,
     SAFE_MAX_TPM,
+    SAFE_MIN_INTERVAL_SEC,
     SAFE_WINDOW_SEC,
     clear_rate_limiters,
     get_rate_limiter,
@@ -199,7 +200,7 @@ class TestProbeEnvironment(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(probe.has_gui_token)
         self.assertFalse(probe.has_session_cookie)
         self.assertIn("python3", probe.available_tools)
-        self.assertLessEqual(len(probe.summary_text), 1500)
+        self.assertLessEqual(len(probe.summary_text), 2000)
         self.assertEqual(len(env.commands), 1)
         self.assertLessEqual(env.commands[0][1], 15)
 
@@ -218,7 +219,7 @@ class TestProbeEnvironment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.gui_mode, "gui_x11")
         self.assertTrue(probe.has_session_cookie)
         self.assertFalse(probe.has_gui_token)
-        self.assertLessEqual(len(probe.summary_text), 1500)
+        self.assertLessEqual(len(probe.summary_text), 2000)
 
     async def test_detects_none(self) -> None:
         payload = json.dumps(
@@ -235,9 +236,9 @@ class TestProbeEnvironment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(probe.gui_mode, "none")
         self.assertFalse(probe.has_session_cookie)
         self.assertFalse(probe.has_gui_token)
-        self.assertLessEqual(len(probe.summary_text), 1500)
+        self.assertLessEqual(len(probe.summary_text), 2000)
 
-    async def test_summary_capped_at_1500_chars(self) -> None:
+    async def test_summary_capped_at_2000_chars(self) -> None:
         payload = json.dumps(
             {
                 "gui_mode": "gui_desktop",
@@ -249,7 +250,9 @@ class TestProbeEnvironment(unittest.IsolatedAsyncioTestCase):
         )
         env = _FakeEnv(stdout=payload)
         probe = await probe_environment(env)  # type: ignore[arg-type]
-        self.assertLessEqual(len(probe.summary_text), 1500)
+        self.assertLessEqual(len(probe.summary_text), 2000)
+        self.assertIn("missing_cli:", probe.summary_text)
+        self.assertIn("missing_py:", probe.summary_text)
 
     async def test_exception_and_bad_output_fallback(self) -> None:
         def boom(cmd: str, timeout: int):
@@ -361,7 +364,7 @@ class TestGuiHelpersAndController(unittest.IsolatedAsyncioTestCase):
         r_empty = await ctrl_desk.act(actions=[])
         self.assertTrue(r_empty.is_error)
 
-        r_too_many = await ctrl_desk.act(actions=[{"type": "wait", "ms": 50}] * 31)
+        r_too_many = await ctrl_desk.act(actions=[{"type": "wait", "ms": 50}] * 61)
         self.assertTrue(r_too_many.is_error)
 
         r_act_err = await ctrl_desk.act(actions=[{"type": "click", "x": 10, "y": 10}])
@@ -402,19 +405,271 @@ class TestGuiHelpersAndController(unittest.IsolatedAsyncioTestCase):
 
 class TestToolsExtensions(unittest.IsolatedAsyncioTestCase):
     def test_get_tool_schemas_by_gui_mode(self) -> None:
-        self.assertEqual(len(TOOL_SCHEMAS), 6)
+        self.assertEqual(len(TOOL_SCHEMAS), 7)
         none_schemas = get_tool_schemas("none")
-        self.assertEqual(len(none_schemas), 6)
+        self.assertEqual(len(none_schemas), 7)
         none_names = {s["function"]["name"] for s in none_schemas}
+        self.assertIn("inspect_pdf", none_names)
         self.assertNotIn("gui_screenshot", none_names)
         self.assertNotIn("gui_act", none_names)
 
         for mode in ("gui_desktop", "gui_x11"):
             gui_schemas = get_tool_schemas(mode)
-            self.assertEqual(len(gui_schemas), 8)
+            self.assertEqual(len(gui_schemas), 9)
             gui_names = {s["function"]["name"] for s in gui_schemas}
+            self.assertIn("inspect_pdf", gui_names)
             self.assertIn("gui_screenshot", gui_names)
             self.assertIn("gui_act", gui_names)
+
+    def test_inspect_pdf_and_view_image_paths_validation(self) -> None:
+        args, err = _parse_and_validate_args("inspect_pdf", '{"path": "/app/doc.pdf", "pages": "1-4", "dpi": 150, "force_render": true}')
+        self.assertIsNone(err)
+        self.assertEqual(args["pages"], "1-4")
+        _, err_bad = _parse_and_validate_args("inspect_pdf", '{}')
+        self.assertIsNotNone(err_bad)
+
+        args_vp, err_vp = _parse_and_validate_args("view_image", '{"paths": ["/tmp/a.png", "/tmp/b.png"]}')
+        self.assertIsNone(err_vp)
+        self.assertEqual(len(args_vp["paths"]), 2)
+        _, err_both = _parse_and_validate_args("view_image", '{"path": "/tmp/a.png", "paths": ["/tmp/b.png"]}')
+        self.assertIsNotNone(err_both)
+        _, err_too_many = _parse_and_validate_args("view_image", json.dumps({"paths": [f"/tmp/{i}.png" for i in range(7)]}))
+        self.assertIsNotNone(err_too_many)
+
+    async def test_view_image_paths_montage_execution(self) -> None:
+        img1 = _make_png_bytes(120, 80, (255, 0, 0))
+        img2 = _make_png_bytes(120, 80, (0, 0, 255))
+        env = _FakeEnv(files={"/tmp/p1.png": img1, "/tmp/p2.png": img2})
+        executor = ToolExecutor(env)  # type: ignore[arg-type]
+        res = await executor.execute("view_image", json.dumps({"paths": ["/tmp/p1.png", "/tmp/p2.png"]}))
+        self.assertFalse(res.is_error, f"Unexpected error: {res.text}")
+        self.assertIsNotNone(res.image_data_uri)
+        decoded = _decode_data_uri(res.image_data_uri or "")
+        self.assertGreater(decoded.width, 120)
+
+    async def test_gui_pixel_diff_and_unified_action_normalization(self) -> None:
+        png_a = _make_png_bytes(800, 600, (240, 240, 240))
+        png_b = _make_png_bytes(800, 600, (20, 40, 200))
+        state = {"img": png_a}
+
+        class _ChangingEnv(_FakeEnv):
+            async def download_file(self, source_path: str, target_path: Path) -> None:
+                _ = source_path
+                target_path.write_bytes(state["img"])
+
+        env = _ChangingEnv(stdout='{"ok": true}')
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+
+        shot = await ctrl.screenshot()
+        self.assertFalse(shot.is_error)
+
+        # Same image -> screen_changed=False + warning
+        r_same = await ctrl.act(actions=[{"type": "click", "x": 100, "y": 100}])
+        self.assertFalse(r_same.is_error)
+        self.assertIs(r_same.screen_changed, False)
+        self.assertIn("unchanged", r_same.text.lower())
+
+        # Changed image + inferred key / dy / seconds / screenshot-only batch
+        state["img"] = png_b
+        r_diff = await ctrl.act(actions=[{"keys": "Ctrl+a"}, {"type": "scroll", "x": 100, "y": 100, "dy": -2}, {"type": "wait", "seconds": 0.1}])
+        self.assertFalse(r_diff.is_error, f"Unexpected error: {r_diff.text}")
+        self.assertIs(r_diff.screen_changed, True)
+
+        r_shot_only = await ctrl.act(actions=[{"type": "screenshot"}])
+        self.assertFalse(r_shot_only.is_error)
+        self.assertIsNotNone(r_shot_only.image_data_uri)
+
+    async def test_gui_click_aliases_and_triple_click_expansion(self) -> None:
+        from harness.gui import DEFAULT_GUI_MAX_SIDE, MAX_ACTIONS_PER_CALL
+
+        self.assertEqual(MAX_ACTIONS_PER_CALL, 60)
+        self.assertEqual(DEFAULT_GUI_MAX_SIDE, 1024)
+
+        png = _make_png_bytes(1280, 720)
+        env = _FakeEnv(files={"/tmp/_harness_gui.png": png}, stdout='{"ok": true}')
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+
+        res = await ctrl.act(
+            actions=[
+                {"type": "left_click", "x": 100, "y": 120},
+                {"type": "right_click", "x": 150, "y": 160},
+                {"type": "middle_click", "x": 200, "y": 210},
+                {"type": "triple_click", "x": 300, "y": 310},
+            ],
+            wait_after_ms=50,
+        )
+        self.assertFalse(res.is_error, f"Unexpected error: {res.text}")
+        self.assertIsNotNone(res.image_data_uri)
+        # Validate expanded actions count (3 clicks + triple_click->[click, ctrl+a] = 5 actions)
+        act_cmd = env.commands[0][0]
+        self.assertIn("gui.local:8000/v1/action", act_cmd)
+
+        # Validation accepts aliases & 60 actions, rejects 61.
+        _, err_alias = _parse_and_validate_args(
+            "gui_act",
+            json.dumps({"actions": [{"type": "left_click", "x": 10, "y": 20}, {"type": "triple_click", "x": 30, "y": 40}]}),
+        )
+        self.assertIsNone(err_alias)
+        _, err_60 = _parse_and_validate_args("gui_act", json.dumps({"actions": [{"type": "wait", "ms": 10}] * 60}))
+        self.assertIsNone(err_60)
+        _, err_61 = _parse_and_validate_args("gui_act", json.dumps({"actions": [{"type": "wait", "ms": 10}] * 61}))
+        self.assertIsNotNone(err_61)
+
+    async def test_read_file_xlsx_all_sheets_and_docx(self) -> None:
+        import zipfile
+
+        # 1) Build minimal valid 2-sheet .xlsx with shared strings, numeric cell, and formula
+        with tempfile.TemporaryDirectory() as tmp:
+            xlsx_path = Path(tmp) / "book.xlsx"
+            with zipfile.ZipFile(xlsx_path, "w") as zf:
+                zf.writestr(
+                    "xl/workbook.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<sheets>'
+                    '<sheet name="DoanhThu" sheetId="1" r:id="rId1"/>'
+                    '<sheet name="ChiPhi" sheetId="2" r:id="rId2"/>'
+                    '</sheets></workbook>',
+                )
+                zf.writestr(
+                    "xl/_rels/workbook.xml.rels",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                    '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+                    '</Relationships>',
+                )
+                zf.writestr(
+                    "xl/sharedStrings.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<si><t>Thang 1</t></si>'
+                    '<si><t>Tien dien</t></si>'
+                    '</sst>',
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<sheetData><row r="1">'
+                    '<c r="A1" t="s"><v>0</v></c>'
+                    '<c r="B1"><v>500000</v></c>'
+                    '</row></sheetData></worksheet>',
+                )
+                zf.writestr(
+                    "xl/worksheets/sheet2.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                    '<sheetData><row r="1">'
+                    '<c r="A1" t="s"><v>1</v></c>'
+                    '<c r="B1"><f>SUM(C1:C2)</f><v>250000</v></c>'
+                    '</row></sheetData></worksheet>',
+                )
+
+            docx_path = Path(tmp) / "policy.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr(
+                    "word/document.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    '<w:body>'
+                    '<w:p><w:r><w:t>Quy che cong tac phi 2026</w:t></w:r></w:p>'
+                    '<w:tbl><w:tr>'
+                    '<w:tc><w:p><w:r><w:t>Vung A</w:t></w:r></w:p></w:tc>'
+                    '<w:tc><w:p><w:r><w:t>300000</w:t></w:r></w:p></w:tc>'
+                    '</w:tr></w:tbl>'
+                    '</w:body></w:document>',
+                )
+
+            env = _FakeEnv(
+                files={
+                    "/app/book.xlsx": xlsx_path.read_bytes(),
+                    "/app/policy.docx": docx_path.read_bytes(),
+                }
+            )
+            executor = ToolExecutor(env)  # type: ignore[arg-type]
+
+            rx = await executor.execute("read_file", json.dumps({"path": "/app/book.xlsx"}))
+            self.assertFalse(rx.is_error, f"Unexpected xlsx error: {rx.text}")
+            self.assertIn("DoanhThu", rx.text)
+            self.assertIn("ChiPhi", rx.text)
+            self.assertIn("Thang 1", rx.text)
+            self.assertIn("500000", rx.text)
+            self.assertIn("Tien dien", rx.text)
+            self.assertIn("250000", rx.text)
+            self.assertIn("SUM(C1:C2)", rx.text)
+
+            rd = await executor.execute("read_file", json.dumps({"path": "/app/policy.docx"}))
+            self.assertFalse(rd.is_error, f"Unexpected docx error: {rd.text}")
+            self.assertIn("Quy che cong tac phi 2026", rd.text)
+            self.assertIn("Vung A", rd.text)
+            self.assertIn("300000", rd.text)
+
+    async def test_inspect_pdf_batch_paths_validation_and_execution(self) -> None:
+        args, err = _parse_and_validate_args(
+            "inspect_pdf",
+            json.dumps({"paths": ["/app/a.pdf", "/app/b.pdf"], "pages": "1-2"}),
+        )
+        self.assertIsNone(err)
+        self.assertEqual(len(args["paths"]), 2)
+        _, err_both = _parse_and_validate_args(
+            "inspect_pdf",
+            json.dumps({"path": "/app/a.pdf", "paths": ["/app/b.pdf"]}),
+        )
+        self.assertIsNotNone(err_both)
+        _, err_7 = _parse_and_validate_args(
+            "inspect_pdf",
+            json.dumps({"paths": [f"/app/{i}.pdf" for i in range(7)]}),
+        )
+        self.assertIsNotNone(err_7)
+
+        batch_out = json.dumps(
+            {
+                "ok": True,
+                "docs": [
+                    {
+                        "path": "/app/a.pdf",
+                        "ok": True,
+                        "size": 1000,
+                        "total_pages": 1,
+                        "requested_pages": [1],
+                        "page_texts": {"1": "Alpha PDF content 111"},
+                        "page_chars": {"1": 18},
+                        "scanned_pages": [],
+                        "extractor": "pdftotext",
+                    },
+                    {
+                        "path": "/app/b.pdf",
+                        "ok": True,
+                        "size": 1200,
+                        "total_pages": 1,
+                        "requested_pages": [1],
+                        "page_texts": {"1": "Beta PDF content 222"},
+                        "page_chars": {"1": 17},
+                        "scanned_pages": [],
+                        "extractor": "pdftotext",
+                    },
+                ],
+                "render_queue": [],
+                "omitted_render": [],
+                "has_pdftoppm": False,
+                "has_fitz": False,
+            }
+        )
+        env = _FakeEnv(stdout=batch_out)
+        executor = ToolExecutor(env)  # type: ignore[arg-type]
+        res = await executor.execute(
+            "inspect_pdf",
+            json.dumps({"paths": ["/app/a.pdf", "/app/b.pdf"], "pages": "1"}),
+        )
+        self.assertFalse(res.is_error, f"Unexpected batch error: {res.text}")
+        self.assertIn("Alpha PDF content 111", res.text)
+        self.assertIn("Beta PDF content 222", res.text)
+
+    def test_gui_py_has_no_macos_font_paths(self) -> None:
+        gui_src = (Path(__file__).resolve().parents[1] / "src" / "harness" / "gui.py").read_text(encoding="utf-8")
+        self.assertNotIn("/System/Library/Fonts", gui_src)
 
     def test_view_image_grid_validation(self) -> None:
         args, err = _parse_and_validate_args("view_image", '{"path": "/tmp/a.png", "grid": true}')
@@ -571,6 +826,92 @@ class TestToolsExtensions(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_ok.is_error)
         self.assertIsNotNone(res_ok.image_data_uri)
 
+    async def test_inspect_pdf_preserves_full_text_under_budget(self) -> None:
+        # 2-page 2,500-char PDF (page 1 = 1,900 chars with tail clause, page 2 = 600 chars)
+        # MUST NOT be truncated (v2.0.1 bug truncated page 1 at ~1,400 chars right through Điều 3!).
+        page1 = ("A" * 1850) + " DIEU_3_TAIL_CLAUSE_INTACT"
+        page2 = ("B" * 570) + " PAGE_2_END"
+        payload = json.dumps(
+            {
+                "ok": True,
+                "size": 4096,
+                "total_pages": 2,
+                "requested_pages": [1, 2],
+                "truncated_text_pages": False,
+                "page_texts": {"1": page1, "2": page2},
+                "page_chars": {
+                    "1": len(page1.replace(" ", "")),
+                    "2": len(page2.replace(" ", "")),
+                },
+                "scanned_pages": [],
+                "render_pages": [],
+                "omitted_render_pages": [],
+                "extractor": "pdftotext",
+                "has_pdftoppm": False,
+                "has_fitz": False,
+            }
+        )
+        env = _FakeEnv(stdout=payload)
+        executor = ToolExecutor(env)  # type: ignore[arg-type]
+        res = await executor.execute("inspect_pdf", json.dumps({"path": "/app/policy.pdf", "pages": "1-2"}))
+        self.assertFalse(res.is_error, f"Unexpected error: {res.text}")
+        self.assertIn("DIEU_3_TAIL_CLAUSE_INTACT", res.text)
+        self.assertIn("PAGE_2_END", res.text)
+        self.assertNotIn("WARNING: PDF text truncated", res.text)
+
+    async def test_verify_expected_outputs_catches_missing_reason_code(self) -> None:
+        import re
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "app" / "output"
+            out_dir.mkdir(parents=True)
+            (out_dir / "bad_refusal.json").write_text(
+                json.dumps({"YC-815": {"status": "REFUSED", "reason_code": None}}),
+                encoding="utf-8",
+            )
+            (out_dir / "good_refusal.json").write_text(
+                json.dumps({"YC-815": {"status": "REFUSED", "reason_code": "THIEU_TINH_THANH"}}),
+                encoding="utf-8",
+            )
+            (out_dir / "good_approved.json").write_text(
+                json.dumps({"YC-812": {"status": "APPROVED", "reason_code": None}}),
+                encoding="utf-8",
+            )
+
+            def run_real(command: str, timeout_sec: int) -> SimpleNamespace:
+                def _remap_b64(match: re.Match[str]) -> str:
+                    paths = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+                    remapped = [p.replace("/app/output", str(out_dir)) for p in paths]
+                    b64 = base64.b64encode(json.dumps(remapped).encode("utf-8")).decode("ascii")
+                    return f"EXPECTED_B64={b64}"
+
+                patched = re.sub(r"EXPECTED_B64='?([A-Za-z0-9+/=]+)'?", _remap_b64, command)
+                patched = patched.replace("out_dir = '/app/output'", f"out_dir = {str(out_dir)!r}")
+                proc = subprocess.run(
+                    ["bash", "-lc", patched],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                return SimpleNamespace(return_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+            ok_bad, msg_bad = await verify_expected_outputs(
+                _FakeEnv(exec_handler=run_real), "Save /app/output/bad_refusal.json."  # type: ignore[arg-type]
+            )
+            self.assertFalse(ok_bad)
+            self.assertIn("MISSING_REASON_CODE", msg_bad)
+
+            ok_good, _ = await verify_expected_outputs(
+                _FakeEnv(exec_handler=run_real), "Save /app/output/good_refusal.json."  # type: ignore[arg-type]
+            )
+            self.assertTrue(ok_good)
+
+            ok_app, _ = await verify_expected_outputs(
+                _FakeEnv(exec_handler=run_real), "Save /app/output/good_approved.json."  # type: ignore[arg-type]
+            )
+            self.assertTrue(ok_app)
+
 
 class TestModelsAndRateLimitExtensions(unittest.TestCase):
     def tearDown(self) -> None:
@@ -594,16 +935,20 @@ class TestModelsAndRateLimitExtensions(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_RPM, 20)
         self.assertEqual(DEFAULT_MAX_TPM, 200_000)
         self.assertEqual(DEFAULT_WINDOW_SEC, 60.0)
-        self.assertEqual(SAFE_MAX_RPM, 18)
-        self.assertEqual(SAFE_MAX_TPM, 175_000)
+        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 1.8)
 
-        l1 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=60.0)
-        l2 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=61.0)
-        l3 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=61.0)
+        l1 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=60.0)
+        l2 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=61.0)
+        l3 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=61.0)
+        l4 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=61.0, min_interval_sec=1.8)
         self.assertIsNot(l1, l2)
         self.assertIs(l2, l3)
+        self.assertIsNot(l3, l4)
         self.assertEqual(l2.window_sec, 61.0)
+        self.assertEqual(l4.min_interval_sec, 1.8)
 
 
 class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
@@ -849,13 +1194,27 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("GROUP1_OLD_DUMP", dumped)
         self.assertIn("GROUP5_LAST", dumped)
 
-    def test_v11_prompt_rules_present(self) -> None:
+    def test_v20_prompt_rules_present(self) -> None:
         self.assertIn("[Environment]", SYSTEM_PROMPT)
+        self.assertIn("inspect_pdf(paths=[...])", SYSTEM_PROMPT)
+        self.assertIn(".xlsx", SYSTEM_PROMPT)
+        self.assertIn(".docx", SYSTEM_PROMPT)
+        self.assertIn("/tmp/facts.md", SYSTEM_PROMPT)
+        self.assertIn("openpyxl", SYSTEM_PROMPT)
+        self.assertIn("Bằng chữ", SYSTEM_PROMPT)
+        self.assertIn("outbox/DB/list page", SYSTEM_PROMPT)
+        self.assertIn("/admin", SYSTEM_PROMPT)
+        self.assertIn("/reset", SYSTEM_PROMPT)
+        self.assertIn("/delete", SYSTEM_PROMPT)
         self.assertIn("separate container", GUI_SYSTEM_ADDENDUM.lower())
         self.assertIn("gui.local", GUI_SYSTEM_ADDENDUM.lower())
+        self.assertIn("screen_changed", GUI_SYSTEM_ADDENDUM)
+        self.assertIn("xdotool", GUI_SYSTEM_ADDENDUM)
+        self.assertIn("pagedown", GUI_SYSTEM_ADDENDUM)
+        self.assertIn("grid=false", GUI_SYSTEM_ADDENDUM)
 
     async def test_image_loop_guard_distinct_app_vs_repeated_and_tmp_crops(self) -> None:
-        # 1) 5 distinct /app/files/hoa_don/*.png images -> MUST NOT trigger crop-loop notice.
+        # 1) 5 distinct /app/files/hoa_don/*.png images -> MUST NOT trigger any loop notice.
         responses_distinct = [
             _make_response(
                 tool_calls=[_make_tc(f"v{i}", "view_image", {"path": f"/app/files/hoa_don/hd_{i}.png"})]
@@ -884,9 +1243,10 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
             final1 = await g1.ainvoke(_initial_state())
         self.assertEqual(final1["stop_reason"], "finish_tool")
         all_msgs_1 = json.dumps(cm1.call_args_list[-1].kwargs["messages"])
-        self.assertNotIn("Stop cropping/re-viewing images", all_msgs_1)
+        self.assertNotIn("already viewed this same image", all_msgs_1)
+        self.assertNotIn("distinct /tmp/ images", all_msgs_1)
 
-        # 2) Same path viewed 3 times (distinct crops so repeat_loop guard doesn't stop before call 3) -> MUST trigger crop-loop notice.
+        # 2) Same path viewed 3 times (distinct crops) -> MUST trigger same-image warning.
         responses_same = [
             _make_response(
                 tool_calls=[
@@ -920,14 +1280,40 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
             )
             await g2.ainvoke(_initial_state())
         all_msgs_2 = json.dumps(cm2.call_args_list[-1].kwargs["messages"])
-        self.assertIn("Stop cropping/re-viewing images", all_msgs_2)
+        self.assertIn("already viewed this same image 3+ times", all_msgs_2)
 
-        # 3) 4 distinct /tmp/ derived crops -> MUST trigger crop-loop notice.
-        responses_tmp = [
+        # 3) 4 distinct /tmp/ images -> MUST NOT warn yet; 7 distinct /tmp/ images -> suggest inspect_pdf/montage.
+        responses_tmp_4 = [
             _make_response(tool_calls=[_make_tc(f"t{i}", "view_image", {"path": f"/tmp/crop_{i}.png"})])
             for i in range(4)
-        ] + [_make_response(tool_calls=[_make_finish_tc("fin3")])]
-        cm3 = AsyncMock(side_effect=responses_tmp)
+        ] + [_make_response(tool_calls=[_make_finish_tc("fin3a")])]
+        cm3a = AsyncMock(side_effect=responses_tmp_4)
+        fc3a = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm3a)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj3a = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g3a = build_agent_graph(
+                client=fc3a,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj3a,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            await g3a.ainvoke(_initial_state())
+        self.assertNotIn("distinct /tmp/ images", json.dumps(cm3a.call_args_list[-1].kwargs["messages"]))
+
+        responses_tmp_7 = [
+            _make_response(tool_calls=[_make_tc(f"t{i}", "view_image", {"path": f"/tmp/page_{i}.png"})])
+            for i in range(7)
+        ] + [_make_response(tool_calls=[_make_finish_tc("fin3b")])]
+        cm3 = AsyncMock(side_effect=responses_tmp_7)
         fc3 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm3)))
         with tempfile.TemporaryDirectory() as tmp:
             traj3 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
@@ -940,7 +1326,7 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
                 reasoning="off",
                 max_tokens=8192,
                 tool_choice="auto",
-                max_steps=10,
+                max_steps=12,
                 time_budget_sec=300,
                 started_at=time.monotonic(),
                 request_timeout_sec=30,
@@ -948,7 +1334,9 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
             )
             await g3.ainvoke(_initial_state())
         all_msgs_3 = json.dumps(cm3.call_args_list[-1].kwargs["messages"])
-        self.assertIn("Stop cropping/re-viewing images", all_msgs_3)
+        self.assertIn("inspect_pdf", all_msgs_3)
+        self.assertIn("/tmp/facts.md", all_msgs_3)
+        self.assertNotIn("Stop cropping/re-viewing images", all_msgs_3)
 
     async def test_policy_service_error_500_502_transient_vs_400_auth_error(self) -> None:
         def _http_err(cls, status: int, msg: str, code: str = "policy_service_error"):
@@ -1023,7 +1411,7 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             agent = VnptAgent(logs_dir=Path(tmp))
-            self.assertEqual(agent.version(), "1.2.1")
+            self.assertEqual(agent.version(), "2.2.0")
             self.assertEqual(agent._max_tokens, 8192)
             self.assertEqual(agent._max_rpm, SAFE_MAX_RPM)
             self.assertEqual(agent._max_tpm, SAFE_MAX_TPM)
@@ -1071,14 +1459,15 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
                 await agent.run("Do the GUI task.", env, ctx)  # type: ignore[arg-type]
 
             call_kwargs = create_mock.call_args_list[0].kwargs
-            # Default with v-swift in VNPTAI_MODELS -> v-swift reasoning=off
+            # v2.0.1 default with v-swift in VNPTAI_MODELS -> v-swift reasoning=off, max_tokens=8192
             self.assertEqual(call_kwargs["model"], "vnptai-hackathon-2026/v-swift")
             self.assertNotIn("reasoning_effort", call_kwargs)
-            # 8 tools (6 core + 2 GUI)
+            self.assertEqual(call_kwargs["max_tokens"], 8192)
+            # 9 tools (7 core incl. inspect_pdf + 2 GUI)
             tool_names = {t["function"]["name"] for t in call_kwargs["tools"]}
-            self.assertEqual(len(tool_names), 8)
             self.assertIn("gui_screenshot", tool_names)
             self.assertIn("gui_act", tool_names)
+            self.assertIn("inspect_pdf", tool_names)
             # System prompt includes GUI_SYSTEM_ADDENDUM
             sys_msg = call_kwargs["messages"][0]["content"]
             self.assertIn(GUI_SYSTEM_ADDENDUM.strip()[:30], sys_msg)
@@ -1092,6 +1481,7 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, traj_raw)
             traj = json.loads(traj_raw)
             self.assertEqual(traj["metadata"]["gui_mode"], "gui_desktop")
+            self.assertEqual(traj["metadata"]["min_interval_sec"], SAFE_MIN_INTERVAL_SEC)
             self.assertIn("escalation_model", traj["metadata"])
             self.assertIn("long_context_model", traj["metadata"])
             self.assertEqual(traj["steps"][0]["response_id"], "resp-gui-1")
@@ -1134,7 +1524,7 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
             call_kwargs = create_mock.call_args_list[0].kwargs
             self.assertEqual(call_kwargs["model"], "vnptai-hackathon-2026/v-swift")
             self.assertNotIn("reasoning_effort", call_kwargs)
-            self.assertEqual(len(call_kwargs["tools"]), 6)
+            self.assertEqual(len(call_kwargs["tools"]), 7)
             sys_msg = call_kwargs["messages"][0]["content"]
             self.assertNotIn("gui_screenshot", sys_msg)
 

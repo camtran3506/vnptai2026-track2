@@ -11,18 +11,27 @@ GuiMode = Literal["none", "gui_desktop", "gui_x11"]
 
 PROBE_TIMEOUT_SEC = 15
 MAX_APP_ENTRIES = 60
-MAX_SUMMARY_CHARS = 1_500
+MAX_SUMMARY_CHARS = 2_000
+MAX_SUBDIR_CHILDREN_SHOWN = 10
 
 CLI_TOOLS_TO_CHECK: tuple[str, ...] = (
     "python3",
     "pdftotext",
     "pdftoppm",
+    "pdfinfo",
+    "qpdf",
     "tesseract",
     "libreoffice",
+    "soffice",
     "xdotool",
+    "wmctrl",
+    "xwininfo",
     "import",
     "scrot",
     "xclip",
+    "xsel",
+    "unzip",
+    "tar",
     "curl",
     "sqlite3",
     "jq",
@@ -34,10 +43,16 @@ PY_PACKAGES_TO_CHECK: tuple[str, ...] = (
     "PIL",
     "pypdf",
     "pdfplumber",
+    "fitz",
     "docx",
     "lxml",
     "pandas",
     "xlrd",
+    "requests",
+    "yaml",
+    "toml",
+    "cryptography",
+    "chardet",
 )
 
 
@@ -92,14 +107,40 @@ _PROBE_SCRIPT = (
     "        pass\n"
     "entries = []\n"
     "root = '/app'\n"
+    "skip_dirs = {'.git', 'node_modules', '__pycache__', '.venv', 'venv'}\n"
+    "def summarize_dir(dir_path):\n"
+    "    total = 0\n"
+    "    capped = False\n"
+    "    exts = {}\n"
+    "    for cur, dirs, files in os.walk(dir_path):\n"
+    "        dirs[:] = sorted(d for d in dirs if d not in skip_dirs)\n"
+    "        for fn in files:\n"
+    "            total += 1\n"
+    "            ext = os.path.splitext(fn)[1].lower() or '(no ext)'\n"
+    "            exts[ext] = exts.get(ext, 0) + 1\n"
+    "            if total >= 2000:\n"
+    "                capped = True\n"
+    "                break\n"
+    "        if capped:\n"
+    "            break\n"
+    "    count_label = f'{total}+' if capped else str(total)\n"
+    "    noun = 'file' if total == 1 and not capped else 'files'\n"
+    "    if total == 0:\n"
+    "        return f'{dir_path}/ (0 files)'\n"
+    "    ranked = sorted(exts.items(), key=lambda kv: (-kv[1], kv[0]))\n"
+    "    parts = [f'{cnt} {ext}' for ext, cnt in ranked[:6]]\n"
+    "    if len(ranked) > 6:\n"
+    "        parts.append(f'+{len(ranked) - 6} other')\n"
+    "    return f\"{dir_path}/ ({count_label} {noun}: {', '.join(parts)})\"\n"
     "if os.path.isdir(root):\n"
     "    try:\n"
     "        for name in sorted(os.listdir(root)):\n"
     "            p = os.path.join(root, name)\n"
     "            try:\n"
     "                if os.path.isdir(p) and not os.path.islink(p):\n"
-    "                    entries.append(f'{p}/')\n"
-    "                    for sub in sorted(os.listdir(p)):\n"
+    "                    entries.append(summarize_dir(p))\n"
+    "                    subs = sorted(os.listdir(p))\n"
+    f"                    for sub in subs[:{MAX_SUBDIR_CHILDREN_SHOWN}]:\n"
     "                        sp = os.path.join(p, sub)\n"
     "                        try:\n"
     "                            if os.path.isdir(sp) and not os.path.islink(sp):\n"
@@ -109,6 +150,8 @@ _PROBE_SCRIPT = (
     "                                entries.append(f'{sp} ({sz}B)')\n"
     "                        except OSError:\n"
     "                            entries.append(sp)\n"
+    f"                    if len(subs) > {MAX_SUBDIR_CHILDREN_SHOWN}:\n"
+    f"                        entries.append(f'{{p}}/... (+{{len(subs) - {MAX_SUBDIR_CHILDREN_SHOWN}}} more)')\n"
     "                else:\n"
     "                    sz = os.path.getsize(p)\n"
     "                    entries.append(f'{p} ({sz}B)')\n"
@@ -116,9 +159,8 @@ _PROBE_SCRIPT = (
     "                entries.append(p)\n"
     "    except OSError:\n"
     "        pass\n"
-    "entries = sorted(entries)\n"
-    "truncated = max(0, len(entries) - 60)\n"
-    "entries = entries[:60]\n"
+    f"truncated = max(0, len(entries) - {MAX_APP_ENTRIES})\n"
+    f"entries = entries[:{MAX_APP_ENTRIES}]\n"
     "if truncated:\n"
     "    entries.append(f'... (+{truncated} more)')\n"
     "print(json.dumps({\n"
@@ -139,7 +181,7 @@ def _format_summary(
     app_tree: str,
     available_tools: list[str],
 ) -> str:
-    """Build a concise <= 1,500 char environment summary for the prompt."""
+    """Build a concise <= 2,000 char environment summary for the prompt."""
     lines = [
         "[Environment Probe]",
         f"gui_mode: {gui_mode} | session_cookie: {'yes' if has_session_cookie else 'no'} | gui_token: {'yes' if has_gui_token else 'no'}",
@@ -147,10 +189,18 @@ def _format_summary(
     if available_tools:
         cli = [t for t in available_tools if not t.startswith("py:")]
         py = [t[3:] for t in available_tools if t.startswith("py:")]
+        cli_set = set(cli)
+        py_set = set(py)
+        missing_cli = [t for t in CLI_TOOLS_TO_CHECK if t not in cli_set]
+        missing_py = [t for t in PY_PACKAGES_TO_CHECK if t not in py_set]
         if cli:
             lines.append(f"cli_tools: {', '.join(cli)}")
+        if missing_cli:
+            lines.append(f"missing_cli: {', '.join(missing_cli)}")
         if py:
             lines.append(f"py_pkgs: {', '.join(py)}")
+        if missing_py:
+            lines.append(f"missing_py: {', '.join(missing_py)}")
 
     header = "\n".join(lines)
     if app_tree:

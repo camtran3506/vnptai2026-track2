@@ -9,6 +9,8 @@ import posixpath
 import re
 import shlex
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -16,12 +18,29 @@ from typing import Any
 from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageOps
 
-from .gui import DEFAULT_GUI_MAX_SIDE, MAX_ACTIONS_PER_CALL, VALID_ACTION_TYPES, GuiController, draw_coordinate_grid
+from .gui import (
+    ACTION_ALIASES,
+    DEFAULT_GUI_MAX_SIDE,
+    MAX_ACTIONS_PER_CALL,
+    VALID_ACTION_TYPES,
+    GuiController,
+    _encode_pil_image,
+    _load_label_font,
+    draw_coordinate_grid,
+)
 
 MAX_TEXT_OUTPUT_CHARS = 6_000
+MAX_PDF_TEXT_OUTPUT_CHARS = 12_000
 MAX_STDERR_CHARS = 2_000
 MAX_PNG_BYTES = 300_000
 DEFAULT_IMAGE_MAX_SIDE = 1024
+DEFAULT_GRID_MAX_SIDE = 1600
+MAX_CONTACT_SHEET_ITEMS = 6
+MAX_PDF_BATCH_FILES = 6
+MAX_PDF_BATCH_TILES = 9
+MAX_PDF_TEXT_PAGES = 20
+DEFAULT_PDF_DPI = 130
+SCANNED_PAGE_MIN_CHARS = 40
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -50,7 +69,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 text file with 1-indexed line numbers.",
+            "description": (
+                "Read a UTF-8 text file, or natively extract ALL sheets of .xlsx/.xlsm and "
+                "all paragraphs/tables of .docx (no openpyxl needed), with 1-indexed line numbers."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -124,31 +146,80 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "view_image",
-            "description": "Inspect a PNG/JPEG image; optionally crop before resizing.",
+            "description": (
+                "Inspect 1 PNG/JPEG image ('path') or composite 2-6 images ('paths') into one labeled "
+                "contact-sheet grid. Provide either 'path' or 'paths'."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Absolute image path.",
+                        "description": "Absolute image path (single image).",
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_CONTACT_SHEET_ITEMS,
+                        "description": "1-6 absolute image paths (composited into one labeled grid when >1).",
                     },
                     "max_side": {
                         "type": "integer",
-                        "description": "Max width/height px (default 1024).",
+                        "description": "Max width/height px (default 1024 single, 1600 grid).",
                     },
                     "crop": {
                         "type": "array",
                         "items": {"type": "integer"},
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x1, y1, x2, y2] crop box.",
+                        "description": "Optional [x1, y1, x2, y2] crop box (single image only).",
                     },
                     "grid": {
                         "type": "boolean",
-                        "description": "Overlay original-pixel coordinate grid (default false).",
+                        "description": "Overlay original-pixel coordinate grid (default false; single image only).",
                     },
                 },
-                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_pdf",
+            "description": (
+                "Inspect 1 PDF ('path') or batch-inspect 2-6 PDFs ('paths') in one call: report page counts, "
+                "extract per-page text, and auto-render scanned/image pages (<40 non-whitespace chars) or forced pages "
+                "into one labeled contact-sheet PNG (up to 6 tiles single, 9 tiles 3x3 batch). Provide either 'path' or 'paths'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute container path to a single PDF file.",
+                    },
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_PDF_BATCH_FILES,
+                        "description": "1-6 absolute PDF paths to inspect in one batch call.",
+                    },
+                    "pages": {
+                        "type": "string",
+                        "description": "Page selection such as '1-6' or '2,5' (default '1-6').",
+                    },
+                    "dpi": {
+                        "type": "integer",
+                        "description": "Render DPI for scanned pages, 80-250 (default 130).",
+                    },
+                    "force_render": {
+                        "type": "boolean",
+                        "description": "Render requested pages even if text was extracted (default false).",
+                    },
+                },
                 "additionalProperties": False,
             },
         },
@@ -195,7 +266,7 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "max_side": {
                         "type": "integer",
-                        "description": "Max width/height px (default 1280).",
+                        "description": f"Max width/height px (default {DEFAULT_GUI_MAX_SIDE}).",
                     },
                 },
                 "additionalProperties": False,
@@ -207,9 +278,9 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "gui_act",
             "description": (
-                "Execute 1-30 GUI actions in sequence using original screen pixel coordinates, then return an updated screenshot. "
-                "Allowed types ONLY: click, double_click, drag, type, key, scroll, wait "
-                "(no triple_click — use click + key 'ctrl+a' to select a field)."
+                f"Execute 1-{MAX_ACTIONS_PER_CALL} GUI actions in sequence using original screen pixel coordinates, "
+                "then return an updated screenshot. Allowed types: click, double_click, drag, type, key, scroll, wait "
+                "(aliases left_click/right_click/middle_click normalized; triple_click expands to click + ctrl+a)."
             ),
             "parameters": {
                 "type": "object",
@@ -223,7 +294,7 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "properties": {
                                 "type": {
                                     "type": "string",
-                                    "enum": sorted(VALID_ACTION_TYPES),
+                                    "enum": sorted(VALID_ACTION_TYPES | ACTION_ALIASES),
                                 },
                                 "x": {"type": "number"},
                                 "y": {"type": "number"},
@@ -231,17 +302,20 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                                 "y1": {"type": "number"},
                                 "x2": {"type": "number"},
                                 "y2": {"type": "number"},
-                                "button": {"type": "string", "enum": ["left", "right"]},
+                                "button": {"type": "string", "enum": ["left", "middle", "right"]},
                                 "text": {"type": "string"},
                                 "key": {"type": "string"},
+                                "keys": {"type": "array", "items": {"type": "string"}},
+                                "dy": {"type": "number"},
                                 "delta_y": {"type": "number"},
                                 "direction": {"type": "string", "enum": ["up", "down"]},
                                 "amount": {"type": "integer"},
+                                "seconds": {"type": "number"},
                                 "ms": {"type": "integer"},
                             },
                             "required": ["type"],
                         },
-                        "description": "Ordered list of 1-30 GUI actions.",
+                        "description": f"Ordered list of 1-{MAX_ACTIONS_PER_CALL} GUI actions.",
                     },
                     "wait_after_ms": {
                         "type": "integer",
@@ -260,7 +334,7 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "max_side": {
                         "type": "integer",
-                        "description": "Max width/height px for returned screenshot (default 1280).",
+                        "description": f"Max width/height px for returned screenshot (default {DEFAULT_GUI_MAX_SIDE}).",
                     },
                 },
                 "required": ["actions"],
@@ -287,6 +361,7 @@ class ToolResult:
     image_path: str | None = None
     is_finish: bool = False
     is_error: bool = False
+    screen_changed: bool | None = None
 
 
 def truncate_middle(text: str, limit: int = MAX_TEXT_OUTPUT_CHARS) -> str:
@@ -321,7 +396,8 @@ _ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
     "read_file": {"path", "start_line", "end_line"},
     "write_file": {"path", "content"},
     "edit_file": {"path", "old_text", "new_text"},
-    "view_image": {"path", "max_side", "crop", "grid"},
+    "view_image": {"path", "paths", "max_side", "crop", "grid"},
+    "inspect_pdf": {"path", "paths", "pages", "dpi", "force_render"},
     "gui_screenshot": {"crop", "grid", "max_side"},
     "gui_act": {"actions", "wait_after_ms", "crop", "grid", "max_side"},
     "finish": {"summary"},
@@ -387,8 +463,26 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         if not isinstance(args.get("new_text"), str):
             return None, "Error: edit_file requires a string 'new_text'."
     elif tool_name == "view_image":
-        if not isinstance(args.get("path"), str) or not args["path"].strip():
-            return None, "Error: view_image requires a non-empty string 'path'."
+        has_path = args.get("path") is not None
+        has_paths = args.get("paths") is not None
+        if not has_path and not has_paths:
+            return None, "Error: view_image requires either 'path' or 'paths'."
+        if has_path and has_paths:
+            return None, "Error: view_image accepts either 'path' or 'paths', not both."
+        if has_path and (not isinstance(args.get("path"), str) or not args["path"].strip()):
+            return None, "Error: view_image 'path' must be a non-empty string."
+        if has_paths:
+            paths = args.get("paths")
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or len(paths) > MAX_CONTACT_SHEET_ITEMS
+                or not all(isinstance(p, str) and p.strip() for p in paths)
+            ):
+                return (
+                    None,
+                    f"Error: view_image 'paths' must be a list of 1-{MAX_CONTACT_SHEET_ITEMS} non-empty strings.",
+                )
         if "max_side" in args and args["max_side"] is not None:
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
                 return None, "Error: view_image 'max_side' must be an integer."
@@ -399,6 +493,36 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         if "grid" in args and args["grid"] is not None:
             if not isinstance(args["grid"], bool):
                 return None, "Error: view_image 'grid' must be a boolean."
+    elif tool_name == "inspect_pdf":
+        has_path = args.get("path") is not None
+        has_paths = args.get("paths") is not None
+        if not has_path and not has_paths:
+            return None, "Error: inspect_pdf requires either 'path' or 'paths'."
+        if has_path and has_paths:
+            return None, "Error: inspect_pdf accepts either 'path' or 'paths', not both."
+        if has_path and (not isinstance(args.get("path"), str) or not args["path"].strip()):
+            return None, "Error: inspect_pdf 'path' must be a non-empty string."
+        if has_paths:
+            paths = args.get("paths")
+            if (
+                not isinstance(paths, list)
+                or not paths
+                or len(paths) > MAX_PDF_BATCH_FILES
+                or not all(isinstance(p, str) and p.strip() for p in paths)
+            ):
+                return (
+                    None,
+                    f"Error: inspect_pdf 'paths' must be a list of 1-{MAX_PDF_BATCH_FILES} non-empty strings.",
+                )
+        if "pages" in args and args["pages"] is not None:
+            if not isinstance(args["pages"], str) or not args["pages"].strip():
+                return None, "Error: inspect_pdf 'pages' must be a non-empty string like '1-6' or '2,5'."
+        if "dpi" in args and args["dpi"] is not None:
+            if not isinstance(args["dpi"], int) or isinstance(args["dpi"], bool):
+                return None, "Error: inspect_pdf 'dpi' must be an integer."
+        if "force_render" in args and args["force_render"] is not None:
+            if not isinstance(args["force_render"], bool):
+                return None, "Error: inspect_pdf 'force_render' must be a boolean."
     elif tool_name == "gui_screenshot":
         if "max_side" in args and args["max_side"] is not None:
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
@@ -419,12 +543,17 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         for idx, act in enumerate(actions):
             if not isinstance(act, dict):
                 return None, f"Error: gui_act actions[{idx}] must be an object."
-            atype = str(act.get("type", "")).strip().lower()
-            if atype not in VALID_ACTION_TYPES:
+            raw_type = act.get("type")
+            atype = str(raw_type).strip().lower() if raw_type is not None else ""
+            if not atype and ("key" in act or "keys" in act):
+                atype = "key"
+            if atype == "screenshot":
+                continue
+            if atype not in VALID_ACTION_TYPES and atype not in ACTION_ALIASES:
                 return (
                     None,
                     f"Error: gui_act actions[{idx}] has invalid type {atype!r}. "
-                    f"Allowed: {sorted(VALID_ACTION_TYPES)}.",
+                    f"Allowed: {sorted(VALID_ACTION_TYPES | ACTION_ALIASES)}.",
                 )
         if "wait_after_ms" in args and args["wait_after_ms"] is not None:
             if not isinstance(args["wait_after_ms"], int) or isinstance(args["wait_after_ms"], bool):
@@ -524,7 +653,367 @@ def _encode_image(
         return f"data:{mime};base64,{b64}", desc
 
 
+def _parse_page_spec(spec: str, total_pages: int | None = None) -> list[int]:
+    """Parse a 1-indexed page selection like '1-6' or '2,5,8-10' into sorted unique page numbers."""
+    raw = (spec or "1-6").strip()
+    if not raw:
+        raise ValueError("Empty page specification.")
+    pages: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            bounds = part.split("-", 1)
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                raise ValueError(f"Invalid page range: {part!r}")
+            lo, hi = int(bounds[0].strip()), int(bounds[1].strip())
+            if lo < 1 or hi < lo:
+                raise ValueError(f"Invalid page range bounds: {part!r}")
+            if total_pages is not None and total_pages > 0:
+                hi = min(hi, total_pages)
+            else:
+                hi = min(hi, lo + 50)
+            for p in range(lo, hi + 1):
+                pages.add(p)
+        else:
+            if not part.isdigit():
+                raise ValueError(f"Invalid page number: {part!r}")
+            p = int(part)
+            if p < 1:
+                raise ValueError(f"Page number must be >= 1, got {p}")
+            if total_pages is None or total_pages <= 0 or p <= total_pages:
+                pages.add(p)
+    return sorted(pages)
+
+
+def _grid_dims(count: int) -> tuple[int, int]:
+    """Return (cols, rows) for 1..9 tiles: 1->1x1, 2->2x1, 3-4->2x2, 5-6->3x2, 7-9->3x3."""
+    if count <= 1:
+        return 1, 1
+    if count == 2:
+        return 2, 1
+    if count <= 4:
+        return 2, 2
+    if count <= 6:
+        return 3, 2
+    return 3, 3
+
+
+def _build_contact_sheet(
+    tiles: list[tuple[str, Image.Image]],
+    *,
+    max_side: int = DEFAULT_GRID_MAX_SIDE,
+) -> Image.Image:
+    """Composite 1-9 (label, image) tiles into one crisp labeled contact-sheet RGB image."""
+    from PIL import ImageDraw
+
+    if not tiles:
+        raise ValueError("Cannot build contact sheet with 0 tiles.")
+    max_side = max(400, min(int(max_side), 2048))
+    cols, rows = _grid_dims(len(tiles))
+    outer_pad = 10
+    gap = 10
+    banner_h = 28
+    border = 2
+
+    ratios = sorted(max(0.45, min(img.width / max(1.0, float(img.height)), 2.2)) for _, img in tiles)
+    target_ratio = ratios[len(ratios) // 2]
+
+    avail_w = max(100, max_side - 2 * outer_pad - (cols - 1) * gap)
+    avail_h = max(100, max_side - 2 * outer_pad - (rows - 1) * gap - rows * banner_h)
+    max_cw = avail_w / float(cols)
+    max_ch = avail_h / float(rows)
+
+    if max_cw / target_ratio <= max_ch:
+        cell_w = int(max_cw)
+        cell_h = max(60, int(round(cell_w / target_ratio)))
+    else:
+        cell_h = int(max_ch)
+        cell_w = max(60, int(round(cell_h * target_ratio)))
+
+    canvas_w = 2 * outer_pad + cols * cell_w + (cols - 1) * gap
+    canvas_h = 2 * outer_pad + rows * (cell_h + banner_h) + (rows - 1) * gap
+    canvas = Image.new("RGB", (canvas_w, canvas_h), (240, 242, 245))
+    draw = ImageDraw.Draw(canvas)
+    font = _load_label_font(15 if cell_w >= 320 else 12)
+
+    for idx, (label, raw_tile) in enumerate(tiles[: cols * rows]):
+        r = idx // cols
+        c = idx % cols
+        x0 = outer_pad + c * (cell_w + gap)
+        y0 = outer_pad + r * (cell_h + banner_h + gap)
+        x1 = x0 + cell_w
+        y1 = y0 + banner_h + cell_h
+
+        # Tile frame & white body
+        draw.rectangle([x0 - border, y0 - border, x1 + border, y1 + border], fill=(75, 85, 99))
+        draw.rectangle([x0, y0, x1, y1], fill=(255, 255, 255))
+        # Dark label banner
+        draw.rectangle([x0, y0, x1, y0 + banner_h], fill=(31, 41, 55))
+
+        clean_label = (label or f"Item {idx + 1}").strip()
+        max_text_w = max(20, cell_w - 14)
+        shown = clean_label
+        bbox = draw.textbbox((0, 0), shown, font=font)
+        if (bbox[2] - bbox[0]) > max_text_w:
+            while len(shown) > 4:
+                shown = shown[:-4] + "..."
+                bbox = draw.textbbox((0, 0), shown, font=font)
+                if (bbox[2] - bbox[0]) <= max_text_w:
+                    break
+        th = bbox[3] - bbox[1]
+        ty = y0 + max(2, (banner_h - th) // 2 - bbox[1])
+        draw.text((x0 + 7, ty), shown, fill=(255, 255, 255), font=font)
+
+        # Convert tile to RGB over white background if transparent
+        if raw_tile.mode in ("RGBA", "LA", "P"):
+            rgba = raw_tile.convert("RGBA")
+            rgb = Image.new("RGB", rgba.size, (255, 255, 255))
+            rgb.paste(rgba, mask=rgba.split()[-1])
+        elif raw_tile.mode != "RGB":
+            rgb = raw_tile.convert("RGB")
+        else:
+            rgb = raw_tile
+
+        tw, th_img = rgb.size
+        if tw > 0 and th_img > 0:
+            inner_w = max(1, cell_w - 4)
+            inner_h = max(1, cell_h - 4)
+            scale = min(inner_w / float(tw), inner_h / float(th_img))
+            nw = max(1, int(round(tw * scale)))
+            nh = max(1, int(round(th_img * scale)))
+            resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+            px = x0 + (cell_w - nw) // 2
+            py = y0 + banner_h + (cell_h - nh) // 2
+            canvas.paste(resized, (px, py))
+
+    return canvas
+
+
+def _xml_local_tag(tag: str) -> str:
+    """Strip XML namespace prefix '{uri}local' -> 'local'."""
+    if "}" in tag:
+        return tag.rsplit("}", 1)[1]
+    return tag
+
+
+def _extract_xlsx_text(local_path: Path) -> tuple[str, int]:
+    """Extract ALL sheets of an .xlsx/.xlsm workbook using stdlib zipfile + ElementTree.
+
+    Returns (formatted_text, sheet_count). Preserves exact cell coordinates (e.g. C5=val)
+    and formulas ([=...]) when present so column offsets are never lost.
+    """
+    with zipfile.ZipFile(local_path, "r") as zf:
+        names = set(zf.namelist())
+        if "xl/workbook.xml" not in names:
+            raise ValueError("Missing xl/workbook.xml in archive")
+
+        # 1. Shared strings table (handles both <t> and rich-text <r><t>)
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for elem in ss_root:
+                if _xml_local_tag(elem.tag) == "si":
+                    parts = [
+                        (node.text or "")
+                        for node in elem.iter()
+                        if _xml_local_tag(node.tag) == "t"
+                    ]
+                    shared_strings.append("".join(parts))
+
+        # 2. Relationships mapping rId -> normalized target path inside zip
+        rel_targets: dict[str, str] = {}
+        rels_path = "xl/_rels/workbook.xml.rels"
+        if rels_path in names:
+            rels_root = ET.fromstring(zf.read(rels_path))
+            for rel in rels_root:
+                if _xml_local_tag(rel.tag) != "Relationship":
+                    continue
+                rid = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "").strip()
+                if not rid or not target:
+                    continue
+                if target.startswith("/"):
+                    norm_target = posixpath.normpath(target.lstrip("/"))
+                else:
+                    norm_target = posixpath.normpath(posixpath.join("xl", target))
+                rel_targets[rid] = norm_target
+
+        # 3. Workbook sheet list in exact order
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheets: list[tuple[str, str, str]] = []  # (name, state, zip_path)
+        for elem in wb_root.iter():
+            if _xml_local_tag(elem.tag) != "sheet":
+                continue
+            sname = elem.attrib.get("name") or f"Sheet{len(sheets) + 1}"
+            state = elem.attrib.get("state", "visible")
+            rid = ""
+            for ak, av in elem.attrib.items():
+                if _xml_local_tag(ak) == "id":
+                    rid = av
+                    break
+            target_path = rel_targets.get(rid, "")
+            if not target_path or target_path not in names:
+                # Fallback by sheet index
+                guess = f"xl/worksheets/sheet{len(sheets) + 1}.xml"
+                if guess in names:
+                    target_path = guess
+            if target_path in names:
+                sheets.append((sname, state, target_path))
+
+        if not sheets:
+            raise ValueError("No worksheets found in workbook")
+
+        total_sheets = len(sheets)
+        out_lines: list[str] = []
+        for idx, (sname, state, spath) in enumerate(sheets, start=1):
+            state_note = f" [{state}]" if state and state != "visible" else ""
+            out_lines.append(f"=== Sheet {idx}/{total_sheets}: {sname}{state_note} ===")
+            sh_root = ET.fromstring(zf.read(spath))
+            row_count = 0
+            for elem in sh_root.iter():
+                if _xml_local_tag(elem.tag) != "row":
+                    continue
+                rnum = elem.attrib.get("r", "")
+                cell_parts: list[str] = []
+                for c in elem:
+                    if _xml_local_tag(c.tag) != "c":
+                        continue
+                    ref = c.attrib.get("r", "")
+                    ctype = c.attrib.get("t", "")
+                    val_text = ""
+                    formula_text = ""
+                    is_elem = None
+                    for child in c:
+                        lt = _xml_local_tag(child.tag)
+                        if lt == "v" and child.text is not None:
+                            val_text = child.text
+                        elif lt == "f" and child.text is not None:
+                            formula_text = child.text
+                        elif lt == "is":
+                            is_elem = child
+
+                    if ctype == "s":
+                        if val_text.isdigit():
+                            s_idx = int(val_text)
+                            val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else val_text
+                        else:
+                            val_str = val_text
+                    elif ctype == "inlineStr" and is_elem is not None:
+                        val_str = "".join(
+                            (n.text or "") for n in is_elem.iter() if _xml_local_tag(n.tag) == "t"
+                        )
+                    elif ctype == "b":
+                        val_str = "TRUE" if val_text == "1" else "FALSE"
+                    else:
+                        val_str = val_text
+
+                    val_str = val_str.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+                    if not val_str and not formula_text:
+                        continue
+                    entry = f"{ref}={val_str}" if ref else val_str
+                    if formula_text:
+                        entry += f" [={formula_text}]"
+                    cell_parts.append(entry)
+                if cell_parts:
+                    row_label = f"Row {rnum}" if rnum else "Row"
+                    out_lines.append(f"{row_label}: {' | '.join(cell_parts)}")
+                    row_count += 1
+            if row_count == 0:
+                out_lines.append("(empty sheet)")
+
+        return "\n".join(out_lines), total_sheets
+
+
+_DOCX_W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+
+
+def _docx_paragraph_text(p_elem: ET.Element) -> str:
+    """Extract clean text from a WordprocessingML <w:p> element."""
+    parts: list[str] = []
+    for node in p_elem.iter():
+        if node.tag == f"{_DOCX_W_NS}t" and node.text:
+            parts.append(node.text)
+        elif node.tag == f"{_DOCX_W_NS}tab":
+            parts.append("\t")
+        elif node.tag in (f"{_DOCX_W_NS}br", f"{_DOCX_W_NS}cr"):
+            parts.append(" ")
+    return "".join(parts).strip()
+
+
+def _extract_docx_text(local_path: Path) -> str:
+    """Extract ALL paragraphs and tables from a .docx file in document order via stdlib."""
+    with zipfile.ZipFile(local_path, "r") as zf:
+        if "word/document.xml" not in zf.namelist():
+            raise ValueError("Missing word/document.xml in archive")
+        root = ET.fromstring(zf.read("word/document.xml"))
+
+    body = root.find(f"{_DOCX_W_NS}body")
+    if body is None:
+        return ""
+
+    lines: list[str] = []
+    for child in body:
+        if child.tag == f"{_DOCX_W_NS}p":
+            txt = _docx_paragraph_text(child)
+            if txt:
+                lines.append(txt)
+        elif child.tag == f"{_DOCX_W_NS}tbl":
+            lines.append("--- [TABLE] ---")
+            for tr in child.findall(f"{_DOCX_W_NS}tr"):
+                cells: list[str] = []
+                for tc in tr.findall(f"{_DOCX_W_NS}tc"):
+                    p_texts = [
+                        t
+                        for t in (_docx_paragraph_text(p) for p in tc.findall(f"{_DOCX_W_NS}p"))
+                        if t
+                    ]
+                    cells.append(" / ".join(p_texts))
+                if any(c.strip() for c in cells):
+                    lines.append(" | ".join(cells))
+            lines.append("--- [/TABLE] ---")
+    return "\n".join(lines)
+
+
+def _binary_file_hint(path: str, size: int) -> str:
+    """Return an actionable extension-tailored error hint when read_file encounters binary data."""
+    ext = posixpath.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return (
+            f"Error: {path} appears to be a binary PDF ({size} bytes). "
+            f"Use inspect_pdf(path={path!r}) to get page count, extracted text, and auto-rendered contact sheets for scanned pages."
+        )
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"):
+        return (
+            f"Error: {path} appears to be a binary image ({size} bytes). "
+            f"Use view_image(path={path!r}) (or view_image(paths=[...]) for up to 6 images in a grid)."
+        )
+    if ext in (".xlsx", ".xls", ".xlsm"):
+        return (
+            f"Error: {path} appears to be a binary spreadsheet ({size} bytes). "
+            "Parse it via run_shell with Python openpyxl (or zipfile + xml.etree.ElementTree reading cell refs like r='C5' if openpyxl is unavailable)."
+        )
+    if ext in (".docx", ".pptx", ".odt", ".ods", ".odp"):
+        return (
+            f"Error: {path} appears to be a binary Office document ({size} bytes). "
+            "Parse it via run_shell with Python zipfile + xml.etree.ElementTree (or python-docx/openpyxl if installed)."
+        )
+    if ext in (".sqlite", ".sqlite3", ".db"):
+        return (
+            f"Error: {path} appears to be a binary SQLite database ({size} bytes). "
+            "Inspect it via run_shell with sqlite3 or Python's sqlite3 module."
+        )
+    if ext in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz"):
+        return (
+            f"Error: {path} appears to be a binary archive ({size} bytes). "
+            "List/extract it via run_shell using unzip -l or tar -tf."
+        )
+    return f"Error: {path} appears to be a binary file ({size} bytes). Use run_shell or view_image instead."
+
+
 _OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s`'\"(),;:\]}]+")
+_OUTPUT_DIR_RE = re.compile(r"/app/output/[^\s`'\"(),;:\]}]+/")
 
 
 def _extract_expected_output_paths(instruction: str) -> list[str]:
@@ -543,19 +1032,80 @@ def _extract_expected_output_paths(instruction: str) -> list[str]:
     return paths
 
 
+def _extract_expected_output_dirs(instruction: str) -> list[str]:
+    """Extract unique concrete /app/output/<subdir>/ directory paths from task instructions."""
+    seen: set[str] = set()
+    dirs: list[str] = []
+    for match in _OUTPUT_DIR_RE.findall(instruction or ""):
+        cleaned = match.rstrip(".,:;")
+        if not cleaned.endswith("/"):
+            cleaned += "/"
+        if cleaned == "/app/output/":
+            continue
+        if any(ch in cleaned for ch in ("*", "?", "<", ">", "{", "}")):
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            dirs.append(cleaned)
+    return dirs
+
+
 async def verify_expected_outputs(environment: BaseEnvironment, instruction: str) -> tuple[bool, str]:
-    """Deterministically verify /app/output/... files named in instruction before finish."""
+    """Deterministically verify /app/output/... files and subdirs named in instruction before finish."""
     expected = _extract_expected_output_paths(instruction)
-    if not expected:
-        return True, "No concrete /app/output/ file paths named in instruction."
+    expected_dirs = _extract_expected_output_dirs(instruction)
+    if not expected and not expected_dirs:
+        return True, "No concrete /app/output/ file or directory paths named in instruction."
 
     expected_b64 = base64.b64encode(json.dumps(expected).encode("utf-8")).decode("ascii")
+    dirs_b64 = base64.b64encode(json.dumps(expected_dirs).encode("utf-8")).decode("ascii")
     script = (
-        f"EXPECTED_B64={shlex.quote(expected_b64)} python3 - <<'PY'\n"
+        f"EXPECTED_B64={shlex.quote(expected_b64)} EXPECTED_DIRS_B64={shlex.quote(dirs_b64)} python3 - <<'PY'\n"
         "import base64, csv, json, os, zipfile\n"
         "expected = json.loads(base64.b64decode(os.environ['EXPECTED_B64']).decode('utf-8'))\n"
+        "expected_dirs = json.loads(base64.b64decode(os.environ.get('EXPECTED_DIRS_B64', 'W10=')).decode('utf-8'))\n"
         "errors = []\n"
+        "warnings = []\n"
         "ok_items = []\n"
+        "\n"
+        "def find_literal_newlines(obj, loc='$'):\n"
+        "    hits = []\n"
+        "    if isinstance(obj, str):\n"
+        "        if '\\\\n' in obj:\n"
+        "            hits.append(loc)\n"
+        "    elif isinstance(obj, dict):\n"
+        "        for k, v in obj.items():\n"
+        "            hits.extend(find_literal_newlines(v, f'{loc}.{k}'))\n"
+        "    elif isinstance(obj, list):\n"
+        "        for i, v in enumerate(obj[:50]):\n"
+        "            hits.extend(find_literal_newlines(v, f'{loc}[{i}]'))\n"
+        "    return hits\n"
+        "\n"
+        "REFUSED_STATUSES = {'REFUSED', 'REJECTED', 'DENIED', 'TU_CHOI', 'TỪ CHỐI'}\n"
+        "REASON_KEYS = ('reason_code', 'ma_ly_do', 'ly_do')\n"
+        "\n"
+        "def find_missing_reason_codes(obj, loc='$'):\n"
+        "    hits = []\n"
+        "    if isinstance(obj, dict):\n"
+        "        status_val = None\n"
+        "        for sk in ('status', 'trang_thai'):\n"
+        "            sv = obj.get(sk)\n"
+        "            if isinstance(sv, str) and sv.strip().upper() in REFUSED_STATUSES:\n"
+        "                status_val = sv.strip()\n"
+        "                break\n"
+        "        if status_val is not None:\n"
+        "            for rk in REASON_KEYS:\n"
+        "                if rk in obj:\n"
+        "                    rv = obj[rk]\n"
+        "                    if rv is None or (isinstance(rv, str) and not rv.strip()):\n"
+        "                        hits.append((loc, status_val, rk))\n"
+        "        for k, v in obj.items():\n"
+        "            hits.extend(find_missing_reason_codes(v, f'{loc}.{k}'))\n"
+        "    elif isinstance(obj, list):\n"
+        "        for i, v in enumerate(obj[:200]):\n"
+        "            hits.extend(find_missing_reason_codes(v, f'{loc}[{i}]'))\n"
+        "    return hits\n"
+        "\n"
         "for path in expected:\n"
         "    if not os.path.exists(path):\n"
         "        errors.append(f'MISSING: {path}')\n"
@@ -571,12 +1121,27 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "    try:\n"
         "        if lower.endswith('.json'):\n"
         "            with open(path, 'r', encoding='utf-8') as f:\n"
-        "                json.load(f)\n"
+        "                obj = json.load(f)\n"
+        "            if obj == {} or obj == []:\n"
+        "                errors.append(f'EMPTY_JSON: {path} (empty {type(obj).__name__})')\n"
+        "                continue\n"
+        "            mrc_hits = find_missing_reason_codes(obj)\n"
+        "            for loc, status_val, rk in mrc_hits:\n"
+        "                errors.append(f'MISSING_REASON_CODE: {path} at {loc} has status={status_val!r} with empty/null {rk}')\n"
+        "            nl_hits = find_literal_newlines(obj)\n"
+        "            if nl_hits:\n"
+        "                sample = ', '.join(nl_hits[:3])\n"
+        "                warnings.append(f'LITERAL_BACKSLASH_N: {path} contains literal \\\\n at {sample} (check escaping)')\n"
+        "            if mrc_hits:\n"
+        "                continue\n"
         "        elif lower.endswith('.csv'):\n"
         "            with open(path, 'r', encoding='utf-8', newline='') as f:\n"
         "                rows = [r for r in csv.reader(f) if any(cell.strip() for cell in r)]\n"
         "            if not rows:\n"
         "                errors.append(f'EMPTY_CSV: {path} (0 non-empty rows)')\n"
+        "                continue\n"
+        "            if len(rows) == 1:\n"
+        "                errors.append(f'EMPTY_CSV: {path} (header only, 0 data rows)')\n"
         "                continue\n"
         "        elif lower.endswith('.xlsx'):\n"
         "            if not zipfile.is_zipfile(path):\n"
@@ -600,6 +1165,28 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "        continue\n"
         "    ok_items.append(f'{path} ({size}B)')\n"
         "\n"
+        "for dpath in expected_dirs:\n"
+        "    d = dpath.rstrip('/')\n"
+        "    if not os.path.exists(d):\n"
+        "        errors.append(f'MISSING_DIR: {dpath}')\n"
+        "        continue\n"
+        "    if not os.path.isdir(d):\n"
+        "        errors.append(f'NOT_A_DIR: {dpath}')\n"
+        "        continue\n"
+        "    non_empty = 0\n"
+        "    for root, _, files in os.walk(d):\n"
+        "        for name in files:\n"
+        "            fp = os.path.join(root, name)\n"
+        "            try:\n"
+        "                if os.path.isfile(fp) and os.path.getsize(fp) > 0:\n"
+        "                    non_empty += 1\n"
+        "            except OSError:\n"
+        "                pass\n"
+        "    if non_empty == 0:\n"
+        "        errors.append(f'EMPTY_DIR: {dpath} (0 non-empty files)')\n"
+        "        continue\n"
+        "    ok_items.append(f'{dpath} ({non_empty} files)')\n"
+        "\n"
         "listing = []\n"
         "out_dir = '/app/output'\n"
         "if os.path.isdir(out_dir):\n"
@@ -611,7 +1198,8 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "                listing.append(f'{fp} ({os.path.getsize(fp)}B)')\n"
         "            except OSError:\n"
         "                listing.append(fp)\n"
-        "print(json.dumps({'ok': len(errors) == 0, 'errors': errors, 'verified': ok_items, 'listing': listing[:60]}))\n"
+        "extra_count = max(0, len(listing) - 40)\n"
+        "print(json.dumps({'ok': len(errors) == 0, 'errors': errors, 'warnings': warnings, 'verified': ok_items, 'listing': listing[:40], 'extra_count': extra_count}))\n"
         "PY"
     )
     try:
@@ -622,21 +1210,31 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         data = json.loads(stdout.splitlines()[-1])
         ok = bool(data.get("ok"))
         errors = data.get("errors") or []
+        warnings = data.get("warnings") or []
         verified = data.get("verified") or []
         listing = data.get("listing") or []
+        extra_count = int(data.get("extra_count") or 0)
+        listing_str = ", ".join(listing)
+        if extra_count > 0:
+            listing_str += f" (+{extra_count} more)"
+
         if ok:
             parts = [f"All expected outputs verified: {', '.join(verified)}."]
-            if listing:
-                parts.append(f"/app/output files: {', '.join(listing)}")
+            if warnings:
+                parts.append(f"Warnings: {'; '.join(warnings)}.")
+            if listing_str:
+                parts.append(f"/app/output files: {listing_str}")
             return True, " ".join(parts)
 
         lines = ["Output verification FAILED — fix before calling finish:"]
         for err in errors:
             lines.append(f"- {err}")
+        for warn in warnings:
+            lines.append(f"- WARNING: {warn}")
         if verified:
             lines.append(f"Valid: {', '.join(verified)}")
         lines.append(
-            f"Current /app/output contents: {', '.join(listing) if listing else '(empty or missing)'}"
+            f"Current /app/output contents: {listing_str if listing_str else '(empty or missing)'}"
         )
         return False, "\n".join(lines)
     except Exception as exc:
@@ -695,11 +1293,42 @@ class ToolExecutor:
                     new_text=args["new_text"],
                 )
             if tool_name == "view_image":
+                paths = args.get("paths")
+                if paths is not None:
+                    default_side = DEFAULT_GRID_MAX_SIDE if len(paths) > 1 else DEFAULT_IMAGE_MAX_SIDE
+                    return await self._view_images(
+                        paths=paths,
+                        max_side=int(args.get("max_side") or default_side),
+                        crop=args.get("crop"),
+                        grid=bool(args.get("grid", False)),
+                    )
                 return await self._view_image(
                     path=args["path"],
                     max_side=int(args.get("max_side") or DEFAULT_IMAGE_MAX_SIDE),
                     crop=args.get("crop"),
                     grid=bool(args.get("grid", False)),
+                )
+            if tool_name == "inspect_pdf":
+                paths = args.get("paths")
+                if paths is not None:
+                    if len(paths) == 1:
+                        return await self._inspect_pdf(
+                            path=paths[0],
+                            pages=str(args.get("pages") or "1-6"),
+                            dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
+                            force_render=bool(args.get("force_render", False)),
+                        )
+                    return await self._inspect_pdfs(
+                        paths=paths,
+                        pages=str(args.get("pages") or "1-6"),
+                        dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
+                        force_render=bool(args.get("force_render", False)),
+                    )
+                return await self._inspect_pdf(
+                    path=args["path"],
+                    pages=str(args.get("pages") or "1-6"),
+                    dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
+                    force_render=bool(args.get("force_render", False)),
                 )
             if tool_name == "gui_screenshot":
                 if self._gui is None:
@@ -767,24 +1396,42 @@ class ToolExecutor:
         fd, tmp_name = tempfile.mkstemp(prefix="vnpt_read_")
         os.close(fd)
         tmp_path = Path(tmp_name)
+        ext = posixpath.splitext(path)[1].lower()
+        header_tag = ""
+        extracted_text: str | None = None
+        raw: bytes = b""
         try:
             await self._env.download_file(source_path=path, target_path=tmp_path)
             raw = tmp_path.read_bytes()
+            if ext in (".xlsx", ".xlsm"):
+                try:
+                    extracted_text, sheet_count = _extract_xlsx_text(tmp_path)
+                    header_tag = f"XLSX, {sheet_count} sheet(s), "
+                except Exception:
+                    extracted_text = None
+            elif ext == ".docx":
+                try:
+                    extracted_text = _extract_docx_text(tmp_path)
+                    header_tag = "DOCX, "
+                except Exception:
+                    extracted_text = None
         except Exception as exc:
             return ToolResult(text=f"Error reading {path}: {exc}", is_error=True)
         finally:
             tmp_path.unlink(missing_ok=True)
 
-        if b"\x00" in raw[:4096]:
-            return ToolResult(
-                text=f"Error: {path} appears to be a binary file ({len(raw)} bytes). Use run_shell or view_image instead.",
-                is_error=True,
-            )
-
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            text = raw.decode("utf-8", errors="replace")
+        if extracted_text is not None:
+            text = extracted_text
+        else:
+            if b"\x00" in raw[:4096]:
+                return ToolResult(
+                    text=_binary_file_hint(path, len(raw)),
+                    is_error=True,
+                )
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                text = raw.decode("utf-8", errors="replace")
 
         lines = text.splitlines()
         total = len(lines)
@@ -793,7 +1440,7 @@ class ToolExecutor:
 
         selected = lines[start - 1 : end]
         numbered = [f"{idx}: {line}" for idx, line in enumerate(selected, start=start)]
-        header = f"File: {path} (lines {start}-{min(end, total)} of {total})"
+        header = f"File: {path} ({header_tag}lines {start}-{min(end, total)} of {total})"
         body = truncate_middle("\n".join(numbered))
         return ToolResult(text=f"{header}\n{body}")
 
@@ -884,3 +1531,827 @@ class ToolExecutor:
             return ToolResult(text=f"Error loading image {path}: {exc}", is_error=True)
         finally:
             tmp_path.unlink(missing_ok=True)
+
+    async def _view_images(
+        self,
+        paths: list[str],
+        max_side: int = DEFAULT_GRID_MAX_SIDE,
+        crop: list[int | float] | None = None,
+        grid: bool = False,
+    ) -> ToolResult:
+        if len(paths) == 1:
+            return await self._view_image(path=paths[0], max_side=max_side, crop=crop, grid=grid)
+
+        tmp_paths: list[Path] = []
+        tiles: list[tuple[str, Image.Image]] = []
+        try:
+            for p in paths[:MAX_CONTACT_SHEET_ITEMS]:
+                fd, tmp_name = tempfile.mkstemp(prefix="vnpt_imgs_")
+                os.close(fd)
+                tp = Path(tmp_name)
+                tmp_paths.append(tp)
+                await self._env.download_file(source_path=p, target_path=tp)
+                with Image.open(tp) as raw_img:
+                    img = ImageOps.exif_transpose(raw_img).copy()
+                tiles.append((posixpath.basename(p) or p, img))
+
+            sheet = _build_contact_sheet(tiles, max_side=max_side)
+            data_uri, mime, nbytes = _encode_pil_image(sheet)
+            cols, rows = _grid_dims(len(tiles))
+            names = ", ".join(posixpath.basename(p) for p in paths[:MAX_CONTACT_SHEET_ITEMS])
+            desc = (
+                f"view_image(grid {cols}x{rows}, {len(tiles)} images: {names}): "
+                f"sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"
+            )
+            return ToolResult(
+                text=desc,
+                image_data_uri=data_uri,
+                image_path=f"grid:{','.join(posixpath.basename(p) for p in paths[:MAX_CONTACT_SHEET_ITEMS])}",
+            )
+        except Exception as exc:
+            return ToolResult(text=f"Error loading images {paths}: {exc}", is_error=True)
+        finally:
+            for tp in tmp_paths:
+                tp.unlink(missing_ok=True)
+
+    async def _inspect_pdf(
+        self,
+        path: str,
+        pages: str = "1-6",
+        dpi: int = DEFAULT_PDF_DPI,
+        force_render: bool = False,
+    ) -> ToolResult:
+        dpi_clamped = max(80, min(int(dpi), 250))
+        try:
+            # Validate page syntax early before container exec.
+            _parse_page_spec(pages, total_pages=None)
+        except ValueError as exc:
+            return ToolResult(text=f"Error: invalid inspect_pdf 'pages' argument: {exc}", is_error=True)
+
+        # Step 1: single exec call for page count + per-page text extraction + render candidacy.
+        params_b64 = base64.b64encode(
+            json.dumps(
+                {
+                    "path": path,
+                    "pages": pages,
+                    "force_render": bool(force_render),
+                    "min_chars": SCANNED_PAGE_MIN_CHARS,
+                    "max_text_pages": MAX_PDF_TEXT_PAGES,
+                    "max_render_pages": MAX_CONTACT_SHEET_ITEMS,
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        step1_script = (
+            f"PDF_PARAMS_B64={shlex.quote(params_b64)} python3 - <<'PY'\n"
+            "import base64, json, os, re, shutil, subprocess, sys\n"
+            "cfg = json.loads(base64.b64decode(os.environ['PDF_PARAMS_B64']).decode('utf-8'))\n"
+            "path = cfg['path']\n"
+            "spec = (cfg['pages'] or '1-6').strip()\n"
+            "force_render = bool(cfg['force_render'])\n"
+            "min_chars = int(cfg['min_chars'])\n"
+            "max_text_pages = int(cfg['max_text_pages'])\n"
+            "max_render_pages = int(cfg['max_render_pages'])\n"
+            "\n"
+            "if not os.path.exists(path):\n"
+            "    print(json.dumps({'ok': False, 'error': f'File not found: {path}'}))\n"
+            "    sys.exit(0)\n"
+            "if not os.path.isfile(path):\n"
+            "    print(json.dumps({'ok': False, 'error': f'Not a file: {path}'}))\n"
+            "    sys.exit(0)\n"
+            "\n"
+            "size = os.path.getsize(path)\n"
+            "has_pdfinfo = bool(shutil.which('pdfinfo'))\n"
+            "has_pdftotext = bool(shutil.which('pdftotext'))\n"
+            "has_pdftoppm = bool(shutil.which('pdftoppm'))\n"
+            "\n"
+            "pypdf_reader = None\n"
+            "fitz_doc = None\n"
+            "total_pages = None\n"
+            "\n"
+            "if has_pdfinfo:\n"
+            "    r = subprocess.run(['pdfinfo', path], capture_output=True, text=True, timeout=15)\n"
+            "    if r.returncode == 0:\n"
+            "        m = re.search(r'^Pages:\\s*(\\d+)', r.stdout, re.M)\n"
+            "        if m:\n"
+            "            total_pages = int(m.group(1))\n"
+            "\n"
+            "if total_pages is None:\n"
+            "    for mod in ('pypdf', 'PyPDF2'):\n"
+            "        try:\n"
+            "            m = __import__(mod)\n"
+            "            pypdf_reader = m.PdfReader(path)\n"
+            "            total_pages = len(pypdf_reader.pages)\n"
+            "            break\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "\n"
+            "if total_pages is None:\n"
+            "    try:\n"
+            "        import fitz\n"
+            "        fitz_doc = fitz.open(path)\n"
+            "        total_pages = len(fitz_doc)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "\n"
+            "req = set()\n"
+            "for tok in spec.split(','):\n"
+            "    part = tok.strip()\n"
+            "    if not part:\n"
+            "        continue\n"
+            "    if '-' in part:\n"
+            "        a, b = part.split('-', 1)\n"
+            "        lo, hi = int(a.strip()), int(b.strip())\n"
+            "        if total_pages is not None and total_pages > 0:\n"
+            "            hi = min(hi, total_pages)\n"
+            "        for p in range(max(1, lo), hi + 1):\n"
+            "            req.add(p)\n"
+            "    else:\n"
+            "        p = int(part)\n"
+            "        if p >= 1 and (total_pages is None or total_pages <= 0 or p <= total_pages):\n"
+            "            req.add(p)\n"
+            "\n"
+            "req_sorted = sorted(req)\n"
+            "truncated_text_pages = max(0, len(req_sorted) - max_text_pages)\n"
+            "req_sorted = req_sorted[:max_text_pages]\n"
+            "\n"
+            "pdf_cache = {'reader': pypdf_reader, 'fitz': fitz_doc}\n"
+            "def extract_page(p):\n"
+            "    if has_pdftotext:\n"
+            "        r = subprocess.run(['pdftotext', '-f', str(p), '-l', str(p), '-layout', path, '-'], capture_output=True, text=True, timeout=15)\n"
+            "        if r.returncode == 0:\n"
+            "            return r.stdout, 'pdftotext'\n"
+            "    if pdf_cache['reader'] is None:\n"
+            "        for mod in ('pypdf', 'PyPDF2'):\n"
+            "            try:\n"
+            "                m = __import__(mod)\n"
+            "                pdf_cache['reader'] = m.PdfReader(path)\n"
+            "                break\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "    if pdf_cache['reader'] is not None:\n"
+            "        try:\n"
+            "            return (pdf_cache['reader'].pages[p - 1].extract_text() or ''), 'pypdf'\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "    if pdf_cache['fitz'] is None:\n"
+            "        try:\n"
+            "            import fitz\n"
+            "            pdf_cache['fitz'] = fitz.open(path)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "    if pdf_cache['fitz'] is not None:\n"
+            "        try:\n"
+            "            return (pdf_cache['fitz'][p - 1].get_text() or ''), 'fitz'\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "    return '', 'none'\n"
+            "\n"
+            "page_texts = {}\n"
+            "page_chars = {}\n"
+            "scanned = []\n"
+            "extractor = 'none'\n"
+            "for p in req_sorted:\n"
+            "    txt, ext_used = extract_page(p)\n"
+            "    if extractor == 'none' and ext_used != 'none':\n"
+            "        extractor = ext_used\n"
+            "    non_ws = len(''.join(txt.split()))\n"
+            "    page_texts[str(p)] = txt\n"
+            "    page_chars[str(p)] = non_ws\n"
+            "    if non_ws < min_chars:\n"
+            "        scanned.append(p)\n"
+            "\n"
+            "has_fitz = fitz_doc is not None\n"
+            "if not has_fitz:\n"
+            "    try:\n"
+            "        import fitz  # noqa: F401\n"
+            "        has_fitz = True\n"
+            "    except Exception:\n"
+            "        has_fitz = False\n"
+            "\n"
+            "candidates = req_sorted if force_render else scanned\n"
+            "render_pages = candidates[:max_render_pages]\n"
+            "omitted_render = candidates[max_render_pages:]\n"
+            "print(json.dumps({\n"
+            "    'ok': True,\n"
+            "    'size': size,\n"
+            "    'total_pages': total_pages,\n"
+            "    'requested_pages': req_sorted,\n"
+            "    'truncated_text_pages': truncated_text_pages,\n"
+            "    'page_texts': page_texts,\n"
+            "    'page_chars': page_chars,\n"
+            "    'scanned_pages': scanned,\n"
+            "    'render_pages': render_pages,\n"
+            "    'omitted_render_pages': omitted_render,\n"
+            "    'extractor': extractor,\n"
+            "    'has_pdftoppm': has_pdftoppm,\n"
+            "    'has_fitz': has_fitz,\n"
+            "}))\n"
+            "PY"
+        )
+        res1 = await self._env.exec(command=step1_script, timeout_sec=45)
+        raw_out = (res1.stdout or "").strip()
+        if not raw_out:
+            err = (res1.stderr or f"exit_code={res1.return_code}").strip()[:300]
+            return ToolResult(text=f"Error inspecting PDF {path}: {err}", is_error=True)
+        try:
+            info = json.loads(raw_out.splitlines()[-1])
+        except json.JSONDecodeError:
+            return ToolResult(text=f"Error inspecting PDF {path}: invalid output: {raw_out[:300]}", is_error=True)
+        if not info.get("ok"):
+            return ToolResult(text=f"Error inspecting PDF {path}: {info.get('error', 'unknown error')}", is_error=True)
+
+        total_pages = info.get("total_pages")
+        req_pages: list[int] = info.get("requested_pages") or []
+        page_texts: dict[str, str] = info.get("page_texts") or {}
+        page_chars: dict[str, int] = info.get("page_chars") or {}
+        scanned_pages: list[int] = info.get("scanned_pages") or []
+        render_pages: list[int] = (info.get("render_pages") or [])[:MAX_CONTACT_SHEET_ITEMS]
+        omitted_render: list[int] = info.get("omitted_render_pages") or []
+        extractor = info.get("extractor") or "none"
+        has_pdftoppm = bool(info.get("has_pdftoppm"))
+        has_fitz = bool(info.get("has_fitz"))
+
+        header_lines = [
+            f"inspect_pdf({path}): total_pages={total_pages if total_pages is not None else 'unknown'}, "
+            f"size={info.get('size', '?')}B, requested={pages!r} -> {req_pages}, extractor={extractor}"
+        ]
+        if scanned_pages:
+            header_lines.append(
+                f"scanned/low-text pages (<{SCANNED_PAGE_MIN_CHARS} non-ws chars): {scanned_pages}"
+            )
+        if omitted_render:
+            header_lines.append(
+                f"NOTE: render capped at {MAX_CONTACT_SHEET_ITEMS} pages; omitted={omitted_render}. "
+                f"Call inspect_pdf(path={path!r}, pages=...) for remaining pages."
+            )
+        if total_pages is not None and req_pages and max(req_pages) < total_pages:
+            header_lines.append(
+                f"NOTE: PDF has {total_pages} pages (last inspected: {max(req_pages)})."
+            )
+        if info.get("truncated_text_pages"):
+            header_lines.append(
+                f"NOTE: text extraction capped at {MAX_PDF_TEXT_PAGES} pages per call."
+            )
+
+        body_blocks: list[str] = []
+        raw_texts: dict[int, str] = {p: (page_texts.get(str(p)) or "").strip() for p in req_pages}
+        total_raw_len = sum(len(raw_texts[p]) for p in req_pages)
+        text_budget = MAX_PDF_TEXT_OUTPUT_CHARS - 1000
+        truncated_pages: list[int] = []
+
+        if total_raw_len <= text_budget:
+            for p in req_pages:
+                txt = raw_texts[p]
+                nchars = int(page_chars.get(str(p), 0))
+                if nchars < SCANNED_PAGE_MIN_CHARS:
+                    tag = "[SCANNED/LOW-TEXT]"
+                    preview = txt if txt else "(no extractable text)"
+                else:
+                    tag = f"[{nchars} non-ws chars]"
+                    preview = txt
+                body_blocks.append(f"--- Page {p} {tag} ---\n{preview}")
+        else:
+            non_empty_pages = [
+                p for p in req_pages if int(page_chars.get(str(p), 0)) >= SCANNED_PAGE_MIN_CHARS
+            ]
+            non_empty_total = sum(len(raw_texts[p]) for p in non_empty_pages)
+            for p in req_pages:
+                txt = raw_texts[p]
+                nchars = int(page_chars.get(str(p), 0))
+                if nchars < SCANNED_PAGE_MIN_CHARS:
+                    tag = "[SCANNED/LOW-TEXT]"
+                    preview = truncate_middle(txt, limit=250) if txt else "(no extractable text)"
+                    if len(txt) > 250:
+                        truncated_pages.append(p)
+                else:
+                    share = int(text_budget * (len(txt) / max(1, non_empty_total)))
+                    limit = max(800, share)
+                    tag = f"[{nchars} non-ws chars]"
+                    if len(txt) > limit:
+                        preview = truncate_middle(txt, limit=limit)
+                        truncated_pages.append(p)
+                    else:
+                        preview = txt
+                body_blocks.append(f"--- Page {p} {tag} ---\n{preview}")
+
+        if truncated_pages:
+            header_lines.append(
+                f"WARNING: PDF text truncated on page(s) {truncated_pages} — "
+                f"re-call inspect_pdf(path={path!r}, pages=\"<p>\") to read full text without missing clauses!"
+            )
+
+        # Step 2: render scanned (or forced) pages up to 6 and build one labeled contact sheet.
+        image_data_uri: str | None = None
+        if render_pages:
+            if not has_pdftoppm and not has_fitz:
+                header_lines.append(
+                    "WARNING: neither pdftoppm nor PyMuPDF (fitz) available in container; cannot render scanned pages."
+                )
+            else:
+                render_params_b64 = base64.b64encode(
+                    json.dumps(
+                        {
+                            "path": path,
+                            "render_pages": render_pages,
+                            "dpi": dpi_clamped,
+                            "use_pdftoppm": has_pdftoppm,
+                        }
+                    ).encode("utf-8")
+                ).decode("ascii")
+                step2_script = (
+                    f"PDF_RENDER_B64={shlex.quote(render_params_b64)} python3 - <<'PY'\n"
+                    "import base64, json, os, shutil, subprocess, sys, tempfile\n"
+                    "cfg = json.loads(base64.b64decode(os.environ['PDF_RENDER_B64']).decode('utf-8'))\n"
+                    "path = cfg['path']\n"
+                    "pages = [int(p) for p in cfg['render_pages']][:6]\n"
+                    "dpi = int(cfg['dpi'])\n"
+                    "use_pdftoppm = bool(cfg['use_pdftoppm'])\n"
+                    "tmp_dir = tempfile.mkdtemp(prefix='_harness_pdf_')\n"
+                    "files = {}\n"
+                    "errs = []\n"
+                    "if use_pdftoppm:\n"
+                    "    for p in pages:\n"
+                    "        prefix = os.path.join(tmp_dir, f'page_{p}')\n"
+                    "        r = subprocess.run(\n"
+                    "            ['pdftoppm', '-png', '-r', str(dpi), '-f', str(p), '-l', str(p), '-singlefile', path, prefix],\n"
+                    "            capture_output=True, text=True, timeout=30\n"
+                    "        )\n"
+                    "        out_png = prefix + '.png'\n"
+                    "        if r.returncode == 0 and os.path.isfile(out_png):\n"
+                    "            files[str(p)] = out_png\n"
+                    "        else:\n"
+                    "            errs.append(f'p{p}: {(r.stderr or r.stdout).strip()[:120]}')\n"
+                    "else:\n"
+                    "    try:\n"
+                    "        import fitz\n"
+                    "        doc = fitz.open(path)\n"
+                    "        zoom = dpi / 72.0\n"
+                    "        mat = fitz.Matrix(zoom, zoom)\n"
+                    "        for p in pages:\n"
+                    "            out_png = os.path.join(tmp_dir, f'page_{p}.png')\n"
+                    "            pix = doc[p - 1].get_pixmap(matrix=mat)\n"
+                    "            pix.save(out_png)\n"
+                    "            files[str(p)] = out_png\n"
+                    "    except Exception as exc:\n"
+                    "        errs.append(str(exc))\n"
+                    "print(json.dumps({'tmp_dir': tmp_dir, 'files': files, 'errors': errs}))\n"
+                    "PY"
+                )
+                res2 = await self._env.exec(command=step2_script, timeout_sec=60)
+                remote_tmp_dir = ""
+                host_tmps: list[Path] = []
+                try:
+                    r2_out = (res2.stdout or "").strip()
+                    r2_data = json.loads(r2_out.splitlines()[-1]) if r2_out else {}
+                    remote_tmp_dir = str(r2_data.get("tmp_dir") or "")
+                    rendered_files: dict[str, str] = r2_data.get("files") or {}
+                    render_errs: list[str] = r2_data.get("errors") or []
+                    if render_errs:
+                        header_lines.append(f"render_warnings: {'; '.join(render_errs)}")
+
+                    tiles: list[tuple[str, Image.Image]] = []
+                    for p in render_pages:
+                        remote_png = rendered_files.get(str(p))
+                        if not remote_png:
+                            continue
+                        fd, tmp_name = tempfile.mkstemp(prefix=f"vnpt_pdf_p{p}_", suffix=".png")
+                        os.close(fd)
+                        tp = Path(tmp_name)
+                        host_tmps.append(tp)
+                        await self._env.download_file(source_path=remote_png, target_path=tp)
+                        with Image.open(tp) as raw_img:
+                            tiles.append((f"Page {p}", ImageOps.exif_transpose(raw_img).copy()))
+
+                    if tiles:
+                        sheet_max = DEFAULT_IMAGE_MAX_SIDE if len(tiles) == 1 else DEFAULT_GRID_MAX_SIDE
+                        sheet = _build_contact_sheet(tiles, max_side=sheet_max)
+                        image_data_uri, mime, nbytes = _encode_pil_image(sheet)
+                        cols, rows = _grid_dims(len(tiles))
+                        rendered_nums = [int(lbl.split()[-1]) for lbl, _ in tiles]
+                        header_lines.append(
+                            f"rendered_contact_sheet: pages={rendered_nums}, layout={cols}x{rows}, "
+                            f"dpi={dpi_clamped}, sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"
+                        )
+                except Exception as exc:
+                    header_lines.append(f"render_error: {type(exc).__name__}: {exc}")
+                finally:
+                    for tp in host_tmps:
+                        tp.unlink(missing_ok=True)
+                    if remote_tmp_dir:
+                        await self._env.exec(
+                            command=f"rm -rf {shlex.quote(remote_tmp_dir)}",
+                            timeout_sec=10,
+                        )
+
+        full_text = truncate_middle(
+            "\n".join(header_lines + [""] + body_blocks),
+            limit=MAX_PDF_TEXT_OUTPUT_CHARS,
+        )
+        return ToolResult(
+            text=full_text,
+            image_data_uri=image_data_uri,
+            image_path=path if image_data_uri else None,
+        )
+
+    async def _inspect_pdfs(
+        self,
+        paths: list[str],
+        pages: str = "1-6",
+        dpi: int = DEFAULT_PDF_DPI,
+        force_render: bool = False,
+    ) -> ToolResult:
+        """Batch-inspect 2-6 PDFs in one exec call; render up to 9 scanned tiles in a 3x3 grid."""
+        batch_paths = list(paths[:MAX_PDF_BATCH_FILES])
+        if len(batch_paths) == 1:
+            return await self._inspect_pdf(
+                path=batch_paths[0], pages=pages, dpi=dpi, force_render=force_render
+            )
+
+        dpi_clamped = max(80, min(int(dpi), 250))
+        try:
+            _parse_page_spec(pages, total_pages=None)
+        except ValueError as exc:
+            return ToolResult(text=f"Error: invalid inspect_pdf 'pages' argument: {exc}", is_error=True)
+
+        # Step 1: extract page counts & text for ALL PDFs in one container exec call.
+        params_b64 = base64.b64encode(
+            json.dumps(
+                {
+                    "paths": batch_paths,
+                    "pages": pages,
+                    "force_render": bool(force_render),
+                    "min_chars": SCANNED_PAGE_MIN_CHARS,
+                    "max_text_pages": MAX_PDF_TEXT_PAGES,
+                    "max_render_tiles": MAX_PDF_BATCH_TILES,
+                }
+            ).encode("utf-8")
+        ).decode("ascii")
+        step1_script = (
+            f"PDF_BATCH_B64={shlex.quote(params_b64)} python3 - <<'PY'\n"
+            "import base64, json, os, re, shutil, subprocess\n"
+            "cfg = json.loads(base64.b64decode(os.environ['PDF_BATCH_B64']).decode('utf-8'))\n"
+            "paths = cfg['paths']\n"
+            "spec = (cfg['pages'] or '1-6').strip()\n"
+            "force_render = bool(cfg['force_render'])\n"
+            "min_chars = int(cfg['min_chars'])\n"
+            "max_text_pages = int(cfg['max_text_pages'])\n"
+            "max_render_tiles = int(cfg['max_render_tiles'])\n"
+            "\n"
+            "has_pdfinfo = bool(shutil.which('pdfinfo'))\n"
+            "has_pdftotext = bool(shutil.which('pdftotext'))\n"
+            "has_pdftoppm = bool(shutil.which('pdftoppm'))\n"
+            "has_fitz = False\n"
+            "try:\n"
+            "    import fitz  # noqa: F401\n"
+            "    has_fitz = True\n"
+            "except Exception:\n"
+            "    pass\n"
+            "\n"
+            "def parse_req(total_pages):\n"
+            "    req = set()\n"
+            "    for tok in spec.split(','):\n"
+            "        part = tok.strip()\n"
+            "        if not part:\n"
+            "            continue\n"
+            "        if '-' in part:\n"
+            "            a, b = part.split('-', 1)\n"
+            "            lo, hi = int(a.strip()), int(b.strip())\n"
+            "            if total_pages is not None and total_pages > 0:\n"
+            "                hi = min(hi, total_pages)\n"
+            "            for p in range(max(1, lo), hi + 1):\n"
+            "                req.add(p)\n"
+            "        else:\n"
+            "            p = int(part)\n"
+            "            if p >= 1 and (total_pages is None or total_pages <= 0 or p <= total_pages):\n"
+            "                req.add(p)\n"
+            "    return sorted(req)[:max_text_pages]\n"
+            "\n"
+            "docs = []\n"
+            "candidate_lists = []\n"
+            "for idx, path in enumerate(paths):\n"
+            "    if not os.path.exists(path):\n"
+            "        docs.append({'idx': idx, 'path': path, 'ok': False, 'error': f'File not found: {path}'})\n"
+            "        candidate_lists.append([])\n"
+            "        continue\n"
+            "    if not os.path.isfile(path):\n"
+            "        docs.append({'idx': idx, 'path': path, 'ok': False, 'error': f'Not a file: {path}'})\n"
+            "        candidate_lists.append([])\n"
+            "        continue\n"
+            "    size = os.path.getsize(path)\n"
+            "    total_pages = None\n"
+            "    pdf_cache = {'reader': None, 'fitz': None}\n"
+            "    if has_pdfinfo:\n"
+            "        r = subprocess.run(['pdfinfo', path], capture_output=True, text=True, timeout=15)\n"
+            "        if r.returncode == 0:\n"
+            "            m = re.search(r'^Pages:\\s*(\\d+)', r.stdout, re.M)\n"
+            "            if m:\n"
+            "                total_pages = int(m.group(1))\n"
+            "    if total_pages is None:\n"
+            "        for mod in ('pypdf', 'PyPDF2'):\n"
+            "            try:\n"
+            "                m = __import__(mod)\n"
+            "                pdf_cache['reader'] = m.PdfReader(path)\n"
+            "                total_pages = len(pdf_cache['reader'].pages)\n"
+            "                break\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "    if total_pages is None and has_fitz:\n"
+            "        try:\n"
+            "            import fitz\n"
+            "            pdf_cache['fitz'] = fitz.open(path)\n"
+            "            total_pages = len(pdf_cache['fitz'])\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "    req_sorted = parse_req(total_pages)\n"
+            "    page_texts = {}\n"
+            "    page_chars = {}\n"
+            "    scanned = []\n"
+            "    extractor = 'none'\n"
+            "    for p in req_sorted:\n"
+            "        txt, ext_used = '', 'none'\n"
+            "        if has_pdftotext:\n"
+            "            r = subprocess.run(['pdftotext', '-f', str(p), '-l', str(p), '-layout', path, '-'], capture_output=True, text=True, timeout=15)\n"
+            "            if r.returncode == 0:\n"
+            "                txt, ext_used = r.stdout, 'pdftotext'\n"
+            "        if ext_used == 'none':\n"
+            "            if pdf_cache['reader'] is None:\n"
+            "                for mod in ('pypdf', 'PyPDF2'):\n"
+            "                    try:\n"
+            "                        m = __import__(mod)\n"
+            "                        pdf_cache['reader'] = m.PdfReader(path)\n"
+            "                        break\n"
+            "                    except Exception:\n"
+            "                        pass\n"
+            "            if pdf_cache['reader'] is not None:\n"
+            "                try:\n"
+            "                    txt, ext_used = (pdf_cache['reader'].pages[p - 1].extract_text() or ''), 'pypdf'\n"
+            "                except Exception:\n"
+            "                    pass\n"
+            "        if ext_used == 'none' and has_fitz:\n"
+            "            if pdf_cache['fitz'] is None:\n"
+            "                try:\n"
+            "                    import fitz\n"
+            "                    pdf_cache['fitz'] = fitz.open(path)\n"
+            "                except Exception:\n"
+            "                    pass\n"
+            "            if pdf_cache['fitz'] is not None:\n"
+            "                try:\n"
+            "                    txt, ext_used = (pdf_cache['fitz'][p - 1].get_text() or ''), 'fitz'\n"
+            "                except Exception:\n"
+            "                    pass\n"
+            "        if extractor == 'none' and ext_used != 'none':\n"
+            "            extractor = ext_used\n"
+            "        non_ws = len(''.join(txt.split()))\n"
+            "        page_texts[str(p)] = txt\n"
+            "        page_chars[str(p)] = non_ws\n"
+            "        if non_ws < min_chars:\n"
+            "            scanned.append(p)\n"
+            "    cands = req_sorted if force_render else scanned\n"
+            "    candidate_lists.append([(idx, path, p) for p in cands])\n"
+            "    docs.append({\n"
+            "        'idx': idx,\n"
+            "        'path': path,\n"
+            "        'ok': True,\n"
+            "        'size': size,\n"
+            "        'total_pages': total_pages,\n"
+            "        'requested_pages': req_sorted,\n"
+            "        'page_texts': page_texts,\n"
+            "        'page_chars': page_chars,\n"
+            "        'scanned_pages': scanned,\n"
+            "        'extractor': extractor,\n"
+            "    })\n"
+            "\n"
+            "# Round-robin across PDFs so each PDF gets page coverage before exhausting 9 tiles.\n"
+            "render_queue = []\n"
+            "omitted_render = []\n"
+            "max_len = max((len(lst) for lst in candidate_lists), default=0)\n"
+            "for round_i in range(max_len):\n"
+            "    for lst in candidate_lists:\n"
+            "        if round_i < len(lst):\n"
+            "            item = lst[round_i]\n"
+            "            if len(render_queue) < max_render_tiles:\n"
+            "                render_queue.append({'idx': item[0], 'path': item[1], 'page': item[2]})\n"
+            "            else:\n"
+            "                omitted_render.append({'path': item[1], 'page': item[2]})\n"
+            "\n"
+            "print(json.dumps({\n"
+            "    'docs': docs,\n"
+            "    'render_queue': render_queue,\n"
+            "    'omitted_render': omitted_render,\n"
+            "    'has_pdftoppm': has_pdftoppm,\n"
+            "    'has_fitz': has_fitz,\n"
+            "}))\n"
+            "PY"
+        )
+        res1 = await self._env.exec(command=step1_script, timeout_sec=90)
+        raw_out = (res1.stdout or "").strip()
+        if not raw_out:
+            err = (res1.stderr or f"exit_code={res1.return_code}").strip()[:300]
+            return ToolResult(text=f"Error batch-inspecting PDFs: {err}", is_error=True)
+        try:
+            payload = json.loads(raw_out.splitlines()[-1])
+        except json.JSONDecodeError:
+            return ToolResult(text=f"Error batch-inspecting PDFs: invalid output: {raw_out[:300]}", is_error=True)
+
+        docs: list[dict[str, Any]] = payload.get("docs") or []
+        render_queue: list[dict[str, Any]] = (payload.get("render_queue") or [])[:MAX_PDF_BATCH_TILES]
+        omitted_render: list[dict[str, Any]] = payload.get("omitted_render") or []
+        has_pdftoppm = bool(payload.get("has_pdftoppm"))
+        has_fitz = bool(payload.get("has_fitz"))
+
+        header_lines = [
+            f"inspect_pdf(batch, {len(batch_paths)} PDFs, pages={pages!r}):"
+        ]
+        if omitted_render:
+            omit_labels = [
+                f"{posixpath.basename(it['path'])}:P{it['page']}" for it in omitted_render[:12]
+            ]
+            more = f" (+{len(omitted_render) - 12} more)" if len(omitted_render) > 12 else ""
+            header_lines.append(
+                f"NOTE: batch render capped at {MAX_PDF_BATCH_TILES} tiles (3x3); omitted={omit_labels}{more}."
+            )
+
+        # Compute raw text lengths across all PDFs/pages first (no truncation under budget).
+        all_entries: list[tuple[dict[str, Any], int, str, int]] = []
+        for doc in docs:
+            if not doc.get("ok"):
+                continue
+            ptexts = doc.get("page_texts") or {}
+            pchars = doc.get("page_chars") or {}
+            for p in doc.get("requested_pages") or []:
+                txt = (ptexts.get(str(p)) or "").strip()
+                nchars = int(pchars.get(str(p), 0))
+                all_entries.append((doc, int(p), txt, nchars))
+
+        total_raw_len = sum(len(txt) for _, _, txt, _ in all_entries)
+        text_budget = MAX_PDF_TEXT_OUTPUT_CHARS - 1200
+        non_empty_total = sum(
+            len(txt) for _, _, txt, nchars in all_entries if nchars >= SCANNED_PAGE_MIN_CHARS
+        )
+        truncated_items: list[str] = []
+
+        body_blocks: list[str] = []
+        for doc in docs:
+            dpath = str(doc.get("path") or "")
+            base = posixpath.basename(dpath) or dpath
+            if not doc.get("ok"):
+                body_blocks.append(f"=== {base} ({dpath}) — ERROR: {doc.get('error', 'unknown')} ===")
+                continue
+            total_pages = doc.get("total_pages")
+            req_pages: list[int] = doc.get("requested_pages") or []
+            scanned_pages: list[int] = doc.get("scanned_pages") or []
+            ptexts = doc.get("page_texts") or {}
+            pchars = doc.get("page_chars") or {}
+            sc_note = f", scanned={scanned_pages}" if scanned_pages else ""
+            body_blocks.append(
+                f"=== {base} (total_pages={total_pages if total_pages is not None else 'unknown'}, "
+                f"size={doc.get('size', '?')}B, extracted={req_pages}, extractor={doc.get('extractor', 'none')}{sc_note}) ==="
+            )
+            for p in req_pages:
+                txt = (ptexts.get(str(p)) or "").strip()
+                nchars = int(pchars.get(str(p), 0))
+                if nchars < SCANNED_PAGE_MIN_CHARS:
+                    tag = "[SCANNED/LOW-TEXT]"
+                    if txt and len(txt) > 250 and total_raw_len > text_budget:
+                        preview = truncate_middle(txt, limit=250)
+                        truncated_items.append(f"{base}:P{p}")
+                    else:
+                        preview = txt if txt else "(no extractable text)"
+                else:
+                    tag = f"[{nchars} non-ws chars]"
+                    if total_raw_len <= text_budget:
+                        preview = txt
+                    else:
+                        share = int(text_budget * (len(txt) / max(1, non_empty_total)))
+                        limit = max(400, share)
+                        if len(txt) > limit:
+                            preview = truncate_middle(txt, limit=limit)
+                            truncated_items.append(f"{base}:P{p}")
+                        else:
+                            preview = txt
+                body_blocks.append(f"--- {base}:P{p} {tag} ---\n{preview}")
+
+        if truncated_items:
+            header_lines.append(
+                f"WARNING: PDF text truncated on {truncated_items} — "
+                "re-call inspect_pdf(path=..., pages='<p>') for full untruncated text!"
+            )
+
+        # Step 2: render queued scanned/forced pages into ONE 3x3 labeled contact sheet.
+        image_data_uri: str | None = None
+        if render_queue:
+            if not has_pdftoppm and not has_fitz:
+                header_lines.append(
+                    "WARNING: neither pdftoppm nor PyMuPDF (fitz) available in container; cannot render scanned pages."
+                )
+            else:
+                render_params_b64 = base64.b64encode(
+                    json.dumps(
+                        {
+                            "queue": render_queue,
+                            "dpi": dpi_clamped,
+                            "use_pdftoppm": has_pdftoppm,
+                        }
+                    ).encode("utf-8")
+                ).decode("ascii")
+                step2_script = (
+                    f"PDF_BRENDER_B64={shlex.quote(render_params_b64)} python3 - <<'PY'\n"
+                    "import base64, json, os, subprocess, tempfile\n"
+                    "cfg = json.loads(base64.b64decode(os.environ['PDF_BRENDER_B64']).decode('utf-8'))\n"
+                    "queue = cfg['queue'][:9]\n"
+                    "dpi = int(cfg['dpi'])\n"
+                    "use_pdftoppm = bool(cfg['use_pdftoppm'])\n"
+                    "tmp_dir = tempfile.mkdtemp(prefix='_harness_pdfb_')\n"
+                    "files = {}\n"
+                    "errs = []\n"
+                    "fitz_docs = {}\n"
+                    "for qi, item in enumerate(queue):\n"
+                    "    path = item['path']\n"
+                    "    p = int(item['page'])\n"
+                    "    key = str(qi)\n"
+                    "    prefix = os.path.join(tmp_dir, f'tile_{qi}_p{p}')\n"
+                    "    if use_pdftoppm:\n"
+                    "        r = subprocess.run(\n"
+                    "            ['pdftoppm', '-png', '-r', str(dpi), '-f', str(p), '-l', str(p), '-singlefile', path, prefix],\n"
+                    "            capture_output=True, text=True, timeout=30\n"
+                    "        )\n"
+                    "        out_png = prefix + '.png'\n"
+                    "        if r.returncode == 0 and os.path.isfile(out_png):\n"
+                    "            files[key] = out_png\n"
+                    "        else:\n"
+                    "            errs.append(f'{os.path.basename(path)}:P{p}: {(r.stderr or r.stdout).strip()[:100]}')\n"
+                    "    else:\n"
+                    "        try:\n"
+                    "            import fitz\n"
+                    "            doc = fitz_docs.get(path)\n"
+                    "            if doc is None:\n"
+                    "                doc = fitz.open(path)\n"
+                    "                fitz_docs[path] = doc\n"
+                    "            zoom = dpi / 72.0\n"
+                    "            pix = doc[p - 1].get_pixmap(matrix=fitz.Matrix(zoom, zoom))\n"
+                    "            out_png = prefix + '.png'\n"
+                    "            pix.save(out_png)\n"
+                    "            files[key] = out_png\n"
+                    "        except Exception as exc:\n"
+                    "            errs.append(f'{os.path.basename(path)}:P{p}: {exc}')\n"
+                    "print(json.dumps({'tmp_dir': tmp_dir, 'files': files, 'errors': errs}))\n"
+                    "PY"
+                )
+                res2 = await self._env.exec(command=step2_script, timeout_sec=90)
+                remote_tmp_dir = ""
+                host_tmps: list[Path] = []
+                try:
+                    r2_out = (res2.stdout or "").strip()
+                    r2_data = json.loads(r2_out.splitlines()[-1]) if r2_out else {}
+                    remote_tmp_dir = str(r2_data.get("tmp_dir") or "")
+                    rendered_files: dict[str, str] = r2_data.get("files") or {}
+                    render_errs: list[str] = r2_data.get("errors") or []
+                    if render_errs:
+                        header_lines.append(f"render_warnings: {'; '.join(render_errs)}")
+
+                    tiles: list[tuple[str, Image.Image]] = []
+                    rendered_labels: list[str] = []
+                    for qi, item in enumerate(render_queue):
+                        remote_png = rendered_files.get(str(qi))
+                        if not remote_png:
+                            continue
+                        fd, tmp_name = tempfile.mkstemp(prefix=f"vnpt_pdfb_{qi}_", suffix=".png")
+                        os.close(fd)
+                        tp = Path(tmp_name)
+                        host_tmps.append(tp)
+                        await self._env.download_file(source_path=remote_png, target_path=tp)
+                        lbl = f"{posixpath.basename(item['path'])}:P{item['page']}"
+                        with Image.open(tp) as raw_img:
+                            tiles.append((lbl, ImageOps.exif_transpose(raw_img).copy()))
+                        rendered_labels.append(lbl)
+
+                    if tiles:
+                        sheet_max = DEFAULT_IMAGE_MAX_SIDE if len(tiles) == 1 else DEFAULT_GRID_MAX_SIDE
+                        sheet = _build_contact_sheet(tiles, max_side=sheet_max)
+                        image_data_uri, mime, nbytes = _encode_pil_image(sheet)
+                        cols, rows = _grid_dims(len(tiles))
+                        header_lines.append(
+                            f"rendered_contact_sheet: tiles={rendered_labels}, layout={cols}x{rows}, "
+                            f"dpi={dpi_clamped}, sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"
+                        )
+                except Exception as exc:
+                    header_lines.append(f"render_error: {type(exc).__name__}: {exc}")
+                finally:
+                    for tp in host_tmps:
+                        tp.unlink(missing_ok=True)
+                    if remote_tmp_dir:
+                        await self._env.exec(
+                            command=f"rm -rf {shlex.quote(remote_tmp_dir)}",
+                            timeout_sec=10,
+                        )
+
+        full_text = truncate_middle(
+            "\n".join(header_lines + [""] + body_blocks),
+            limit=MAX_PDF_TEXT_OUTPUT_CHARS,
+        )
+        grid_key = f"grid:{','.join(posixpath.basename(p) for p in batch_paths)}"
+        return ToolResult(
+            text=full_text,
+            image_data_uri=image_data_uri,
+            image_path=grid_key if image_data_uri else None,
+        )

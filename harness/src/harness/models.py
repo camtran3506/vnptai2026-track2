@@ -207,12 +207,12 @@ def build_completion_kwargs(
             kwargs["reasoning_effort"] = norm
             kwargs["temperature"] = 1.0
             kwargs["top_p"] = 0.95
-            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens else 8192, 8192)
+            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens is not None else 12288, 8192)
         elif norm in _ON_VALUES:
             kwargs["reasoning_effort"] = "medium"
             kwargs["temperature"] = 1.0
             kwargs["top_p"] = 0.95
-            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens else 8192, 8192)
+            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens is not None else 12288, 8192)
         else:
             raise ValueError(
                 f"Unsupported reasoning setting {reasoning!r} for v-pro. "

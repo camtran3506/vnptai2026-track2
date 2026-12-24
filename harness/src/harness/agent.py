@@ -27,6 +27,7 @@ from .ratelimit import (
     DEFAULT_MAX_TPM,
     SAFE_MAX_RPM,
     SAFE_MAX_TPM,
+    SAFE_MIN_INTERVAL_SEC,
     SAFE_WINDOW_SEC,
     get_rate_limiter,
 )
@@ -297,7 +298,7 @@ class VnptAgent(BaselineAgent):
         return "vnpt-agent"
 
     def version(self) -> str | None:
-        return "1.2.1"
+        return "2.2.0"
 
     async def run(
         self,
@@ -340,7 +341,7 @@ class VnptAgent(BaselineAgent):
         escalation_model: tuple[str, str] | None = (
             (model_map["v-pro"], "v-pro") if "v-pro" in model_map else None
         )
-        escalation_reasoning = "medium"
+        escalation_reasoning = "low"
         long_context_model: tuple[str, str] | None = (
             (model_map["v-flash"], "v-flash") if "v-flash" in model_map else None
         )
@@ -368,6 +369,7 @@ class VnptAgent(BaselineAgent):
                 max_rpm=self._max_rpm,
                 max_tpm=self._max_tpm,
                 window_sec=SAFE_WINDOW_SEC,
+                min_interval_sec=SAFE_MIN_INTERVAL_SEC,
             )
             if (self._max_rpm > 0 or self._max_tpm > 0)
             else None
@@ -406,6 +408,7 @@ class VnptAgent(BaselineAgent):
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
                 "window_sec": SAFE_WINDOW_SEC,
+                "min_interval_sec": SAFE_MIN_INTERVAL_SEC,
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "allow_fallback": self._allow_fallback,
                 "gui_mode": env_probe.gui_mode,
@@ -487,6 +490,7 @@ class VnptAgent(BaselineAgent):
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
                 "window_sec": SAFE_WINDOW_SEC,
+                "min_interval_sec": SAFE_MIN_INTERVAL_SEC,
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "gui_mode": env_probe.gui_mode,
                 "escalation_model": escalation_model[0] if escalation_model else None,

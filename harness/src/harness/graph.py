@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 from typing import Any, Awaitable, Callable, TypedDict
 
@@ -38,33 +39,37 @@ SYSTEM_PROMPT = """You are an autonomous agent in a Linux Docker container.
 
 Tools:
 - run_shell(command, timeout_sec): bash (Python, PDF/Office/CSV/JSON CLI tools).
-- read_file(path, start_line, end_line): read UTF-8 text with line numbers.
+- read_file(path, start_line, end_line): read UTF-8 text, and natively extract ALL sheets of `.xlsx`/`.xlsm` and all paragraphs/tables of `.docx` (no `openpyxl` needed for reading!).
 - write_file(path, content): write UTF-8 file (creates parent dirs).
 - edit_file(path, old_text, new_text): replace one unique snippet in a UTF-8 file.
-- view_image(path, max_side, crop): inspect PNG/JPEG (crop [x1,y1,x2,y2] for fine details).
-- finish(summary): stop only after required outputs and state changes are verified.
+- inspect_pdf(path, paths, pages, dpi, force_render): extract text or render scanned PDF pages; pass `paths` (up to 6 PDFs) to batch-inspect a directory.
+- view_image(path, paths, max_side, crop, grid): inspect PNG/JPEG (crop [x1,y1,x2,y2], or pass `paths` for a contact-sheet montage).
+- finish(summary): stop only after required outputs and live state changes are verified.
 
 Rules:
 1. Only final container state (/app/output/*, DB/web/GUI state) is graded—never chat text.
-2. Be fast and token-efficient: batch initial inspections, use parallel tool calls, keep assistant prose empty or minimal. Trust the `[Environment]` summary at the top of the prompt — do NOT waste steps running `which`/`pip list`/`python3 --version` for tools already listed.
-3. Read ALL policy/instruction/addendum PDFs COMPLETELY (`pdftotext -layout <pdf> -` if installed, else Python); if empty or garbled (scanned PDF), render with `pdftoppm -png -r 200` and inspect via view_image. Never `cat` binary files or dump huge HTML to stdout.
-4. For invoices/receipts/images: inspect the FULL image once (`max_side=1600` if dense), transcribe all key fields, rows, numbers, and dates immediately into notes or a file, and proceed straight to computation/submission. NEVER slice, binarize, or re-crop an already-legible image with `convert`/`PIL` (e.g., `colA.png`, strips); only use 1-2 targeted crops if a digit/word is genuinely illegible.
-5. For Excel workbooks: check if `openpyxl` is installed first (otherwise use `zipfile`+`xml.etree.ElementTree` or `libreoffice`); preserve existing sheets, styles, and untouched cells; check whether formulas or values are requested; verify written cells.
-6. For HTML/web apps (`/app/.session`), inspect HTML/JS structure with ONE short Python script (`html.parser` or regex on `<script>`/`<a href>`/`<form>`) to discover routes/API endpoints — NEVER dump raw HTML pages with bare `curl` or guess random `/api/...` paths one-by-one. Never modify unrelated records or source files.
-7. Write ONE clean reusable script (`/tmp/solve.py`) via write_file and patch with edit_file; avoid repeating long inline heredocs.
-8. Before calling finish, verify every output file exists, matches exact schema/types/encoding, and satisfies all policy clauses & edge cases (cutoff dates, exclusions, tie-breakers, reason codes). Do not repeat identical commands.
+2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them.
+3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs, ALL emails/addenda/exclusion lists. Use `inspect_pdf(paths=[...])` to batch 4–6 PDFs per call when scanning a directory of 8+ PDFs, and `view_image(paths=[...])` montages for multi-image sets. Never `cat` binary files or dump huge HTML to stdout.
+4. Vision/handwriting OCR: inspect the FULL image once (`max_side=1600` if dense). Cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals; zoom-crop any discrepancy (`crop=[x1,y1,x2,y2]`). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
+5. Spreadsheet/tabular data: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` from each sheet's own header row—never regex with hardcoded column offsets). Preserve existing sheets, styles, and untouched cells.
+6. HTML/web apps (`/app/.session`): inspect HTML/JS structure with ONE short Python script (`html.parser`/regex) to discover routes/forms/API endpoints—never dump raw HTML with bare `curl`.
+7. Mutation & side-effect hygiene: NEVER send probe/test emails or create dummy orders in live services. Before retrying ANY POST or email send, query the outbox/DB/list page first so you NEVER create duplicates; NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...` before writing. Write ONE clean script (`/tmp/solve.py`) and patch with `edit_file`.
+8. Verification gate: ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/types/encoding, and satisfies all policy clauses (cutoff dates, exclusions, tie-breakers, reason codes).
 """
 
 GUI_SYSTEM_ADDENDUM = """
 GUI Tools:
 - gui_screenshot(max_side, crop, grid): capture screen with optional coordinate-grid overlay. Coordinates are ALWAYS in original screen pixels (never resized image pixels).
-- gui_act(actions): execute one or more deterministic GUI actions in order following the tool schema.
+- gui_act(actions): execute deterministic GUI actions in order following the tool schema. Returns `screen_changed` pixel-diff feedback.
 
 GUI Rules:
 - Use `crop` `[x1,y1,x2,y2]` to read small text, numbers, stamps, or signatures accurately.
-- Batch consecutive deterministic clicks/typing/keys/scrolls (up to 30 actions) in ONE `gui_act` call when target coordinates are known, and write `/app/output/*` promptly once facts are collected.
-- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.), and NEVER probe `DISPLAY=:99` or `xdotool` in `gui_desktop` mode — open PDF links, navigate, and read pages strictly via `gui_screenshot` and `gui_act`; use `run_shell`/`write_file` ONLY for local math and writing `/app/output/*`.
-- Re-capture a screenshot after state-changing submissions to confirm persistence before calling finish.
+- Batch consecutive deterministic clicks/typing/keys/scrolls (up to 60 actions) in ONE `gui_act` call when coordinates are known.
+- To scroll long pages or PDF viewers in Chromium, click inside the content pane and press `pagedown`/`pageup`/`home`/`end` (more reliable than mousewheel scrolls). Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
+- Check `screen_changed` after every `gui_act`: if `screen_changed=False`, crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
+- Never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
+- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
+- Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
 """
 
 _CONTEXT_ERROR_HINTS = (
@@ -104,11 +109,38 @@ _PARAM_ERROR_HINTS = (
 
 _MAX_RECOVERY_ACTIONS = 10
 _MAX_RATE_LIMIT_RETRIES = 6
-_RATE_LIMIT_WAIT_MULTS = (3, 6, 10, 15, 20, 25)
+_RATE_LIMIT_BACKOFF_RANGES: tuple[tuple[float, float], ...] = (
+    (3.0, 6.0),
+    (7.0, 13.0),
+    (14.0, 22.0),
+    (22.0, 35.0),
+    (30.0, 45.0),
+)
 _MAX_TRANSIENT_RETRIES_PER_MODEL = 2
 _MAX_TEXT_ONLY_RETRIES = 2
 _MAX_LENGTH_RETRIES = 3
 _MAX_FINISH_REJECTIONS = 2
+
+_HTTP_MUTATION_RE = re.compile(
+    r"(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--request\s+(?:POST|PUT|DELETE|PATCH)|"
+    r"\b(?:requests|httpx|session)\.(?:post|put|delete|patch)\s*\(|"
+    r"\bmethod\s*=\s*['\"](?:POST|PUT|DELETE|PATCH)['\"]|"
+    r"\bcurl\b[^\n]*(?:\s-d\s|\s--data(?:-(?:raw|binary|urlencode))?\s|\s-F\s))",
+    re.IGNORECASE,
+)
+_SQL_MUTATION_RE = re.compile(
+    r"\b(?:INSERT\s+INTO|UPDATE\s+\S+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|"
+    r"DROP\s+TABLE|ALTER\s+TABLE)\b",
+    re.IGNORECASE,
+)
+_EMAIL_MUTATION_RE = re.compile(
+    r"\b(?:smtplib|sendmail|send_message|SMTP_SSL)\b|\bmail\s+-s\b",
+    re.IGNORECASE,
+)
+_VERIFY_SHELL_RE = re.compile(
+    r"\b(?:SELECT|PRAGMA|GET|verify|check|status|inspect|cat|head|tail|ls|stat|jq|grep|sqlite3|curl|requests\.get|httpx\.get|urlopen)\b",
+    re.IGNORECASE,
+)
 
 
 class AgentState(TypedDict):
@@ -249,24 +281,48 @@ def _compute_rate_limit_wait(
     *,
     wall_now: float | None = None,
 ) -> float:
-    """Compute wait duration for HTTP 429, aligning early retries to wall-clock minute boundary."""
+    """Compute jittered exponential backoff wait for HTTP 429 (honoring Retry-After)."""
+    _ = wall_now  # Kept for signature compatibility; avoids :01.5 herd wakeups.
+    max_wait = max(0.0, remaining - 15.0)
     retry_after = _retry_after_seconds(exc)
     if retry_after is not None:
-        return max(0.0, min(retry_after, remaining - 15.0))
+        return max(0.0, min(retry_after, max_wait))
     if backoff_base_sec <= 0.0:
         return 0.0
 
-    now_ts = time.time() if wall_now is None else wall_now
-    secs_to_next_min = 60.0 - (now_ts % 60.0)
-    if attempt == 0 and secs_to_next_min <= 45.0:
-        wait_s = secs_to_next_min + 1.5 + random.uniform(0.0, 1.0)
-    elif attempt == 1 and secs_to_next_min <= 50.0:
-        wait_s = secs_to_next_min + 1.5 + random.uniform(0.0, 1.0)
-    else:
-        mult = _RATE_LIMIT_WAIT_MULTS[min(attempt, len(_RATE_LIMIT_WAIT_MULTS) - 1)]
-        wait_s = backoff_base_sec * mult + random.uniform(0.0, 2.0)
+    lo, hi = _RATE_LIMIT_BACKOFF_RANGES[min(max(0, attempt), len(_RATE_LIMIT_BACKOFF_RANGES) - 1)]
+    wait_s = random.uniform(lo, hi)
+    return max(0.0, min(wait_s, max_wait))
 
-    return max(0.0, min(wait_s, remaining - 15.0))
+
+def _has_invalid_tool_call_json(tool_calls: list[dict[str, Any]]) -> bool:
+    for tc in tool_calls:
+        raw = (tc.get("function") or {}).get("arguments")
+        if not isinstance(raw, str):
+            return True
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return True
+        if not isinstance(parsed, dict):
+            return True
+    return False
+
+
+def _is_mutation_shell_command(cmd: str) -> bool:
+    if not cmd:
+        return False
+    if _HTTP_MUTATION_RE.search(cmd) or _EMAIL_MUTATION_RE.search(cmd):
+        return True
+    if _SQL_MUTATION_RE.search(cmd) and ("sqlite" in cmd.lower() or ".db" in cmd.lower()):
+        return True
+    return False
+
+
+def _is_verification_shell_command(cmd: str) -> bool:
+    if not cmd:
+        return False
+    return bool(_VERIFY_SHELL_RE.search(cmd))
 
 
 def _adapt_reasoning_for_model(short_name: str, reasoning: str) -> str:
@@ -396,13 +452,19 @@ def build_agent_graph(
     warned_60 = False
     recent_call_sigs: list[str] = []
     consecutive_dup_steps = 0
+    consecutive_unchanged_gui_steps = 0
     consecutive_tool_errors = 0
     finish_rejections = 0
+    unverified_mutation = False
+    post_write_nudged = False
+    pre_finish_audited = False
     escalated = False
     switched_long_context = False
     tool_choice_relaxed_global = False
     view_image_counts: dict[str, int] = {}
-    tmp_view_image_count = 0
+    tmp_distinct_images: set[str] = set()
+    warned_tmp_many_images = False
+    vision_boost_next_step = False
 
     def _next_tool_choice_for(next_short: str, current_choice: str) -> str:
         if tool_choice_relaxed_global:
@@ -418,7 +480,7 @@ def build_agent_graph(
         *,
         target_override: str | None = None,
     ) -> dict[str, Any]:
-        nonlocal escalated
+        nonlocal escalated, consecutive_dup_steps, consecutive_tool_errors, consecutive_unchanged_gui_steps
         if escalation_model is None:
             return {}
         esc_fid, esc_short = escalation_model
@@ -426,13 +488,21 @@ def build_agent_graph(
         active_reasoning = (
             state["reasoning_override"] if state["reasoning_override"] is not None else reasoning
         )
-        raw_target = target_override if target_override is not None else escalation_reasoning
-        target_reasoning = _adapt_reasoning_for_model(esc_short, raw_target)
 
         if active_fid == esc_fid:
+            if target_override is not None:
+                target_reasoning = _adapt_reasoning_for_model(esc_short, target_override)
+            elif _reasoning_rank(esc_short, active_reasoning) == _reasoning_rank(esc_short, "low"):
+                target_reasoning = _adapt_reasoning_for_model(esc_short, "medium")
+            else:
+                target_reasoning = _adapt_reasoning_for_model(esc_short, escalation_reasoning)
             if _reasoning_rank(esc_short, active_reasoning) >= _reasoning_rank(esc_short, target_reasoning):
                 return {}
             escalated = True
+            consecutive_dup_steps = 0
+            consecutive_tool_errors = 0
+            consecutive_unchanged_gui_steps = 0
+            recent_call_sigs.clear()
             trajectory.record_error(
                 step=step_idx,
                 model=active_fid,
@@ -443,7 +513,13 @@ def build_agent_graph(
 
         if escalated:
             return {}
+        raw_target = target_override if target_override is not None else escalation_reasoning
+        target_reasoning = _adapt_reasoning_for_model(esc_short, raw_target)
         escalated = True
+        consecutive_dup_steps = 0
+        consecutive_tool_errors = 0
+        consecutive_unchanged_gui_steps = 0
+        recent_call_sigs.clear()
         next_tc = _next_tool_choice_for(esc_short, state.get("active_tool_choice") or tool_choice)
         trajectory.record_error(
             step=step_idx,
@@ -544,7 +620,7 @@ def build_agent_graph(
         return updates
 
     async def call_llm(state: AgentState) -> dict[str, Any]:
-        nonlocal tool_choice_relaxed_global
+        nonlocal tool_choice_relaxed_global, vision_boost_next_step
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -581,6 +657,28 @@ def build_agent_graph(
         active_max_tokens = (
             state["max_tokens_override"] if state.get("max_tokens_override") is not None else max_tokens
         )
+        persisted_model_id = active_model_id
+        persisted_short_name = active_short_name
+        persisted_reasoning = active_reasoning
+        persisted_max_tokens = active_max_tokens
+        persisted_tool_choice = active_tool_choice
+        boosted_this_call = False
+        if vision_boost_next_step:
+            vision_boost_next_step = False
+            if escalation_model is not None and active_model_id != escalation_model[0]:
+                esc_fid, esc_short = escalation_model
+                trajectory.record_error(
+                    step=state["step"],
+                    model=active_model_id,
+                    error_type="vision_boost",
+                    message=f"1-step vision boost {active_model_id} -> {esc_fid} (reasoning=low, max_tokens=12288)",
+                )
+                active_model_id = esc_fid
+                active_short_name = esc_short
+                active_reasoning = _adapt_reasoning_for_model(esc_short, "low")
+                active_max_tokens = 12288
+                active_tool_choice = _next_tool_choice_for(esc_short, active_tool_choice)
+                boosted_this_call = True
         drop_extra_body = False
         tool_choice_relaxed = tool_choice_relaxed_global
 
@@ -616,10 +714,17 @@ def build_agent_graph(
                     estimate_messages_tokens(messages, state["last_prompt_tokens"])
                     + output_allowance
                 )
-                slot_id, _ = await rate_limiter.acquire(
+                slot_id, waited_s = await rate_limiter.acquire(
                     est_tokens,
                     max_wait_sec=max(0.0, remaining - 15.0),
                 )
+                if waited_s >= 1.0:
+                    trajectory.record_wait(
+                        step=state["step"],
+                        model=active_model_id,
+                        reason="rate_limit_pace",
+                        wait_sec=waited_s,
+                    )
                 remaining = time_budget_sec - (time.monotonic() - started_at)
                 if remaining <= 5:
                     await rate_limiter.release(slot_id)
@@ -636,7 +741,12 @@ def build_agent_graph(
                         "stop_reason": "time_budget",
                     }
 
-            call_timeout = min(float(request_timeout_sec), max(10.0, remaining - 5.0))
+            reasoning_enabled_now = active_reasoning not in {"", "off", "false", "0", "none"}
+            if active_short_name in {"v-swift", "v-flash"} and not reasoning_enabled_now:
+                base_call_timeout = min(float(request_timeout_sec), 80.0)
+            else:
+                base_call_timeout = float(request_timeout_sec)
+            call_timeout = min(base_call_timeout, max(10.0, remaining - 5.0))
             req_kwargs = build_completion_kwargs(
                 short_name=active_short_name,
                 reasoning=active_reasoning,
@@ -660,10 +770,12 @@ def build_agent_graph(
                         response=None,  # type: ignore[arg-type]
                         body={"error": {"code": "empty_choices", "message": "Empty choices"}},
                     )
-                if rate_limiter is not None and slot_id > 0:
-                    u = getattr(response, "usage", None)
-                    used = int(getattr(u, "total_tokens", 0) or 0)
-                    await rate_limiter.record_usage(slot_id, used)
+                if rate_limiter is not None:
+                    if slot_id > 0:
+                        u = getattr(response, "usage", None)
+                        used = int(getattr(u, "total_tokens", 0) or 0)
+                        await rate_limiter.record_usage(slot_id, used)
+                    await rate_limiter.on_success()
                 break
             except APIError as exc:
                 if rate_limiter is not None and slot_id > 0:
@@ -934,7 +1046,7 @@ def build_agent_graph(
                         )
 
                         if rate_limiter is not None and wait_s > 0:
-                            await rate_limiter.record_rate_limit(wait_s)
+                            await rate_limiter.on_rate_limit(wait_s)
 
                         trajectory.record_error(
                             step=state["step"],
@@ -945,6 +1057,13 @@ def build_agent_graph(
                             error_code=error_code,
                             response_id=err_resp_id,
                         )
+                        if wait_s >= 1.0:
+                            trajectory.record_wait(
+                                step=state["step"],
+                                model=active_model_id,
+                                reason="rate_limit_429",
+                                wait_sec=wait_s,
+                            )
                         if wait_s > 0:
                             await asyncio.sleep(wait_s)
                         rate_limit_attempts += 1
@@ -959,16 +1078,41 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    trajectory.set_stop_reason("infra_error")
-                    raise exc
+                    if state["step"] == 0:
+                        trajectory.set_stop_reason("infra_error")
+                        raise exc
+                    stop = "time_budget" if remaining <= 20 else "api_error"
+                    trajectory.set_stop_reason(stop)
+                    return {
+                        "messages": messages,
+                        "active_model_id": active_model_id,
+                        "active_short_name": active_short_name,
+                        "active_tool_choice": active_tool_choice,
+                        "reasoning_override": active_reasoning,
+                        "max_tokens_override": active_max_tokens,
+                        "done": True,
+                        "stop_reason": stop,
+                    }
 
                 # 6b. Other transient errors (500/503, timeout, connection error).
                 is_transient = isinstance(
                     exc, (InternalServerError, APITimeoutError, APIConnectionError)
                 ) or (status_code is not None and status_code >= 500)
                 if is_transient:
-                    if isinstance(exc, APITimeoutError) and active_reasoning not in {"", "off", "false", "0", "none"}:
-                        active_reasoning = "off"
+                    if isinstance(exc, APITimeoutError):
+                        lowered_r = step_down_reasoning(active_short_name, active_reasoning)
+                        if lowered_r is not None:
+                            prev_r = active_reasoning
+                            active_reasoning = lowered_r
+                            trajectory.record_error(
+                                step=state["step"],
+                                model=active_model_id,
+                                error_type=f"{error_type}:step_down_reasoning",
+                                message=f"Timeout -> stepped down reasoning {prev_r} -> {lowered_r}",
+                                status_code=status_code,
+                                error_code=error_code,
+                                response_id=err_resp_id,
+                            )
 
                     remaining = time_budget_sec - (time.monotonic() - started_at)
                     if transient_attempts < _MAX_TRANSIENT_RETRIES_PER_MODEL and remaining > 20:
@@ -1020,15 +1164,23 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    if _is_harbor_retryable_infra_error(exc):
+                    if state["step"] == 0 and _is_harbor_retryable_infra_error(exc):
                         trajectory.set_stop_reason("infra_error")
                         raise exc
-                    stop = "api_timeout" if isinstance(exc, APITimeoutError) else "api_error"
+                    if remaining <= 20:
+                        stop = "time_budget"
+                    elif isinstance(exc, APITimeoutError):
+                        stop = "api_timeout"
+                    else:
+                        stop = "api_error"
                     trajectory.set_stop_reason(stop)
                     return {
                         "messages": messages,
                         "active_model_id": active_model_id,
                         "active_short_name": active_short_name,
+                        "active_tool_choice": active_tool_choice,
+                        "reasoning_override": active_reasoning,
+                        "max_tokens_override": active_max_tokens,
                         "done": True,
                         "stop_reason": stop,
                     }
@@ -1054,16 +1206,23 @@ def build_agent_graph(
                 }
 
         if response is None:
-            if last_exc is not None and _is_harbor_retryable_infra_error(last_exc):
+            if last_exc is not None and state["step"] == 0 and _is_harbor_retryable_infra_error(last_exc):
                 trajectory.set_stop_reason("infra_error")
                 raise last_exc
-            trajectory.set_stop_reason("no_response")
+            remaining_end = time_budget_sec - (time.monotonic() - started_at)
+            if remaining_end <= 20:
+                stop = "time_budget"
+            elif last_exc is not None:
+                stop = "api_error"
+            else:
+                stop = "no_response"
+            trajectory.set_stop_reason(stop)
             return {
                 "messages": messages,
                 "active_model_id": active_model_id,
                 "active_short_name": active_short_name,
                 "done": True,
-                "stop_reason": "no_response",
+                "stop_reason": stop,
             }
 
         choice = response.choices[0]
@@ -1093,14 +1252,24 @@ def build_agent_graph(
             tool_calls=tool_calls,
         )
 
+        if finish_reason == "length" and tool_calls and _has_invalid_tool_call_json(tool_calls):
+            trajectory.record_error(
+                step=state["step"],
+                model=active_model_id,
+                error_type="length_truncated_tool_args",
+                message="finish_reason=length with invalid/truncated tool_calls JSON; dropping tool_calls and retrying.",
+                response_id=getattr(response, "id", None),
+            )
+            tool_calls = []
+
         updates: dict[str, Any] = {
             "messages": messages,
             "tool_image_fallback": tool_image_fallback,
-            "active_model_id": active_model_id,
-            "active_short_name": active_short_name,
-            "active_tool_choice": active_tool_choice,
-            "reasoning_override": active_reasoning,
-            "max_tokens_override": active_max_tokens,
+            "active_model_id": persisted_model_id if boosted_this_call else active_model_id,
+            "active_short_name": persisted_short_name if boosted_this_call else active_short_name,
+            "active_tool_choice": persisted_tool_choice if boosted_this_call else active_tool_choice,
+            "reasoning_override": persisted_reasoning if boosted_this_call else active_reasoning,
+            "max_tokens_override": persisted_max_tokens if boosted_this_call else active_max_tokens,
             "last_prompt_tokens": prompt_t,
             "total_prompt_tokens": state["total_prompt_tokens"] + prompt_t,
             "total_completion_tokens": state["total_completion_tokens"] + comp_t,
@@ -1182,7 +1351,9 @@ def build_agent_graph(
 
     async def execute_tools(state: AgentState) -> dict[str, Any]:
         nonlocal warned_120, warned_60, consecutive_dup_steps
-        nonlocal consecutive_tool_errors, finish_rejections, tmp_view_image_count
+        nonlocal consecutive_unchanged_gui_steps, consecutive_tool_errors
+        nonlocal finish_rejections, unverified_mutation, post_write_nudged, pre_finish_audited
+        nonlocal warned_tmp_many_images, vision_boost_next_step
         messages = list(state["messages"])
         last = messages[-1]
         tool_calls = last.get("tool_calls") or []
@@ -1196,7 +1367,18 @@ def build_agent_graph(
         non_finish_calls = 0
         non_finish_errors = 0
         esc_updates: dict[str, Any] = {}
-        crop_loop_warning = False
+        same_image_loop_warning = False
+        tmp_many_images_warning = False
+        vision_boost_notice = False
+        gui_act_called = False
+        any_gui_screen_changed = False
+        all_gui_screen_unchanged = True
+
+        def _inject_notice(notice: str) -> None:
+            if last_tool_msg is not None:
+                _append_step_notice(last_tool_msg, notice)
+            if log_results:
+                log_results[-1]["output"] = f"{log_results[-1].get('output') or ''}{notice}"
 
         for tc in tool_calls:
             tc_id = tc["id"]
@@ -1212,6 +1394,32 @@ def build_agent_graph(
             result_text = result.text
             result_is_error = result.is_error
             if result.is_finish:
+                def _maybe_audit_finish() -> bool:
+                    nonlocal pre_finish_audited, result_is_error, result_text
+                    active_fid_now = state.get("active_model_id") or full_model_id
+                    if (
+                        not pre_finish_audited
+                        and escalation_model is not None
+                        and active_fid_now != escalation_model[0]
+                        and remaining_for_tool >= 100
+                    ):
+                        pre_finish_audited = True
+                        result_is_error = False
+                        result_text = (
+                            "Pre-finish audit checkpoint: before finalizing, re-read your output files and verify "
+                            "EVERY value and state change against EVERY clause of the instructions and policy documents "
+                            "(check formulas, deductions/refunds, taxes/fees, cutoff dates, exclusions, tie-breakers, "
+                            "reason codes, Vietnamese diacritics, and untouched out-of-scope records). Do NOT re-send "
+                            "already-sent emails or re-submit already-recorded POST/DB writes (inspect live outbox/DB "
+                            "first if unsure). If everything is verified exact, call finish immediately; otherwise fix "
+                            "ONLY what is wrong, re-verify, and call finish."
+                        )
+                        esc = _try_escalate(state, "pre_finish_audit", state["step"])
+                        if esc:
+                            esc_updates.update(esc)
+                        return True
+                    return False
+
                 if pre_finish_check is not None and finish_rejections < _MAX_FINISH_REJECTIONS:
                     try:
                         check_ok, check_diag = await pre_finish_check()
@@ -1228,31 +1436,93 @@ def build_agent_graph(
                         esc = _try_escalate(state, "pre_finish_reject", state["step"])
                         if esc:
                             esc_updates.update(esc)
-                    else:
+                    elif unverified_mutation and not post_write_nudged:
+                        post_write_nudged = True
+                        result_is_error = True
+                        result_text = (
+                            "Post-write verification required: you performed a state-changing action "
+                            "(GUI/HTTP write/DB write/email send) without checking live state afterward. "
+                            "Re-read the DB/API/email/GUI state to verify persistence and confirm zero "
+                            "unintended side effects, then call finish again."
+                        )
+                    elif not _maybe_audit_finish():
                         finished = True
-                else:
+                elif unverified_mutation and not post_write_nudged:
+                    post_write_nudged = True
+                    result_is_error = True
+                    result_text = (
+                        "Post-write verification required: you performed a state-changing action "
+                        "(GUI/HTTP write/DB write/email send) without checking live state afterward. "
+                        "Re-read the DB/API/email/GUI state to verify persistence and confirm zero "
+                        "unintended side effects, then call finish again."
+                    )
+                elif not _maybe_audit_finish():
                     finished = True
             else:
                 non_finish_calls += 1
                 if result_is_error:
                     non_finish_errors += 1
-                if name == "view_image":
-                    img_path = (result.image_path or "").strip()
-                    if not img_path:
+                else:
+                    if name == "gui_act":
+                        unverified_mutation = True
+                    elif name == "gui_screenshot":
+                        unverified_mutation = False
+                    elif name == "run_shell":
+                        cmd_str = ""
                         try:
-                            parsed_args = json.loads(raw_args)
-                            if isinstance(parsed_args, dict):
-                                img_path = str(parsed_args.get("path") or "").strip()
+                            parsed_shell = json.loads(raw_args)
+                            if isinstance(parsed_shell, dict):
+                                cmd_str = str(parsed_shell.get("command") or "")
                         except Exception:
-                            img_path = ""
-                    if img_path:
+                            cmd_str = raw_args
+                        if _is_mutation_shell_command(cmd_str):
+                            unverified_mutation = True
+                        elif unverified_mutation and _is_verification_shell_command(cmd_str):
+                            unverified_mutation = False
+                    elif name == "read_file" and unverified_mutation:
+                        unverified_mutation = False
+
+                if name == "gui_act":
+                    gui_act_called = True
+                    sc = getattr(result, "screen_changed", None)
+                    if sc is True:
+                        any_gui_screen_changed = True
+                        all_gui_screen_unchanged = False
+                    elif sc is not False:
+                        all_gui_screen_unchanged = False
+
+                if name == "view_image":
+                    arg_path = ""
+                    has_paths_arg = False
+                    try:
+                        parsed_args = json.loads(raw_args)
+                        if isinstance(parsed_args, dict):
+                            arg_path = str(parsed_args.get("path") or "").strip()
+                            paths_arg = parsed_args.get("paths")
+                            if isinstance(paths_arg, list) and len(paths_arg) > 0:
+                                has_paths_arg = True
+                    except Exception:
+                        pass
+                    res_img_path = (result.image_path or "").strip()
+                    is_montage = has_paths_arg or res_img_path.startswith("grid:")
+                    img_path = res_img_path or arg_path
+                    if img_path and not is_montage:
                         view_image_counts[img_path] = view_image_counts.get(img_path, 0) + 1
                         if view_image_counts[img_path] >= 3:
-                            crop_loop_warning = True
+                            same_image_loop_warning = True
                         if img_path.startswith("/tmp/"):
-                            tmp_view_image_count += 1
-                            if tmp_view_image_count >= 4:
-                                crop_loop_warning = True
+                            tmp_distinct_images.add(img_path)
+                            if len(tmp_distinct_images) > 6 and not warned_tmp_many_images:
+                                warned_tmp_many_images = True
+                                tmp_many_images_warning = True
+                        elif (
+                            not result_is_error
+                            and not img_path.startswith("grid:")
+                            and escalation_model is not None
+                            and (state.get("active_model_id") or full_model_id) != escalation_model[0]
+                        ):
+                            vision_boost_next_step = True
+                            vision_boost_notice = True
 
             if result.image_data_uri:
                 if not tool_image_fallback:
@@ -1304,14 +1574,30 @@ def build_agent_graph(
                 else:
                     consecutive_tool_errors = 0
 
+            gui_made_progress = gui_act_called and any_gui_screen_changed
+            if gui_act_called:
+                if any_gui_screen_changed:
+                    consecutive_unchanged_gui_steps = 0
+                elif all_gui_screen_unchanged:
+                    consecutive_unchanged_gui_steps += 1
+                    if consecutive_unchanged_gui_steps >= 2:
+                        esc = _try_escalate(
+                            state,
+                            "gui_no_screen_change",
+                            state["step"],
+                        )
+                        if esc:
+                            esc_updates.update(esc)
+
             step_sig = "|".join(sig_parts)
-            if step_sig and step_sig in recent_call_sigs:
+            if gui_made_progress:
+                consecutive_dup_steps = 0
+            elif step_sig and step_sig in recent_call_sigs:
                 consecutive_dup_steps += 1
                 if consecutive_dup_steps >= 2:
                     repeat_stop = True
                 elif last_tool_msg is not None:
-                    _append_step_notice(
-                        last_tool_msg,
+                    _inject_notice(
                         "\n[System notice: You already ran this exact tool call. Do NOT repeat identical commands; "
                         "either change your logic to fix remaining issues, or if outputs are written and verified, call finish immediately.]",
                     )
@@ -1319,13 +1605,12 @@ def build_agent_graph(
                         state,
                         "duplicate_call",
                         state["step"],
-                        target_override="low",
                     )
                     if esc:
                         esc_updates.update(esc)
             else:
                 consecutive_dup_steps = 0
-            if step_sig:
+            if step_sig and not esc_updates:
                 recent_call_sigs.append(step_sig)
                 if len(recent_call_sigs) > 8:
                     del recent_call_sigs[:-8]
@@ -1345,31 +1630,38 @@ def build_agent_graph(
                         esc_updates.update(esc)
 
         if not finished and not repeat_stop and last_tool_msg is not None:
-            if crop_loop_warning:
-                _append_step_notice(
-                    last_tool_msg,
-                    "\n[System notice: Stop cropping/re-viewing images! You already inspected the image. "
-                    "Transcribe the values you have, run your calculation, write the required /app/output/* files, and call finish.]",
+            if vision_boost_notice:
+                _inject_notice(
+                    "\n[System notice: Image loaded — transcribe ALL text, dates, numbers, and checkmarks/crosses "
+                    "from this image into your reply or /tmp/facts.md right now before running other commands, "
+                    "as images are dropped from context after 2 turns.]",
+                )
+            if same_image_loop_warning:
+                _inject_notice(
+                    "\n[System notice: You already viewed this same image 3+ times. Stop re-viewing/cropping it; "
+                    "transcribe the values you have to /tmp/facts.md, run your calculation, and proceed.]",
+                )
+            elif tmp_many_images_warning:
+                _inject_notice(
+                    "\n[System notice: You have viewed >6 distinct /tmp/ images. For remaining multi-page PDFs or image sets, "
+                    "use inspect_pdf or view_image(paths=[...]) contact-sheet montages to save steps, and persist extracted facts to /tmp/facts.md.]",
                 )
             remaining = time_budget_sec - (time.monotonic() - started_at)
             if remaining <= 60 and not warned_60:
                 warned_60 = True
                 warned_120 = True
-                _append_step_notice(
-                    last_tool_msg,
+                _inject_notice(
                     f"\n[System notice: ~{max(0, int(remaining))}s remaining! Write final output files immediately, verify them, and call finish.]",
                 )
             elif remaining <= 120 and not warned_120:
                 warned_120 = True
-                _append_step_notice(
-                    last_tool_msg,
+                _inject_notice(
                     f"\n[System notice: ~{max(0, int(remaining))}s remaining. Finalize calculations, write required output files now, and verify them.]",
                 )
             if max_steps is not None:
                 steps_left = max_steps - next_step
                 if steps_left in (1, 2, 3):
-                    _append_step_notice(
-                        last_tool_msg,
+                    _inject_notice(
                         f"\n[System notice: {steps_left} step(s) remaining; finalize and verify outputs then call finish.]",
                     )
 
