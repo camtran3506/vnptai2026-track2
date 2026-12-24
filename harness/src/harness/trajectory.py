@@ -283,7 +283,12 @@ def _strip_images_in_message(msg: dict[str, Any]) -> bool:
     new_parts = []
     for part in content:
         if isinstance(part, dict) and part.get("type") == "image_url":
-            new_parts.append({"type": "text", "text": "[earlier image omitted]"})
+            new_parts.append(
+                {
+                    "type": "text",
+                    "text": "[earlier image omitted — rely on transcribed notes or re-view original file only if a detail is unclear]",
+                }
+            )
             changed = True
         else:
             new_parts.append(part)
@@ -389,8 +394,10 @@ def compact_messages(
     changed = False
 
     # Tier 1: Rolling observation masking (always keeps prompt lean for TPM scoring).
-    if len(groups) > 1:
-        for g in groups[:-1]:
+    # Keep images from the latest 2 turn groups so a single targeted crop does not wipe out
+    # the preceding full-page view.
+    if len(groups) > 2:
+        for g in groups[:-2]:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
@@ -413,9 +420,12 @@ def compact_messages(
     else:
         observed_cpt = 2.5
 
-    def _rebuild(with_note: bool = False) -> list[dict[str, Any]]:
-        prefix = header + ([note] if with_note else [])
-        return prefix + [m for g in groups for m in g]
+    def _rebuild(with_note: bool = False, *, pinned_first: bool = False) -> list[dict[str, Any]]:
+        if not with_note:
+            return header + [m for g in groups for m in g]
+        if pinned_first and groups:
+            return header + groups[0] + [note] + [m for g in groups[1:] for m in g]
+        return header + [note] + [m for g in groups for m in g]
 
     note = {"role": "user", "content": "[Earlier turns compacted to fit context window]"}
     tier1_rebuilt = _rebuild(with_note=False)
@@ -443,36 +453,43 @@ def compact_messages(
             if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
                 changed = True
 
-    # Pass 2: drop oldest complete turn groups while keeping recent groups intact.
+    # Pass 2: drop oldest complete turn groups while pinning group 0 (initial recon /
+    # policy PDFs) as long as possible; only drop group 0 if len(groups) == min_keep + 1.
     rebuilt = _rebuild(with_note=False)
     dropped = 0
+    pinned_first = False
     min_keep = 1 if force else min(2, len(groups))
     while len(groups) > min_keep and ((force and dropped == 0) or _estimate_chars(rebuilt) > target_chars):
-        groups.pop(0)
+        if len(groups) > min_keep + 1:
+            groups.pop(1)
+            pinned_first = True
+        else:
+            groups.pop(0)
+            pinned_first = False
         dropped += 1
         changed = True
-        rebuilt = _rebuild(with_note=True)
+        rebuilt = _rebuild(with_note=True, pinned_first=pinned_first)
 
     # Pass 3: last resort when still over target or force=True made no change yet.
-    rebuilt = _rebuild(with_note=(dropped > 0))
+    rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
         for g in groups:
             for msg in g:
                 if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
                     changed = True
-        rebuilt = _rebuild(with_note=(dropped > 0))
+        rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
         for g in groups:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
-        rebuilt = _rebuild(with_note=(dropped > 0))
+        rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
         for g in groups:
             for msg in g:
                 if _truncate_tool_message(msg, limit=300):
                     changed = True
-        rebuilt = _rebuild(with_note=(dropped > 0))
+        rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
 
     if not changed:
         return messages, False

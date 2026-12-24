@@ -2,6 +2,6 @@
 
 __version__ = "0.2.0"
 
-from .agent import BaselineAgent
+from .agent import BaselineAgent, VnptAgent
 
-__all__ = ["BaselineAgent", "__version__"]
+__all__ = ["BaselineAgent", "VnptAgent", "__version__"]

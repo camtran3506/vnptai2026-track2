@@ -11,6 +11,10 @@ DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
+SAFE_MAX_RPM = 18
+SAFE_MAX_TPM = 175_000
+SAFE_WINDOW_SEC = 61.0
+
 
 class RateLimiter:
     """Async sliding-window RPM & TPM pacer shared per (base_url, hashed api_key).
@@ -134,7 +138,7 @@ class RateLimiter:
             self._cooldown_until = max(self._cooldown_until, now + float(cooldown_sec))
 
 
-_LIMITERS: dict[tuple[str, str, int, int], RateLimiter] = {}
+_LIMITERS: dict[tuple[str, str, int, int, float], RateLimiter] = {}
 
 
 def get_rate_limiter(
@@ -143,6 +147,7 @@ def get_rate_limiter(
     *,
     max_rpm: int = DEFAULT_MAX_RPM,
     max_tpm: int = DEFAULT_MAX_TPM,
+    window_sec: float = DEFAULT_WINDOW_SEC,
 ) -> RateLimiter:
     """Get or create a process-wide RateLimiter keyed by (base_url, sha256(api_key)[:16]).
 
@@ -150,10 +155,11 @@ def get_rate_limiter(
     """
     norm_url = (base_url or "").rstrip("/")
     key_hash = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
-    cache_key = (norm_url, key_hash, max(0, int(max_rpm)), max(0, int(max_tpm)))
+    norm_window = max(0.05, float(window_sec))
+    cache_key = (norm_url, key_hash, max(0, int(max_rpm)), max(0, int(max_tpm)), norm_window)
     limiter = _LIMITERS.get(cache_key)
     if limiter is None:
-        limiter = RateLimiter(max_rpm=max_rpm, max_tpm=max_tpm)
+        limiter = RateLimiter(max_rpm=max_rpm, max_tpm=max_tpm, window_sec=norm_window)
         _LIMITERS[cache_key] = limiter
     return limiter
 

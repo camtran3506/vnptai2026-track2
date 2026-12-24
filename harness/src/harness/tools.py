@@ -6,6 +6,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import shlex
 import tempfile
 from dataclasses import dataclass
@@ -13,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from harbor.environments.base import BaseEnvironment
-from PIL import Image
+from PIL import Image, ImageOps
+
+from .gui import DEFAULT_GUI_MAX_SIDE, MAX_ACTIONS_PER_CALL, VALID_ACTION_TYPES, GuiController, draw_coordinate_grid
 
 MAX_TEXT_OUTPUT_CHARS = 6_000
 MAX_STDERR_CHARS = 2_000
@@ -140,6 +143,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "maxItems": 4,
                         "description": "Optional [x1, y1, x2, y2] crop box.",
                     },
+                    "grid": {
+                        "type": "boolean",
+                        "description": "Overlay original-pixel coordinate grid (default false).",
+                    },
                 },
                 "required": ["path"],
                 "additionalProperties": False,
@@ -165,6 +172,110 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
 ]
+
+GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "gui_screenshot",
+            "description": "Capture the current GUI screen with an optional coordinate grid in original screen pixels.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "crop": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x1, y1, x2, y2] crop box in original screen pixels.",
+                    },
+                    "grid": {
+                        "type": "boolean",
+                        "description": "Overlay coordinate grid in original screen pixels (default true).",
+                    },
+                    "max_side": {
+                        "type": "integer",
+                        "description": "Max width/height px (default 1280).",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "gui_act",
+            "description": (
+                "Execute 1-30 GUI actions in sequence using original screen pixel coordinates, then return an updated screenshot. "
+                "Allowed types ONLY: click, double_click, drag, type, key, scroll, wait "
+                "(no triple_click — use click + key 'ctrl+a' to select a field)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_ACTIONS_PER_CALL,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": {
+                                    "type": "string",
+                                    "enum": sorted(VALID_ACTION_TYPES),
+                                },
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "x1": {"type": "number"},
+                                "y1": {"type": "number"},
+                                "x2": {"type": "number"},
+                                "y2": {"type": "number"},
+                                "button": {"type": "string", "enum": ["left", "right"]},
+                                "text": {"type": "string"},
+                                "key": {"type": "string"},
+                                "delta_y": {"type": "number"},
+                                "direction": {"type": "string", "enum": ["up", "down"]},
+                                "amount": {"type": "integer"},
+                                "ms": {"type": "integer"},
+                            },
+                            "required": ["type"],
+                        },
+                        "description": "Ordered list of 1-30 GUI actions.",
+                    },
+                    "wait_after_ms": {
+                        "type": "integer",
+                        "description": "Wait 100-5000ms after actions before screenshot (default 700).",
+                    },
+                    "crop": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x1, y1, x2, y2] crop box for the returned screenshot.",
+                    },
+                    "grid": {
+                        "type": "boolean",
+                        "description": "Overlay coordinate grid on returned screenshot (default true).",
+                    },
+                    "max_side": {
+                        "type": "integer",
+                        "description": "Max width/height px for returned screenshot (default 1280).",
+                    },
+                },
+                "required": ["actions"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+def get_tool_schemas(gui_mode: str = "none") -> list[dict[str, Any]]:
+    """Return core tool schemas, plus GUI tools only when gui_mode != 'none'."""
+    if gui_mode and gui_mode != "none":
+        return list(TOOL_SCHEMAS) + list(GUI_TOOL_SCHEMAS)
+    return list(TOOL_SCHEMAS)
 
 
 @dataclass
@@ -210,9 +321,21 @@ _ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
     "read_file": {"path", "start_line", "end_line"},
     "write_file": {"path", "content"},
     "edit_file": {"path", "old_text", "new_text"},
-    "view_image": {"path", "max_side", "crop"},
+    "view_image": {"path", "max_side", "crop", "grid"},
+    "gui_screenshot": {"crop", "grid", "max_side"},
+    "gui_act": {"actions", "wait_after_ms", "crop", "grid", "max_side"},
     "finish": {"summary"},
 }
+
+
+def _validate_crop(crop: Any, tool_name: str) -> str | None:
+    if (
+        not isinstance(crop, list)
+        or len(crop) != 4
+        or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in crop)
+    ):
+        return f"Error: {tool_name} 'crop' must be a list of 4 numbers [x1, y1, x2, y2]."
+    return None
 
 
 def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[str, Any] | None, str | None]:
@@ -270,13 +393,52 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
                 return None, "Error: view_image 'max_side' must be an integer."
         if "crop" in args and args["crop"] is not None:
-            crop = args["crop"]
-            if (
-                not isinstance(crop, list)
-                or len(crop) != 4
-                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in crop)
-            ):
-                return None, "Error: view_image 'crop' must be a list of 4 numbers [x1, y1, x2, y2]."
+            crop_err = _validate_crop(args["crop"], "view_image")
+            if crop_err is not None:
+                return None, crop_err
+        if "grid" in args and args["grid"] is not None:
+            if not isinstance(args["grid"], bool):
+                return None, "Error: view_image 'grid' must be a boolean."
+    elif tool_name == "gui_screenshot":
+        if "max_side" in args and args["max_side"] is not None:
+            if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
+                return None, "Error: gui_screenshot 'max_side' must be an integer."
+        if "crop" in args and args["crop"] is not None:
+            crop_err = _validate_crop(args["crop"], "gui_screenshot")
+            if crop_err is not None:
+                return None, crop_err
+        if "grid" in args and args["grid"] is not None:
+            if not isinstance(args["grid"], bool):
+                return None, "Error: gui_screenshot 'grid' must be a boolean."
+    elif tool_name == "gui_act":
+        actions = args.get("actions")
+        if not isinstance(actions, list) or not actions:
+            return None, "Error: gui_act requires a non-empty list 'actions'."
+        if len(actions) > MAX_ACTIONS_PER_CALL:
+            return None, f"Error: gui_act allows at most {MAX_ACTIONS_PER_CALL} actions per call."
+        for idx, act in enumerate(actions):
+            if not isinstance(act, dict):
+                return None, f"Error: gui_act actions[{idx}] must be an object."
+            atype = str(act.get("type", "")).strip().lower()
+            if atype not in VALID_ACTION_TYPES:
+                return (
+                    None,
+                    f"Error: gui_act actions[{idx}] has invalid type {atype!r}. "
+                    f"Allowed: {sorted(VALID_ACTION_TYPES)}.",
+                )
+        if "wait_after_ms" in args and args["wait_after_ms"] is not None:
+            if not isinstance(args["wait_after_ms"], int) or isinstance(args["wait_after_ms"], bool):
+                return None, "Error: gui_act 'wait_after_ms' must be an integer."
+        if "max_side" in args and args["max_side"] is not None:
+            if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
+                return None, "Error: gui_act 'max_side' must be an integer."
+        if "crop" in args and args["crop"] is not None:
+            crop_err = _validate_crop(args["crop"], "gui_act")
+            if crop_err is not None:
+                return None, crop_err
+        if "grid" in args and args["grid"] is not None:
+            if not isinstance(args["grid"], bool):
+                return None, "Error: gui_act 'grid' must be a boolean."
     elif tool_name == "finish":
         if not isinstance(args.get("summary"), str):
             return None, "Error: finish requires a string 'summary'."
@@ -290,14 +452,18 @@ def _encode_image(
     local_path: Path,
     max_side: int = DEFAULT_IMAGE_MAX_SIDE,
     crop: list[int | float] | None = None,
+    grid: bool = False,
 ) -> tuple[str, str]:
-    """Open, optionally crop/resize, and base64-encode an image.
+    """Open, EXIF-transpose, optionally crop/resize/grid, and base64-encode an image.
 
     Returns (data_uri, description_text).
     """
     max_side = max(256, min(int(max_side), 2048))
-    with Image.open(local_path) as img:
+    with Image.open(local_path) as raw_img:
+        img = ImageOps.exif_transpose(raw_img)
         orig_w, orig_h = img.size
+        crop_origin = (0, 0)
+        crop_size = (orig_w, orig_h)
         crop_info = ""
         if crop is not None:
             x1, y1, x2, y2 = (int(round(v)) for v in crop)
@@ -306,6 +472,8 @@ def _encode_image(
             x2 = max(x1 + 1, min(x2, orig_w))
             y2 = max(y1 + 1, min(y2, orig_h))
             img = img.crop((x1, y1, x2, y2))
+            crop_origin = (x1, y1)
+            crop_size = (x2 - x1, y2 - y1)
             crop_info = f", cropped=[{x1},{y1},{x2},{y2}]"
 
         cur_w, cur_h = img.size
@@ -314,6 +482,14 @@ def _encode_image(
             new_w = max(1, int(round(cur_w * scale)))
             new_h = max(1, int(round(cur_h * scale)))
             img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+        if grid:
+            img = draw_coordinate_grid(
+                img,
+                orig_size=(orig_w, orig_h),
+                crop_origin=crop_origin,
+                crop_size=crop_size,
+            )
 
         final_w, final_h = img.size
         buf = io.BytesIO()
@@ -348,11 +524,132 @@ def _encode_image(
         return f"data:{mime};base64,{b64}", desc
 
 
-class ToolExecutor:
-    """Executes the 6 harness tools inside a Harbor Docker container."""
+_OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s`'\"(),;:\]}]+")
 
-    def __init__(self, environment: BaseEnvironment) -> None:
+
+def _extract_expected_output_paths(instruction: str) -> list[str]:
+    """Extract unique concrete /app/output/... file paths from task instructions."""
+    seen: set[str] = set()
+    paths: list[str] = []
+    for match in _OUTPUT_PATH_RE.findall(instruction or ""):
+        cleaned = match.rstrip(".,:;")
+        if not cleaned or cleaned.endswith("/"):
+            continue
+        if any(ch in cleaned for ch in ("*", "?", "<", ">", "{", "}")):
+            continue
+        if cleaned not in seen:
+            seen.add(cleaned)
+            paths.append(cleaned)
+    return paths
+
+
+async def verify_expected_outputs(environment: BaseEnvironment, instruction: str) -> tuple[bool, str]:
+    """Deterministically verify /app/output/... files named in instruction before finish."""
+    expected = _extract_expected_output_paths(instruction)
+    if not expected:
+        return True, "No concrete /app/output/ file paths named in instruction."
+
+    expected_b64 = base64.b64encode(json.dumps(expected).encode("utf-8")).decode("ascii")
+    script = (
+        f"EXPECTED_B64={shlex.quote(expected_b64)} python3 - <<'PY'\n"
+        "import base64, csv, json, os, zipfile\n"
+        "expected = json.loads(base64.b64decode(os.environ['EXPECTED_B64']).decode('utf-8'))\n"
+        "errors = []\n"
+        "ok_items = []\n"
+        "for path in expected:\n"
+        "    if not os.path.exists(path):\n"
+        "        errors.append(f'MISSING: {path}')\n"
+        "        continue\n"
+        "    if not os.path.isfile(path):\n"
+        "        errors.append(f'NOT_A_FILE: {path}')\n"
+        "        continue\n"
+        "    size = os.path.getsize(path)\n"
+        "    if size == 0:\n"
+        "        errors.append(f'EMPTY_FILE: {path} (0 bytes)')\n"
+        "        continue\n"
+        "    lower = path.lower()\n"
+        "    try:\n"
+        "        if lower.endswith('.json'):\n"
+        "            with open(path, 'r', encoding='utf-8') as f:\n"
+        "                json.load(f)\n"
+        "        elif lower.endswith('.csv'):\n"
+        "            with open(path, 'r', encoding='utf-8', newline='') as f:\n"
+        "                rows = [r for r in csv.reader(f) if any(cell.strip() for cell in r)]\n"
+        "            if not rows:\n"
+        "                errors.append(f'EMPTY_CSV: {path} (0 non-empty rows)')\n"
+        "                continue\n"
+        "        elif lower.endswith('.xlsx'):\n"
+        "            if not zipfile.is_zipfile(path):\n"
+        "                errors.append(f'INVALID_XLSX: {path} (not a valid zip/xlsx archive)')\n"
+        "                continue\n"
+        "            try:\n"
+        "                import openpyxl\n"
+        "                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)\n"
+        "                sheets = list(wb.sheetnames)\n"
+        "                wb.close()\n"
+        "                if not sheets:\n"
+        "                    errors.append(f'EMPTY_XLSX: {path} (0 sheets)')\n"
+        "                    continue\n"
+        "            except ImportError:\n"
+        "                with zipfile.ZipFile(path, 'r') as zf:\n"
+        "                    if 'xl/workbook.xml' not in zf.namelist():\n"
+        "                        errors.append(f'INVALID_XLSX: {path} (missing xl/workbook.xml)')\n"
+        "                        continue\n"
+        "    except Exception as exc:\n"
+        "        errors.append(f'INVALID_FORMAT: {path} ({type(exc).__name__}: {exc})')\n"
+        "        continue\n"
+        "    ok_items.append(f'{path} ({size}B)')\n"
+        "\n"
+        "listing = []\n"
+        "out_dir = '/app/output'\n"
+        "if os.path.isdir(out_dir):\n"
+        "    for root, dirs, files in os.walk(out_dir):\n"
+        "        dirs.sort()\n"
+        "        for name in sorted(files):\n"
+        "            fp = os.path.join(root, name)\n"
+        "            try:\n"
+        "                listing.append(f'{fp} ({os.path.getsize(fp)}B)')\n"
+        "            except OSError:\n"
+        "                listing.append(fp)\n"
+        "print(json.dumps({'ok': len(errors) == 0, 'errors': errors, 'verified': ok_items, 'listing': listing[:60]}))\n"
+        "PY"
+    )
+    try:
+        res = await environment.exec(command=script, timeout_sec=15)
+        stdout = (res.stdout or "").strip()
+        if not stdout:
+            return False, f"Output verification failed (no output, exit_code={res.return_code})."
+        data = json.loads(stdout.splitlines()[-1])
+        ok = bool(data.get("ok"))
+        errors = data.get("errors") or []
+        verified = data.get("verified") or []
+        listing = data.get("listing") or []
+        if ok:
+            parts = [f"All expected outputs verified: {', '.join(verified)}."]
+            if listing:
+                parts.append(f"/app/output files: {', '.join(listing)}")
+            return True, " ".join(parts)
+
+        lines = ["Output verification FAILED — fix before calling finish:"]
+        for err in errors:
+            lines.append(f"- {err}")
+        if verified:
+            lines.append(f"Valid: {', '.join(verified)}")
+        lines.append(
+            f"Current /app/output contents: {', '.join(listing) if listing else '(empty or missing)'}"
+        )
+        return False, "\n".join(lines)
+    except Exception as exc:
+        return False, f"Output verification error: {type(exc).__name__}: {exc}"
+
+
+class ToolExecutor:
+    """Executes the harness tools (6 core + optional 2 GUI) inside a Harbor Docker container."""
+
+    def __init__(self, environment: BaseEnvironment, gui_mode: str = "none") -> None:
         self._env = environment
+        self._gui_mode = gui_mode
+        self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
 
     async def execute(
         self,
@@ -402,6 +699,31 @@ class ToolExecutor:
                     path=args["path"],
                     max_side=int(args.get("max_side") or DEFAULT_IMAGE_MAX_SIDE),
                     crop=args.get("crop"),
+                    grid=bool(args.get("grid", False)),
+                )
+            if tool_name == "gui_screenshot":
+                if self._gui is None:
+                    return ToolResult(
+                        text="Error: gui_screenshot is unavailable (gui_mode='none').",
+                        is_error=True,
+                    )
+                return await self._gui.screenshot(
+                    crop=args.get("crop"),
+                    grid=bool(args.get("grid", True)),
+                    max_side=int(args.get("max_side") or DEFAULT_GUI_MAX_SIDE),
+                )
+            if tool_name == "gui_act":
+                if self._gui is None:
+                    return ToolResult(
+                        text="Error: gui_act is unavailable (gui_mode='none').",
+                        is_error=True,
+                    )
+                return await self._gui.act(
+                    actions=args["actions"],
+                    wait_after_ms=int(args.get("wait_after_ms") or 700),
+                    crop=args.get("crop"),
+                    grid=bool(args.get("grid", True)),
+                    max_side=int(args.get("max_side") or DEFAULT_GUI_MAX_SIDE),
                 )
             if tool_name == "finish":
                 return ToolResult(
@@ -545,13 +867,14 @@ class ToolExecutor:
         path: str,
         max_side: int = DEFAULT_IMAGE_MAX_SIDE,
         crop: list[int | float] | None = None,
+        grid: bool = False,
     ) -> ToolResult:
         fd, tmp_name = tempfile.mkstemp(prefix="vnpt_img_")
         os.close(fd)
         tmp_path = Path(tmp_name)
         try:
             await self._env.download_file(source_path=path, target_path=tmp_path)
-            data_uri, desc = _encode_image(tmp_path, max_side=max_side, crop=crop)
+            data_uri, desc = _encode_image(tmp_path, max_side=max_side, crop=crop, grid=grid)
             return ToolResult(
                 text=f"view_image({path}): {desc}",
                 image_data_uri=data_uri,

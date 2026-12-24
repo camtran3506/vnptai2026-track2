@@ -89,6 +89,23 @@ def resolve_model(
     )
 
 
+def resolve_model_map(
+    env_models_raw: str | None,
+    fallback_model_id: str | None = None,
+) -> dict[str, str]:
+    """Return {short_name: full_id} strictly from VNPTAI_MODELS (plus fallback if empty)."""
+    allowed = parse_allowed_models(env_models_raw)
+    if not allowed and fallback_model_id:
+        fb = _strip_provider_prefix(fallback_model_id.strip())
+        if fb:
+            allowed = [fb]
+    mapping: dict[str, str] = {}
+    for full_id in allowed:
+        short = full_id.split("/")[-1]
+        mapping.setdefault(short, full_id)
+    return mapping
+
+
 def normalize_reasoning(reasoning: str | None) -> str:
     """Normalize reasoning flag from --ak kwargs."""
     if reasoning is None:

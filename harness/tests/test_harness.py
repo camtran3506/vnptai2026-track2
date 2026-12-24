@@ -508,8 +508,8 @@ class TestGraphRecovery(unittest.IsolatedAsyncioTestCase):
             )
             with self.assertRaises(RateLimitError):
                 await graph.ainvoke(_initial_state())
-            # 1 initial + 5 retries = 6 calls
-            self.assertEqual(create_mock.call_count, 6)
+            # 1 initial + 6 retries = 7 calls
+            self.assertEqual(create_mock.call_count, 7)
             traj = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
             self.assertEqual(traj["stop_reason"], "infra_error")
 

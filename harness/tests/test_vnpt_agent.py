@@ -1,0 +1,1172 @@
+"""Unit tests for VnptAgent, EnvProbe, GuiController, and extended harness contracts."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+
+import httpx
+from openai import BadRequestError, InternalServerError
+from PIL import Image
+
+from harness import VnptAgent
+from harness.agent import BaselineAgent
+from harness.graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, build_agent_graph
+from harness.gui import GuiController, draw_coordinate_grid
+from harness.models import resolve_model_map
+from harness.probe import EnvProbe, probe_environment
+from harness.ratelimit import (
+    DEFAULT_MAX_RPM,
+    DEFAULT_MAX_TPM,
+    DEFAULT_WINDOW_SEC,
+    SAFE_MAX_RPM,
+    SAFE_MAX_TPM,
+    SAFE_WINDOW_SEC,
+    clear_rate_limiters,
+    get_rate_limiter,
+)
+from harness.tools import (
+    TOOL_SCHEMAS,
+    ToolExecutor,
+    ToolResult,
+    _encode_image,
+    _parse_and_validate_args,
+    get_tool_schemas,
+    verify_expected_outputs,
+)
+from harness.trajectory import TrajectoryLogger, compact_messages
+
+ENV_MODELS = (
+    "vnptai-hackathon-2026/v-swift,"
+    "vnptai-hackathon-2026/v-flash,"
+    "vnptai-hackathon-2026/v-pro"
+)
+
+
+def _make_png_bytes(width: int = 200, height: int = 120, color: tuple[int, int, int] = (240, 240, 240)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_exif_rotated_jpeg(width: int = 160, height: int = 80, orientation: int = 6) -> bytes:
+    """Create a JPEG with EXIF Orientation tag (6 = 90 deg CW -> transposed dims 80x160)."""
+    img = Image.new("RGB", (width, height), (30, 120, 210))
+    exif = img.getexif()
+    exif[274] = orientation  # 0x0112 Orientation
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def _decode_data_uri(uri: str) -> Image.Image:
+    _, b64 = uri.split(",", 1)
+    return Image.open(io.BytesIO(base64.b64decode(b64)))
+
+
+def _make_response(
+    content: str | None = None,
+    tool_calls: list[object] | None = None,
+    finish_reason: str = "tool_calls",
+    prompt_tokens: int = 200,
+    completion_tokens: int = 50,
+    response_id: str = "chatcmpl-vnpt-test",
+) -> SimpleNamespace:
+    msg = SimpleNamespace(content=content, tool_calls=tool_calls, reasoning_content=None)
+    choice = SimpleNamespace(message=msg, finish_reason=finish_reason)
+    usage = SimpleNamespace(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+    return SimpleNamespace(id=response_id, choices=[choice], usage=usage)
+
+
+def _make_tc(tc_id: str, name: str, arguments: dict | str) -> SimpleNamespace:
+    args_str = arguments if isinstance(arguments, str) else json.dumps(arguments)
+    return SimpleNamespace(id=tc_id, function=SimpleNamespace(name=name, arguments=args_str))
+
+
+def _make_finish_tc(tc_id: str = "call_finish", summary: str = "done") -> SimpleNamespace:
+    return _make_tc(tc_id, "finish", {"summary": summary})
+
+
+def _initial_state(
+    *,
+    model_id: str = "vnptai-hackathon-2026/v-swift",
+    short_name: str = "v-swift",
+    tool_choice: str = "auto",
+    system_prompt: str = SYSTEM_PROMPT,
+    user_content: str = "Complete the task.",
+) -> dict:
+    return {
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ],
+        "step": 0,
+        "done": False,
+        "stop_reason": "",
+        "last_prompt_tokens": 0,
+        "total_prompt_tokens": 0,
+        "total_completion_tokens": 0,
+        "tool_image_fallback": False,
+        "reasoning_override": None,
+        "active_model_id": model_id,
+        "active_short_name": short_name,
+        "active_tool_choice": tool_choice,
+        "max_tokens_override": None,
+        "text_only_retries": 0,
+        "length_retries": 0,
+    }
+
+
+class _FakeEnv:
+    """In-memory fake BaseEnvironment recording executed commands."""
+
+    def __init__(
+        self,
+        *,
+        exec_handler=None,
+        stdout: str = "",
+        stderr: str = "",
+        return_code: int = 0,
+        files: dict[str, bytes] | None = None,
+    ) -> None:
+        self.commands: list[tuple[str, int]] = []
+        self.files: dict[str, bytes] = dict(files or {})
+        self._exec_handler = exec_handler
+        self._stdout = stdout
+        self._stderr = stderr
+        self._return_code = return_code
+
+    async def exec(self, command: str, timeout_sec: int = 60) -> SimpleNamespace:
+        self.commands.append((command, timeout_sec))
+        if self._exec_handler is not None:
+            return self._exec_handler(command, timeout_sec)
+        return SimpleNamespace(
+            return_code=self._return_code,
+            stdout=self._stdout,
+            stderr=self._stderr,
+        )
+
+    async def download_file(self, source_path: str, target_path: Path) -> None:
+        if source_path not in self.files:
+            raise FileNotFoundError(source_path)
+        target_path.write_bytes(self.files[source_path])
+
+    async def upload_file(self, source_path: Path, target_path: str) -> None:
+        self.files[target_path] = source_path.read_bytes()
+
+
+class _FakeExecutor:
+    def __init__(self, result_fn=None) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self._result_fn = result_fn
+
+    async def execute(self, name: str, arguments_json: str, max_timeout_sec: int | None = None) -> ToolResult:
+        _ = max_timeout_sec
+        self.calls.append((name, arguments_json))
+        if self._result_fn is not None:
+            return self._result_fn(name, arguments_json)
+        if name == "finish":
+            return ToolResult(text="Finished.", is_finish=True)
+        return ToolResult(text="ok")
+
+
+class TestProbeEnvironment(unittest.IsolatedAsyncioTestCase):
+    async def test_detects_gui_desktop(self) -> None:
+        payload = json.dumps(
+            {
+                "gui_mode": "gui_desktop",
+                "has_session_cookie": False,
+                "has_gui_token": True,
+                "app_tree": "\n".join(f"/app/file_{i}.txt (123B)" for i in range(60)),
+                "available_tools": ["python3", "curl", "openpyxl"],
+            }
+        )
+        env = _FakeEnv(stdout=payload)
+        probe = await probe_environment(env)  # type: ignore[arg-type]
+        self.assertIsInstance(probe, EnvProbe)
+        self.assertEqual(probe.gui_mode, "gui_desktop")
+        self.assertTrue(probe.has_gui_token)
+        self.assertFalse(probe.has_session_cookie)
+        self.assertIn("python3", probe.available_tools)
+        self.assertLessEqual(len(probe.summary_text), 1500)
+        self.assertEqual(len(env.commands), 1)
+        self.assertLessEqual(env.commands[0][1], 15)
+
+    async def test_detects_gui_x11(self) -> None:
+        payload = json.dumps(
+            {
+                "gui_mode": "gui_x11",
+                "has_session_cookie": True,
+                "has_gui_token": False,
+                "app_tree": "/app/index.html (450B)",
+                "available_tools": ["python3", "xdotool", "import"],
+            }
+        )
+        env = _FakeEnv(stdout=payload)
+        probe = await probe_environment(env)  # type: ignore[arg-type]
+        self.assertEqual(probe.gui_mode, "gui_x11")
+        self.assertTrue(probe.has_session_cookie)
+        self.assertFalse(probe.has_gui_token)
+        self.assertLessEqual(len(probe.summary_text), 1500)
+
+    async def test_detects_none(self) -> None:
+        payload = json.dumps(
+            {
+                "gui_mode": "none",
+                "has_session_cookie": False,
+                "has_gui_token": False,
+                "app_tree": "/app/input/data.csv (1024B)",
+                "available_tools": ["python3", "pdftotext"],
+            }
+        )
+        env = _FakeEnv(stdout=payload)
+        probe = await probe_environment(env)  # type: ignore[arg-type]
+        self.assertEqual(probe.gui_mode, "none")
+        self.assertFalse(probe.has_session_cookie)
+        self.assertFalse(probe.has_gui_token)
+        self.assertLessEqual(len(probe.summary_text), 1500)
+
+    async def test_summary_capped_at_1500_chars(self) -> None:
+        payload = json.dumps(
+            {
+                "gui_mode": "gui_desktop",
+                "has_session_cookie": True,
+                "has_gui_token": True,
+                "app_tree": "\n".join(f"/app/very_long_directory_name_{i}/file_{i}.xlsx (99999B)" for i in range(60)),
+                "available_tools": [f"tool_{i}" for i in range(25)],
+            }
+        )
+        env = _FakeEnv(stdout=payload)
+        probe = await probe_environment(env)  # type: ignore[arg-type]
+        self.assertLessEqual(len(probe.summary_text), 1500)
+
+    async def test_exception_and_bad_output_fallback(self) -> None:
+        def boom(cmd: str, timeout: int):
+            raise RuntimeError("docker exec failed")
+
+        env_exc = _FakeEnv(exec_handler=boom)
+        probe_exc = await probe_environment(env_exc)  # type: ignore[arg-type]
+        self.assertEqual(probe_exc, EnvProbe("none", False, False, "", [], ""))
+
+        env_bad = _FakeEnv(stdout="not valid json {{{", return_code=0)
+        probe_bad = await probe_environment(env_bad)  # type: ignore[arg-type]
+        self.assertEqual(probe_bad, EnvProbe("none", False, False, "", [], ""))
+
+        env_rc = _FakeEnv(stdout="", return_code=1)
+        probe_rc = await probe_environment(env_rc)  # type: ignore[arg-type]
+        self.assertEqual(probe_rc, EnvProbe("none", False, False, "", [], ""))
+
+
+class TestGuiHelpersAndController(unittest.IsolatedAsyncioTestCase):
+    def test_draw_coordinate_grid_full_and_cropped(self) -> None:
+        blank_full = Image.new("RGB", (800, 600), (255, 255, 255))
+        gridded_full = draw_coordinate_grid(blank_full, orig_size=(800, 600))
+        self.assertEqual(gridded_full.size, (800, 600))
+        self.assertNotEqual(gridded_full.tobytes(), blank_full.tobytes())
+        # Verify grid did not mutate the original image in place.
+        self.assertEqual(blank_full.getpixel((100, 300)), (255, 255, 255))
+
+        blank_crop = Image.new("RGB", (300, 200), (255, 255, 255))
+        gridded_crop = draw_coordinate_grid(
+            blank_crop,
+            orig_size=(1280, 800),
+            crop_origin=(400, 250),
+            crop_size=(300, 200),
+        )
+        self.assertEqual(gridded_crop.size, (300, 200))
+        self.assertNotEqual(gridded_crop.tobytes(), blank_crop.tobytes())
+
+    async def test_gui_desktop_screenshot_and_act(self) -> None:
+        png = _make_png_bytes(1280, 800)
+        env = _FakeEnv(files={"/tmp/_harness_gui.png": png}, stdout='{"ok": true}')
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+
+        shot = await ctrl.screenshot(crop=[100, 100, 500, 400], grid=True, max_side=640)
+        self.assertFalse(shot.is_error)
+        self.assertIsNotNone(shot.image_data_uri)
+        self.assertIn("1280x800", shot.text)
+        self.assertIn("gui.local:8000/v1/screenshot", env.commands[0][0])
+
+        act_res = await ctrl.act(
+            actions=[
+                {"type": "click", "x": 200, "y": 150},
+                {"type": "type", "text": "Xin chào Việt Nam"},
+                {"type": "key", "key": "Return"},
+                {"type": "scroll", "x": 200, "y": 150, "delta_y": -3},
+                {"type": "wait", "ms": 100},
+            ],
+            wait_after_ms=100,
+            grid=True,
+        )
+        self.assertFalse(act_res.is_error)
+        self.assertIsNotNone(act_res.image_data_uri)
+        # First act command should hit /v1/action with bearer token logic
+        act_cmd = env.commands[1][0]
+        self.assertIn("gui.local:8000/v1/action", act_cmd)
+        self.assertIn(".gui_token", act_cmd)
+
+    async def test_gui_x11_screenshot_and_vietnamese_clipboard_type(self) -> None:
+        png = _make_png_bytes(1280, 800)
+        env = _FakeEnv(files={"/tmp/_harness_gui.png": png}, stdout="ok")
+        ctrl = GuiController(env, "gui_x11")  # type: ignore[arg-type]
+
+        shot = await ctrl.screenshot(grid=True, max_side=1280)
+        self.assertFalse(shot.is_error)
+        self.assertIsNotNone(shot.image_data_uri)
+        self.assertIn("DISPLAY=:99", env.commands[0][0])
+
+        act_res = await ctrl.act(
+            actions=[
+                {"type": "click", "x": 320, "y": 240, "button": "left"},
+                {"type": "type", "text": "Nguyễn Văn A - 1.250.000₫"},
+                {"type": "double_click", "x": 400, "y": 300},
+                {"type": "drag", "x1": 100, "y1": 100, "x2": 300, "y2": 200},
+                {"type": "key", "key": "Return"},
+            ],
+            wait_after_ms=150,
+            grid=False,
+        )
+        self.assertFalse(act_res.is_error)
+        self.assertIsNotNone(act_res.image_data_uri)
+        act_cmd = env.commands[1][0]
+        self.assertTrue("DISPLAY=:99" in act_cmd or "env['DISPLAY'] = ':99'" in act_cmd)
+        self.assertIn("xdotool", act_cmd)
+        # Regression: --sync on xdotool mousemove hangs in Xvfb when cursor is already at target.
+        self.assertNotIn("--sync", act_cmd)
+        # Non-ASCII Vietnamese text must take the clipboard path (xclip/xsel + ctrl+v).
+        self.assertTrue("xclip" in act_cmd or "xsel" in act_cmd)
+        self.assertIn("ctrl+v", act_cmd.lower())
+
+    async def test_gui_error_handling(self) -> None:
+        env_fail = _FakeEnv(return_code=1, stderr="connection refused")
+        ctrl_none = GuiController(env_fail, "none")  # type: ignore[arg-type]
+        r_none = await ctrl_none.screenshot()
+        self.assertTrue(r_none.is_error)
+
+        ctrl_desk = GuiController(env_fail, "gui_desktop")  # type: ignore[arg-type]
+        r_shot_err = await ctrl_desk.screenshot()
+        self.assertTrue(r_shot_err.is_error)
+
+        r_empty = await ctrl_desk.act(actions=[])
+        self.assertTrue(r_empty.is_error)
+
+        r_too_many = await ctrl_desk.act(actions=[{"type": "wait", "ms": 50}] * 31)
+        self.assertTrue(r_too_many.is_error)
+
+        r_act_err = await ctrl_desk.act(actions=[{"type": "click", "x": 10, "y": 10}])
+        self.assertTrue(r_act_err.is_error)
+
+    async def test_gui_coord_pair_normalization_and_batch_cap_30(self) -> None:
+        png = _make_png_bytes(1280, 720)
+        env = _FakeEnv(files={"/tmp/_harness_gui.png": png}, stdout='{"ok": true}')
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+
+        res = await ctrl.act(
+            actions=[
+                {"type": "click", "x": [540, 114]},
+                {"type": "click", "point": [100, 200]},
+                {"type": "click", "coords": [150, 250]},
+                {"type": "click", "pos": [200, 300]},
+                {"type": "drag", "x": 10, "y": 20, "to_x": [300, 400]},
+                {"type": "scroll", "x": [700, 400], "direction": "up", "amount": 3},
+            ],
+            wait_after_ms=100,
+        )
+        self.assertFalse(res.is_error, f"Unexpected error: {res.text}")
+        self.assertIsNotNone(res.image_data_uri)
+
+        # 25-action batch succeeds (under new cap of 30)
+        res_25 = await ctrl.act(actions=[{"type": "wait", "ms": 50}] * 25, wait_after_ms=100)
+        self.assertFalse(res_25.is_error, f"Unexpected error on 25-action batch: {res_25.text}")
+
+        # Bad coordinates return clean validation error (never raw TypeError float()).
+        for bad_act in (
+            {"type": "click", "x": "oops", "y": 10},
+            {"type": "click", "x": [1, 2, 3]},
+        ):
+            r_bad = await ctrl.act(actions=[bad_act])
+            self.assertTrue(r_bad.is_error)
+            self.assertNotIn("float() argument", r_bad.text)
+
+
+class TestToolsExtensions(unittest.IsolatedAsyncioTestCase):
+    def test_get_tool_schemas_by_gui_mode(self) -> None:
+        self.assertEqual(len(TOOL_SCHEMAS), 6)
+        none_schemas = get_tool_schemas("none")
+        self.assertEqual(len(none_schemas), 6)
+        none_names = {s["function"]["name"] for s in none_schemas}
+        self.assertNotIn("gui_screenshot", none_names)
+        self.assertNotIn("gui_act", none_names)
+
+        for mode in ("gui_desktop", "gui_x11"):
+            gui_schemas = get_tool_schemas(mode)
+            self.assertEqual(len(gui_schemas), 8)
+            gui_names = {s["function"]["name"] for s in gui_schemas}
+            self.assertIn("gui_screenshot", gui_names)
+            self.assertIn("gui_act", gui_names)
+
+    def test_view_image_grid_validation(self) -> None:
+        args, err = _parse_and_validate_args("view_image", '{"path": "/tmp/a.png", "grid": true}')
+        self.assertIsNone(err)
+        self.assertTrue(args["grid"])
+
+        args_f, err_f = _parse_and_validate_args("view_image", '{"path": "/tmp/a.png", "grid": false}')
+        self.assertIsNone(err_f)
+        self.assertFalse(args_f["grid"])
+
+        _, err_bad = _parse_and_validate_args("view_image", '{"path": "/tmp/a.png", "grid": "yes"}')
+        self.assertIsNotNone(err_bad)
+
+    def test_encode_image_applies_exif_rotation(self) -> None:
+        raw_jpeg = _make_exif_rotated_jpeg(width=160, height=80, orientation=6)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rotated.jpg"
+            path.write_bytes(raw_jpeg)
+            uri_plain, _ = _encode_image(path, max_side=512, crop=None, grid=False)
+            img_plain = _decode_data_uri(uri_plain)
+            # EXIF Orientation=6 rotates 160x80 -> 80x160.
+            self.assertEqual(img_plain.size, (80, 160))
+
+            uri_grid, _ = _encode_image(path, max_side=512, crop=None, grid=True)
+            img_grid = _decode_data_uri(uri_grid)
+            self.assertEqual(img_grid.size, (80, 160))
+            self.assertNotEqual(img_grid.tobytes(), img_plain.tobytes())
+
+    async def test_verify_expected_outputs_no_paths(self) -> None:
+        env = _FakeEnv()
+        ok, msg = await verify_expected_outputs(env, "Update the database record and finish.")  # type: ignore[arg-type]
+        self.assertTrue(ok)
+        self.assertEqual(len(env.commands), 0)
+        self.assertIsInstance(msg, str)
+
+    async def test_verify_expected_outputs_cases(self) -> None:
+        cases = [
+            (
+                "missing file",
+                "Write result to /app/output/answer.json.",
+                json.dumps({"ok": False, "errors": ["Missing: /app/output/answer.json"], "files": []}),
+                False,
+            ),
+            (
+                "invalid json",
+                "Save /app/output/report.json.",
+                json.dumps({"ok": False, "errors": ["Invalid JSON in /app/output/report.json"], "files": ["/app/output/report.json (10B)"]}),
+                False,
+            ),
+            (
+                "empty csv",
+                "Export /app/output/items.csv.",
+                json.dumps({"ok": False, "errors": ["Empty CSV: /app/output/items.csv"], "files": ["/app/output/items.csv (0B)"]}),
+                False,
+            ),
+            (
+                "valid json csv xlsx",
+                "Create /app/output/answer.json, /app/output/items.csv and /app/output/summary.xlsx.",
+                json.dumps(
+                    {
+                        "ok": True,
+                        "errors": [],
+                        "files": [
+                            "/app/output/answer.json (120B)",
+                            "/app/output/items.csv (450B)",
+                            "/app/output/summary.xlsx (5120B)",
+                        ],
+                    }
+                ),
+                True,
+            ),
+        ]
+        for label, instruction, stdout, expected_ok in cases:
+            with self.subTest(label=label):
+                env = _FakeEnv(stdout=stdout)
+                ok, msg = await verify_expected_outputs(env, instruction)  # type: ignore[arg-type]
+                self.assertEqual(ok, expected_ok)
+                self.assertEqual(len(env.commands), 1)
+                self.assertTrue(msg)
+
+    async def test_verify_expected_outputs_executes_real_python_snippet(self) -> None:
+        """Smoke-test the actual embedded python script generated by verify_expected_outputs."""
+        import re
+        import subprocess
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "app" / "output"
+            out_dir.mkdir(parents=True)
+            json_path = out_dir / "ok.json"
+            json_path.write_text('{"answer": 42}', encoding="utf-8")
+            bad_json = out_dir / "bad.json"
+            bad_json.write_text("{broken", encoding="utf-8")
+            empty_csv = out_dir / "empty.csv"
+            empty_csv.write_text(" , \n\n", encoding="utf-8")
+            good_csv = out_dir / "good.csv"
+            good_csv.write_text("col1,col2\n1,2\n", encoding="utf-8")
+            good_xlsx = out_dir / "good.xlsx"
+            with zipfile.ZipFile(good_xlsx, "w") as zf:
+                zf.writestr("xl/workbook.xml", "<workbook/>")
+
+            def run_real(command: str, timeout_sec: int) -> SimpleNamespace:
+                # Re-map /app/output inside EXPECTED_B64 and listing dir to temp dir.
+                def _remap_b64(match: re.Match[str]) -> str:
+                    paths = json.loads(base64.b64decode(match.group(1)).decode("utf-8"))
+                    remapped = [p.replace("/app/output", str(out_dir)) for p in paths]
+                    b64 = base64.b64encode(json.dumps(remapped).encode("utf-8")).decode("ascii")
+                    return f"EXPECTED_B64={b64}"
+
+                patched = re.sub(r"EXPECTED_B64='?([A-Za-z0-9+/=]+)'?", _remap_b64, command)
+                patched = patched.replace("out_dir = '/app/output'", f"out_dir = {str(out_dir)!r}")
+                proc = subprocess.run(
+                    ["bash", "-lc", patched],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                )
+                return SimpleNamespace(return_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
+
+            env_missing = _FakeEnv(exec_handler=run_real)
+            ok_m, msg_m = await verify_expected_outputs(
+                env_missing, "Save /app/output/missing.json."  # type: ignore[arg-type]
+            )
+            self.assertFalse(ok_m)
+            self.assertIn("missing.json", msg_m)
+
+            env_bad_json = _FakeEnv(exec_handler=run_real)
+            ok_bj, _ = await verify_expected_outputs(
+                env_bad_json, "Save /app/output/bad.json."  # type: ignore[arg-type]
+            )
+            self.assertFalse(ok_bj)
+
+            env_empty_csv = _FakeEnv(exec_handler=run_real)
+            ok_ec, _ = await verify_expected_outputs(
+                env_empty_csv, "Save /app/output/empty.csv."  # type: ignore[arg-type]
+            )
+            self.assertFalse(ok_ec)
+
+            env_good = _FakeEnv(exec_handler=run_real)
+            ok_g, _ = await verify_expected_outputs(
+                env_good,
+                "Save /app/output/ok.json, /app/output/good.csv, and /app/output/good.xlsx.",  # type: ignore[arg-type]
+            )
+            self.assertTrue(ok_g)
+
+    async def test_executor_dispatches_gui_tools_only_when_enabled(self) -> None:
+        env = _FakeEnv(files={"/tmp/_harness_gui.png": _make_png_bytes(400, 300)}, stdout="ok")
+        exec_none = ToolExecutor(env, gui_mode="none")  # type: ignore[arg-type]
+        res_err = await exec_none.execute("gui_screenshot", "{}")
+        self.assertTrue(res_err.is_error)
+
+        exec_gui = ToolExecutor(env, gui_mode="gui_x11")  # type: ignore[arg-type]
+        res_ok = await exec_gui.execute("gui_screenshot", '{"grid": true}')
+        self.assertFalse(res_ok.is_error)
+        self.assertIsNotNone(res_ok.image_data_uri)
+
+
+class TestModelsAndRateLimitExtensions(unittest.TestCase):
+    def tearDown(self) -> None:
+        clear_rate_limiters()
+
+    def test_resolve_model_map(self) -> None:
+        m = resolve_model_map(ENV_MODELS)
+        self.assertEqual(
+            m,
+            {
+                "v-swift": "vnptai-hackathon-2026/v-swift",
+                "v-flash": "vnptai-hackathon-2026/v-flash",
+                "v-pro": "vnptai-hackathon-2026/v-pro",
+            },
+        )
+        m_fb = resolve_model_map("", "openai/vnptai-hackathon-2026/v-flash")
+        self.assertEqual(m_fb, {"v-flash": "vnptai-hackathon-2026/v-flash"})
+        self.assertEqual(resolve_model_map(None, None), {})
+
+    def test_safe_rate_limit_constants_and_window_sec_isolation(self) -> None:
+        self.assertEqual(DEFAULT_MAX_RPM, 20)
+        self.assertEqual(DEFAULT_MAX_TPM, 200_000)
+        self.assertEqual(DEFAULT_WINDOW_SEC, 60.0)
+        self.assertEqual(SAFE_MAX_RPM, 18)
+        self.assertEqual(SAFE_MAX_TPM, 175_000)
+        self.assertEqual(SAFE_WINDOW_SEC, 61.0)
+
+        l1 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=60.0)
+        l2 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=61.0)
+        l3 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=18, max_tpm=175_000, window_sec=61.0)
+        self.assertIsNot(l1, l2)
+        self.assertIs(l2, l3)
+        self.assertEqual(l2.window_sec, 61.0)
+
+
+class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
+    async def test_pre_finish_check_rejects_max_2_times_and_escalates(self) -> None:
+        responses = [
+            _make_response(tool_calls=[_make_finish_tc("f1")], finish_reason="tool_calls"),
+            _make_response(tool_calls=[_make_finish_tc("f2")], finish_reason="tool_calls"),
+            _make_response(tool_calls=[_make_finish_tc("f3")], finish_reason="tool_calls"),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+        check_calls = 0
+
+        async def pre_check() -> tuple[bool, str]:
+            nonlocal check_calls
+            check_calls += 1
+            return False, f"Missing /app/output/answer.json (attempt {check_calls})"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=None,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                pre_finish_check=pre_check,
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="medium",
+            )
+            final = await graph.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(check_calls, 2)
+        self.assertEqual(create_mock.call_count, 3)
+        # After first rejection, active model must escalate to v-pro medium.
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["reasoning_effort"], "medium")
+
+    async def test_consecutive_tool_errors_escalate_to_v_pro_medium(self) -> None:
+        responses = [
+            _make_response(tool_calls=[_make_tc("c1", "run_shell", {"command": "bad1"})]),
+            _make_response(tool_calls=[_make_tc("c2", "run_shell", {"command": "bad2"})]),
+            _make_response(tool_calls=[_make_finish_tc("c3")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        def fail_shell(name: str, _args: str) -> ToolResult:
+            if name == "finish":
+                return ToolResult(text="done", is_finish=True)
+            return ToolResult(text="exit code 1", is_error=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(result_fn=fail_shell),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=None,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="medium",
+            )
+            final = await graph.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        # Step 0 (call 0) -> v-swift, 1st error.
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        # Step 1 (call 1) -> still v-swift (only 1 error so far), 2nd error triggers escalation.
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        # Step 2 (call 2) -> escalated to v-pro medium.
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[2].kwargs["reasoning_effort"], "medium")
+
+    async def test_long_context_model_switch(self) -> None:
+        responses = [
+            _make_response(
+                tool_calls=[_make_tc("c1", "run_shell", {"command": "echo big"})],
+                prompt_tokens=56_000,  # > 80% of 64,000
+                completion_tokens=40,
+            ),
+            _make_response(
+                tool_calls=[_make_finish_tc("c2")],
+                prompt_tokens=12_000,
+                completion_tokens=20,
+            ),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-pro"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-pro",
+                short_name="v-pro",
+                reasoning="low",
+                max_tokens=None,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                long_context_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+            )
+            final = await graph.ainvoke(
+                _initial_state(
+                    model_id="vnptai-hackathon-2026/v-pro",
+                    short_name="v-pro",
+                )
+            )
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-flash")
+
+    async def test_escalate_after_steps_switches_to_v_pro_low(self) -> None:
+        responses = [
+            _make_response(tool_calls=[_make_tc("c1", "run_shell", {"command": "echo 1"})]),
+            _make_response(tool_calls=[_make_tc("c2", "run_shell", {"command": "echo 2"})]),
+            _make_response(tool_calls=[_make_finish_tc("c3")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="medium",
+                escalate_after_steps=2,
+            )
+            final = await graph.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        # Step 2 reaches escalate_after_steps=2 -> escalate to v-pro reasoning=low.
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[2].kwargs["reasoning_effort"], "low")
+        self.assertGreaterEqual(create_mock.call_args_list[2].kwargs["max_tokens"], 8192)
+
+    async def test_escalate_after_sec_switches_to_v_pro_low(self) -> None:
+        responses = [
+            _make_response(tool_calls=[_make_tc("c1", "run_shell", {"command": "echo 1"})]),
+            _make_response(tool_calls=[_make_finish_tc("c2")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 170.0,  # already past 160s threshold
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="medium",
+                escalate_after_sec=160.0,
+            )
+            final = await graph.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        # Step 0 should already escalate because elapsed >= 160s.
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[0].kwargs["reasoning_effort"], "low")
+
+    def test_compact_messages_preserves_group_zero_before_dropping_group_one(self) -> None:
+        msgs: list[dict] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+        ]
+        labels = ["GROUP0_POLICY_PDF", "GROUP1_OLD_DUMP", "GROUP2_OLD_DUMP", "GROUP3_MID", "GROUP4_RECENT", "GROUP5_LAST"]
+        for i, label in enumerate(labels):
+            tc_id = f"c{i}"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {"id": tc_id, "type": "function", "function": {"name": "run_shell", "arguments": "{}"}}
+                    ],
+                }
+            )
+            # Keep recent groups large enough so Pass 1 alone stays over target_chars and Pass 2 fires.
+            size = 9000 if i >= 4 else 3500
+            payload = f"{label}:" + ("X" * size)
+            msgs.append({"role": "tool", "tool_call_id": tc_id, "content": payload})
+
+        compacted, did_compact = compact_messages(
+            msgs,
+            context_limit=64_000,
+            last_prompt_tokens=40_000,
+            soft_token_limit=26_000,
+            force=True,
+        )
+        self.assertTrue(did_compact)
+        dumped = json.dumps(compacted)
+        # Group 0 (policy PDF / initial recon) stays pinned while Group 1 (oldest non-pinned) is dropped first.
+        self.assertIn("GROUP0_POLICY_PDF", dumped)
+        self.assertNotIn("GROUP1_OLD_DUMP", dumped)
+        self.assertIn("GROUP5_LAST", dumped)
+
+    def test_v11_prompt_rules_present(self) -> None:
+        self.assertIn("[Environment]", SYSTEM_PROMPT)
+        self.assertIn("separate container", GUI_SYSTEM_ADDENDUM.lower())
+        self.assertIn("gui.local", GUI_SYSTEM_ADDENDUM.lower())
+
+    async def test_image_loop_guard_distinct_app_vs_repeated_and_tmp_crops(self) -> None:
+        # 1) 5 distinct /app/files/hoa_don/*.png images -> MUST NOT trigger crop-loop notice.
+        responses_distinct = [
+            _make_response(
+                tool_calls=[_make_tc(f"v{i}", "view_image", {"path": f"/app/files/hoa_don/hd_{i}.png"})]
+            )
+            for i in range(5)
+        ] + [_make_response(tool_calls=[_make_finish_tc("fin1")])]
+        cm1 = AsyncMock(side_effect=responses_distinct)
+        fc1 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm1)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj1 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g1 = build_agent_graph(
+                client=fc1,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj1,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final1 = await g1.ainvoke(_initial_state())
+        self.assertEqual(final1["stop_reason"], "finish_tool")
+        all_msgs_1 = json.dumps(cm1.call_args_list[-1].kwargs["messages"])
+        self.assertNotIn("Stop cropping/re-viewing images", all_msgs_1)
+
+        # 2) Same path viewed 3 times (distinct crops so repeat_loop guard doesn't stop before call 3) -> MUST trigger crop-loop notice.
+        responses_same = [
+            _make_response(
+                tool_calls=[
+                    _make_tc(
+                        f"s{i}",
+                        "view_image",
+                        {"path": "/app/files/inv.png", "crop": [i * 10, 0, 200 + i * 10, 200]},
+                    )
+                ]
+            )
+            for i in range(3)
+        ] + [_make_response(tool_calls=[_make_finish_tc("fin2")])]
+        cm2 = AsyncMock(side_effect=responses_same)
+        fc2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm2)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj2 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g2 = build_agent_graph(
+                client=fc2,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj2,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            await g2.ainvoke(_initial_state())
+        all_msgs_2 = json.dumps(cm2.call_args_list[-1].kwargs["messages"])
+        self.assertIn("Stop cropping/re-viewing images", all_msgs_2)
+
+        # 3) 4 distinct /tmp/ derived crops -> MUST trigger crop-loop notice.
+        responses_tmp = [
+            _make_response(tool_calls=[_make_tc(f"t{i}", "view_image", {"path": f"/tmp/crop_{i}.png"})])
+            for i in range(4)
+        ] + [_make_response(tool_calls=[_make_finish_tc("fin3")])]
+        cm3 = AsyncMock(side_effect=responses_tmp)
+        fc3 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm3)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj3 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g3 = build_agent_graph(
+                client=fc3,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj3,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            await g3.ainvoke(_initial_state())
+        all_msgs_3 = json.dumps(cm3.call_args_list[-1].kwargs["messages"])
+        self.assertIn("Stop cropping/re-viewing images", all_msgs_3)
+
+    async def test_policy_service_error_500_502_transient_vs_400_auth_error(self) -> None:
+        def _http_err(cls, status: int, msg: str, code: str = "policy_service_error"):
+            req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
+            resp = httpx.Response(status, request=req)
+            return cls(msg, response=resp, body={"error": {"message": msg, "code": code}})
+
+        # HTTP 500 & 502 policy_service_error must retry transiently and succeed (NOT auth_error).
+        for status in (500, 502):
+            with self.subTest(status=status):
+                err = _http_err(InternalServerError, status, "Upstream policy_service_error outage")
+                ok = _make_response(tool_calls=[_make_finish_tc(f"fin_{status}")])
+                cm = AsyncMock(side_effect=[err, ok])
+                fc = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm)))
+                with tempfile.TemporaryDirectory() as tmp:
+                    traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+                    g = build_agent_graph(
+                        client=fc,  # type: ignore[arg-type]
+                        executor=_FakeExecutor(),  # type: ignore[arg-type]
+                        trajectory=traj,
+                        full_model_id="vnptai-hackathon-2026/v-swift",
+                        short_name="v-swift",
+                        reasoning="off",
+                        max_tokens=8192,
+                        tool_choice="auto",
+                        max_steps=10,
+                        time_budget_sec=300,
+                        started_at=time.monotonic(),
+                        request_timeout_sec=30,
+                        backoff_base_sec=0.0,
+                    )
+                    final = await g.ainvoke(_initial_state())
+                self.assertEqual(final["stop_reason"], "finish_tool")
+                self.assertEqual(cm.call_count, 2)
+
+        # HTTP 400 policy_service_error must still stop cleanly as auth_error (1 call, no retry).
+        err_400 = _http_err(BadRequestError, 400, "policy_service_error: invalid key")
+        ok_unused = _make_response(tool_calls=[_make_finish_tc("fin_400")])
+        cm_400 = AsyncMock(side_effect=[err_400, ok_unused])
+        fc_400 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_400)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj_400 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_400 = build_agent_graph(
+                client=fc_400,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj_400,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_400 = await g_400.ainvoke(_initial_state())
+        self.assertEqual(final_400["stop_reason"], "auth_error")
+        self.assertEqual(cm_400.call_count, 1)
+
+
+class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
+    def tearDown(self) -> None:
+        clear_rate_limiters()
+
+    def test_metadata_and_defaults(self) -> None:
+        self.assertTrue(issubclass(VnptAgent, BaselineAgent))
+        self.assertEqual(VnptAgent.name(), "vnpt-agent")
+        self.assertIsNotNone(VnptAgent.MODEL_CONNECTION)
+        self.assertTrue(VnptAgent.capabilities.base_url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = VnptAgent(logs_dir=Path(tmp))
+            self.assertEqual(agent.version(), "1.2.1")
+            self.assertEqual(agent._max_tokens, 8192)
+            self.assertEqual(agent._max_rpm, SAFE_MAX_RPM)
+            self.assertEqual(agent._max_tpm, SAFE_MAX_TPM)
+            self.assertTrue(agent._allow_fallback)
+            self.assertEqual(agent._soft_prompt_token_limit, 26_000)
+            self.assertIsNone(agent._escalate_after_steps)
+            self.assertIsNone(agent._escalate_after_sec)
+            self.assertEqual(agent._time_budget_sec, 530)
+            self.assertEqual(agent._request_timeout_sec, 100)
+
+    async def test_run_wires_gui_addendum_dynamic_models_and_lean_secret_free_trajectory(self) -> None:
+        secret = "sk-SUPER-SECRET-NEVER-LOG-987654"
+        finish_resp = _make_response(tool_calls=[_make_finish_tc("f1")], response_id="resp-gui-1")
+        create_mock = AsyncMock(return_value=finish_resp)
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = create_mock
+        fake_client.close = AsyncMock()
+
+        env = _FakeEnv(
+            stdout=json.dumps(
+                {
+                    "gui_mode": "gui_desktop",
+                    "has_session_cookie": False,
+                    "has_gui_token": True,
+                    "app_tree": "/app/input/invoice.png (5000B)",
+                    "available_tools": ["python3", "curl"],
+                }
+            )
+        )
+        ctx = SimpleNamespace(n_input_tokens=0, n_output_tokens=0, metadata={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            agent = VnptAgent(logs_dir=logs_dir)
+            fake_conn = SimpleNamespace(
+                resolved_base_url="https://api.genai.vnpt.vn/llm/v1",
+                api_key=secret,
+                model_id="openai/vnptai-hackathon-2026/v-swift",
+            )
+            with (
+                patch.dict(os.environ, {"VNPTAI_MODELS": ENV_MODELS}, clear=False),
+                patch.object(VnptAgent, "model_connection", new_callable=PropertyMock, return_value=fake_conn),
+                patch("harness.agent.AsyncOpenAI", return_value=fake_client),
+            ):
+                await agent.run("Do the GUI task.", env, ctx)  # type: ignore[arg-type]
+
+            call_kwargs = create_mock.call_args_list[0].kwargs
+            # Default with v-swift in VNPTAI_MODELS -> v-swift reasoning=off
+            self.assertEqual(call_kwargs["model"], "vnptai-hackathon-2026/v-swift")
+            self.assertNotIn("reasoning_effort", call_kwargs)
+            # 8 tools (6 core + 2 GUI)
+            tool_names = {t["function"]["name"] for t in call_kwargs["tools"]}
+            self.assertEqual(len(tool_names), 8)
+            self.assertIn("gui_screenshot", tool_names)
+            self.assertIn("gui_act", tool_names)
+            # System prompt includes GUI_SYSTEM_ADDENDUM
+            sys_msg = call_kwargs["messages"][0]["content"]
+            self.assertIn(GUI_SYSTEM_ADDENDUM.strip()[:30], sys_msg)
+            # User prompt includes probe summary
+            user_msg = call_kwargs["messages"][1]["content"]
+            self.assertIn("gui_desktop", user_msg)
+            self.assertIn("Do the GUI task.", user_msg)
+
+            # trajectory.json checks: valid, lean, metadata present, zero secret leak
+            traj_raw = (logs_dir / "trajectory.json").read_text(encoding="utf-8")
+            self.assertNotIn(secret, traj_raw)
+            traj = json.loads(traj_raw)
+            self.assertEqual(traj["metadata"]["gui_mode"], "gui_desktop")
+            self.assertIn("escalation_model", traj["metadata"])
+            self.assertIn("long_context_model", traj["metadata"])
+            self.assertEqual(traj["steps"][0]["response_id"], "resp-gui-1")
+
+    async def test_run_non_gui_and_override_model(self) -> None:
+        finish_resp = _make_response(tool_calls=[_make_finish_tc("f1")], response_id="resp-cli-1")
+        create_mock = AsyncMock(return_value=finish_resp)
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = create_mock
+        fake_client.close = AsyncMock()
+
+        env = _FakeEnv(
+            stdout=json.dumps(
+                {
+                    "gui_mode": "none",
+                    "has_session_cookie": False,
+                    "has_gui_token": False,
+                    "app_tree": "/app/data.csv (100B)",
+                    "available_tools": ["python3"],
+                }
+            )
+        )
+        ctx = SimpleNamespace(n_input_tokens=0, n_output_tokens=0, metadata={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            agent = VnptAgent(logs_dir=logs_dir, model="v-swift", reasoning="off")
+            fake_conn = SimpleNamespace(
+                resolved_base_url="https://api.genai.vnpt.vn/llm/v1",
+                api_key="sk-test-override",
+                model_id="openai/vnptai-hackathon-2026/v-swift",
+            )
+            with (
+                patch.dict(os.environ, {"VNPTAI_MODELS": ENV_MODELS}, clear=False),
+                patch.object(VnptAgent, "model_connection", new_callable=PropertyMock, return_value=fake_conn),
+                patch("harness.agent.AsyncOpenAI", return_value=fake_client),
+            ):
+                await agent.run("Analyze CSV.", env, ctx)  # type: ignore[arg-type]
+
+            call_kwargs = create_mock.call_args_list[0].kwargs
+            self.assertEqual(call_kwargs["model"], "vnptai-hackathon-2026/v-swift")
+            self.assertNotIn("reasoning_effort", call_kwargs)
+            self.assertEqual(len(call_kwargs["tools"]), 6)
+            sys_msg = call_kwargs["messages"][0]["content"]
+            self.assertNotIn("gui_screenshot", sys_msg)
+
+    async def test_run_without_v_pro_defaults_to_first_model_off(self) -> None:
+        finish_resp = _make_response(tool_calls=[_make_finish_tc("f1")], response_id="resp-nopro-1")
+        create_mock = AsyncMock(return_value=finish_resp)
+        fake_client = MagicMock()
+        fake_client.chat.completions.create = create_mock
+        fake_client.close = AsyncMock()
+
+        env = _FakeEnv(stdout=json.dumps({"gui_mode": "none", "has_session_cookie": False, "has_gui_token": False, "app_tree": "", "available_tools": []}))
+        ctx = SimpleNamespace(n_input_tokens=0, n_output_tokens=0, metadata={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            agent = VnptAgent(logs_dir=logs_dir)
+            fake_conn = SimpleNamespace(
+                resolved_base_url="https://api.genai.vnpt.vn/llm/v1",
+                api_key="sk-test-nopro",
+                model_id="openai/vnptai-hackathon-2026/v-swift",
+            )
+            with (
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-flash"}, clear=False),
+                patch.object(VnptAgent, "model_connection", new_callable=PropertyMock, return_value=fake_conn),
+                patch("harness.agent.AsyncOpenAI", return_value=fake_client),
+            ):
+                await agent.run("Do CLI task.", env, ctx)  # type: ignore[arg-type]
+
+            call_kwargs = create_mock.call_args_list[0].kwargs
+            self.assertEqual(call_kwargs["model"], "vnptai-hackathon-2026/v-swift")
+            self.assertNotIn("reasoning_effort", call_kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()

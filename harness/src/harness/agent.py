@@ -12,16 +12,25 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from openai import AsyncOpenAI
 
-from .graph import SYSTEM_PROMPT, AgentState, build_agent_graph
+from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph
 from .models import (
     build_completion_kwargs,
     default_tool_choice_for_model,
     get_fallback_models,
     normalize_reasoning,
     resolve_model,
+    resolve_model_map,
 )
-from .ratelimit import DEFAULT_MAX_RPM, DEFAULT_MAX_TPM, get_rate_limiter
-from .tools import ToolExecutor
+from .probe import probe_environment
+from .ratelimit import (
+    DEFAULT_MAX_RPM,
+    DEFAULT_MAX_TPM,
+    SAFE_MAX_RPM,
+    SAFE_MAX_TPM,
+    SAFE_WINDOW_SEC,
+    get_rate_limiter,
+)
+from .tools import ToolExecutor, get_tool_schemas, verify_expected_outputs
 from .trajectory import DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, TrajectoryLogger
 
 
@@ -225,6 +234,263 @@ class BaselineAgent(BaseAgent):
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
+            }
+        finally:
+            if final_state is None:
+                totals = trajectory.totals
+                context.n_input_tokens = int(totals.get("prompt_tokens", 0))
+                context.n_output_tokens = int(totals.get("completion_tokens", 0))
+            await client.close()
+
+
+class VnptAgent(BaselineAgent):
+    """Adaptive multi-model harness with GUI awareness, safe pacing, and pre-finish verification."""
+
+    def __init__(
+        self,
+        logs_dir: Path,
+        model_name: str | None = None,
+        model: str | None = None,
+        reasoning: str | None = None,
+        max_steps: int | str | None = None,
+        tool_choice: str | None = None,
+        max_tokens: int | str | None = 8192,
+        time_budget_sec: int | str = 530,
+        request_timeout_sec: int | str = 100,
+        max_rpm: int | str = SAFE_MAX_RPM,
+        max_tpm: int | str = SAFE_MAX_TPM,
+        soft_prompt_token_limit: int | str = 26_000,
+        allow_fallback: bool | str = True,
+        escalate_after_steps: int | str | None = None,
+        escalate_after_sec: float | str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._reasoning_explicit = reasoning is not None and str(reasoning).strip() != ""
+        parsed_esc_steps = _as_optional_int(escalate_after_steps)
+        self._escalate_after_steps: int | None = (
+            parsed_esc_steps if (parsed_esc_steps is not None and parsed_esc_steps > 0) else None
+        )
+        if escalate_after_sec is None or escalate_after_sec == "":
+            self._escalate_after_sec: float | None = None
+        else:
+            parsed_esc_sec = float(escalate_after_sec)
+            self._escalate_after_sec = parsed_esc_sec if parsed_esc_sec > 0 else None
+        super().__init__(
+            logs_dir=logs_dir,
+            model_name=model_name,
+            model=model,
+            reasoning=reasoning if self._reasoning_explicit else "off",
+            max_steps=max_steps,
+            tool_choice=tool_choice,
+            max_tokens=max_tokens,
+            time_budget_sec=time_budget_sec,
+            request_timeout_sec=request_timeout_sec,
+            max_rpm=max_rpm,
+            max_tpm=max_tpm,
+            soft_prompt_token_limit=soft_prompt_token_limit,
+            allow_fallback=allow_fallback,
+            **kwargs,
+        )
+
+    @staticmethod
+    def name() -> str:
+        return "vnpt-agent"
+
+    def version(self) -> str | None:
+        return "1.2.1"
+
+    async def run(
+        self,
+        instruction: str,
+        environment: BaseEnvironment,
+        context: AgentContext,
+    ) -> None:
+        base_url = self.model_connection.resolved_base_url
+        api_key = self.model_connection.api_key
+        if not base_url or not api_key:
+            raise ValueError(
+                "Missing gateway connection (model_connection.resolved_base_url or api_key)."
+            )
+
+        env_models_raw = os.environ.get("VNPTAI_MODELS")
+        model_map = resolve_model_map(
+            env_models_raw=env_models_raw,
+            fallback_model_id=self.model_connection.model_id,
+        )
+
+        if self._requested_model:
+            full_model_id, short_name = resolve_model(
+                requested=self._requested_model,
+                env_models_raw=env_models_raw,
+                fallback_model_id=self.model_connection.model_id,
+            )
+            effective_reasoning = self._reasoning
+        elif "v-swift" in model_map:
+            full_model_id = model_map["v-swift"]
+            short_name = "v-swift"
+            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
+        else:
+            full_model_id, short_name = resolve_model(
+                requested=None,
+                env_models_raw=env_models_raw,
+                fallback_model_id=self.model_connection.model_id,
+            )
+            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
+
+        escalation_model: tuple[str, str] | None = (
+            (model_map["v-pro"], "v-pro") if "v-pro" in model_map else None
+        )
+        escalation_reasoning = "medium"
+        long_context_model: tuple[str, str] | None = (
+            (model_map["v-flash"], "v-flash") if "v-flash" in model_map else None
+        )
+
+        effective_tool_choice = default_tool_choice_for_model(
+            short_name,
+            self._requested_tool_choice,
+        )
+        fallback_models = (
+            get_fallback_models(full_model_id, env_models_raw)
+            if self._allow_fallback
+            else []
+        )
+        build_completion_kwargs(
+            short_name=short_name,
+            reasoning=effective_reasoning,
+            max_tokens=self._max_tokens,
+            tool_choice=effective_tool_choice,
+        )
+
+        rate_limiter = (
+            get_rate_limiter(
+                base_url=base_url,
+                api_key=api_key,
+                max_rpm=self._max_rpm,
+                max_tpm=self._max_tpm,
+                window_sec=SAFE_WINDOW_SEC,
+            )
+            if (self._max_rpm > 0 or self._max_tpm > 0)
+            else None
+        )
+
+        env_probe = await probe_environment(environment)
+        system_prompt = SYSTEM_PROMPT + (
+            GUI_SYSTEM_ADDENDUM if env_probe.gui_mode != "none" else ""
+        )
+        effective_instruction = (
+            f"{env_probe.summary_text}\n\n{instruction}"
+            if env_probe.summary_text and env_probe.summary_text.strip()
+            else instruction
+        )
+        tool_schemas = get_tool_schemas(env_probe.gui_mode)
+
+        client = AsyncOpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            timeout=self._request_timeout_sec,
+            max_retries=0,
+        )
+
+        trajectory = TrajectoryLogger(
+            logs_dir=self.logs_dir,
+            metadata={
+                "agent": self.name(),
+                "version": self.version(),
+                "model": full_model_id,
+                "short_name": short_name,
+                "reasoning": effective_reasoning,
+                "tool_choice": effective_tool_choice,
+                "max_tokens": self._max_tokens,
+                "max_steps": self._max_steps,
+                "time_budget_sec": self._time_budget_sec,
+                "max_rpm": self._max_rpm,
+                "max_tpm": self._max_tpm,
+                "window_sec": SAFE_WINDOW_SEC,
+                "soft_prompt_token_limit": self._soft_prompt_token_limit,
+                "allow_fallback": self._allow_fallback,
+                "gui_mode": env_probe.gui_mode,
+                "escalation_model": escalation_model[0] if escalation_model else None,
+                "escalate_after_steps": self._escalate_after_steps,
+                "escalate_after_sec": self._escalate_after_sec,
+                "long_context_model": long_context_model[0] if long_context_model else None,
+                "env_probe_tools_count": len(env_probe.available_tools),
+            },
+            secrets=[api_key],
+        )
+
+        executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
+
+        async def _pre_finish_check() -> tuple[bool, str]:
+            return await verify_expected_outputs(environment, instruction)
+
+        loop = build_agent_graph(
+            client=client,
+            executor=executor,
+            trajectory=trajectory,
+            full_model_id=full_model_id,
+            short_name=short_name,
+            reasoning=effective_reasoning,
+            max_tokens=self._max_tokens,
+            tool_choice=effective_tool_choice,
+            max_steps=self._max_steps,
+            time_budget_sec=self._time_budget_sec,
+            started_at=time.monotonic(),
+            fallback_models=fallback_models,
+            request_timeout_sec=self._request_timeout_sec,
+            rate_limiter=rate_limiter,
+            soft_prompt_token_limit=self._soft_prompt_token_limit,
+            system_prompt=system_prompt,
+            tool_schemas=tool_schemas,
+            pre_finish_check=_pre_finish_check,
+            escalation_model=escalation_model,
+            escalation_reasoning=escalation_reasoning,
+            escalate_after_steps=self._escalate_after_steps,
+            escalate_after_sec=self._escalate_after_sec,
+            long_context_model=long_context_model,
+            tool_choice_explicit=bool(self._requested_tool_choice),
+        )
+
+        initial_state: AgentState = {
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": effective_instruction},
+            ],
+            "step": 0,
+            "done": False,
+            "stop_reason": "",
+            "last_prompt_tokens": 0,
+            "total_prompt_tokens": 0,
+            "total_completion_tokens": 0,
+            "tool_image_fallback": False,
+            "reasoning_override": None,
+            "active_model_id": full_model_id,
+            "active_short_name": short_name,
+            "active_tool_choice": effective_tool_choice,
+            "max_tokens_override": self._max_tokens,
+            "text_only_retries": 0,
+            "length_retries": 0,
+        }
+
+        final_state: AgentState | None = None
+        try:
+            final_state = await loop.ainvoke(initial_state)
+
+            context.n_input_tokens = int(final_state.get("total_prompt_tokens", 0))
+            context.n_output_tokens = int(final_state.get("total_completion_tokens", 0))
+            context.metadata = {
+                **(context.metadata or {}),
+                "model": final_state.get("active_model_id", full_model_id),
+                "short_name": final_state.get("active_short_name", short_name),
+                "reasoning": final_state.get("reasoning_override") or effective_reasoning,
+                "steps": int(final_state.get("step", 0)),
+                "stop_reason": final_state.get("stop_reason", ""),
+                "max_rpm": self._max_rpm,
+                "max_tpm": self._max_tpm,
+                "window_sec": SAFE_WINDOW_SEC,
+                "soft_prompt_token_limit": self._soft_prompt_token_limit,
+                "gui_mode": env_probe.gui_mode,
+                "escalation_model": escalation_model[0] if escalation_model else None,
+                "long_context_model": long_context_model[0] if long_context_model else None,
             }
         finally:
             if final_state is None:
