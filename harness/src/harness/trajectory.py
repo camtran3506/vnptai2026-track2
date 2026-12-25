@@ -79,6 +79,7 @@ class TrajectoryLogger:
             "stop_reason": None,
             "steps": [],
             "waits": [],
+            "orchestration": [],
         }
         self._flush()
 
@@ -214,6 +215,34 @@ class TrajectoryLogger:
                 "wait_sec": round(max(0.0, float(wait_sec)), 2),
             }
         )
+        self._data["metadata"]["updated_at"] = _now_iso()
+        self._flush()
+
+    def record_orchestration(
+        self,
+        step: int,
+        role: str,
+        models_used: list[str],
+        decision: str,
+        detail: str = "",
+        latency_ms: int | None = None,
+        total_tokens: int | None = None,
+    ) -> None:
+        """Record a lean multi-model orchestration event without inflating step count."""
+        events = self._data.setdefault("orchestration", [])
+        entry: dict[str, Any] = {
+            "step": int(step),
+            "timestamp": _now_iso(),
+            "role": _cap_text(_sanitize_for_log(role, self._secrets), 80),
+            "models_used": [_sanitize_for_log(str(m), self._secrets) for m in (models_used or [])],
+            "decision": _cap_text(_sanitize_for_log(decision, self._secrets), 120),
+            "detail": _cap_text(_sanitize_for_log(detail or "", self._secrets), 1000),
+        }
+        if latency_ms is not None:
+            entry["latency_ms"] = int(latency_ms)
+        if total_tokens is not None:
+            entry["total_tokens"] = int(total_tokens)
+        events.append(entry)
         self._data["metadata"]["updated_at"] = _now_iso()
         self._flush()
 
@@ -452,8 +481,8 @@ def compact_messages(
     note = {
         "role": "user",
         "content": (
-            "[Earlier turns compacted to fit context window — check /tmp/facts.md and "
-            "/app/output/ to recover any earlier notes or staged results before repeating work]"
+            "[Earlier turns compacted to fit context window — check /tmp/plan.md, /tmp/facts.md, and "
+            "/app/output/ to recover any earlier plan, notes, or staged results before repeating work]"
         ),
     }
     tier1_rebuilt = _rebuild(with_note=False)

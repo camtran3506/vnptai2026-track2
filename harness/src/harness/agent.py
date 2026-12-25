@@ -12,7 +12,13 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from openai import AsyncOpenAI
 
-from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph
+from .graph import (
+    GUI_SYSTEM_ADDENDUM,
+    SYSTEM_PROMPT,
+    AgentState,
+    build_agent_graph,
+    make_ocr_consensus_fn,
+)
 from .models import (
     build_completion_kwargs,
     default_tool_choice_for_model,
@@ -20,6 +26,7 @@ from .models import (
     normalize_reasoning,
     resolve_model,
     resolve_model_map,
+    select_role_model,
 )
 from .probe import probe_environment
 from .ratelimit import (
@@ -298,7 +305,7 @@ class VnptAgent(BaselineAgent):
         return "vnpt-agent"
 
     def version(self) -> str | None:
-        return "2.2.0"
+        return "3.0.1"
 
     async def run(
         self,
@@ -326,17 +333,9 @@ class VnptAgent(BaselineAgent):
                 fallback_model_id=self.model_connection.model_id,
             )
             effective_reasoning = self._reasoning
-        elif "v-swift" in model_map:
-            full_model_id = model_map["v-swift"]
-            short_name = "v-swift"
-            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
         else:
-            full_model_id, short_name = resolve_model(
-                requested=None,
-                env_models_raw=env_models_raw,
-                fallback_model_id=self.model_connection.model_id,
-            )
-            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
+            full_model_id, short_name, role_reasoning = select_role_model("executor", model_map)
+            effective_reasoning = self._reasoning if self._reasoning_explicit else role_reasoning
 
         escalation_model: tuple[str, str] | None = (
             (model_map["v-pro"], "v-pro") if "v-pro" in model_map else None
@@ -412,6 +411,8 @@ class VnptAgent(BaselineAgent):
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "allow_fallback": self._allow_fallback,
                 "gui_mode": env_probe.gui_mode,
+                "orchestration": True,
+                "model_map_keys": list(model_map.keys()),
                 "escalation_model": escalation_model[0] if escalation_model else None,
                 "escalate_after_steps": self._escalate_after_steps,
                 "escalate_after_sec": self._escalate_after_sec,
@@ -421,7 +422,22 @@ class VnptAgent(BaselineAgent):
             secrets=[api_key],
         )
 
-        executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
+        started_at = time.monotonic()
+        step_ref = [0]
+        ocr_consensus_fn = make_ocr_consensus_fn(
+            client=client,
+            model_map=model_map,
+            rate_limiter=rate_limiter,
+            trajectory=trajectory,
+            step_ref=step_ref,
+            time_budget_sec=self._time_budget_sec,
+            started_at=started_at,
+        )
+        executor = ToolExecutor(
+            environment,
+            gui_mode=env_probe.gui_mode,
+            ocr_consensus_fn=ocr_consensus_fn,
+        )
 
         async def _pre_finish_check() -> tuple[bool, str]:
             return await verify_expected_outputs(environment, instruction)
@@ -437,7 +453,7 @@ class VnptAgent(BaselineAgent):
             tool_choice=effective_tool_choice,
             max_steps=self._max_steps,
             time_budget_sec=self._time_budget_sec,
-            started_at=time.monotonic(),
+            started_at=started_at,
             fallback_models=fallback_models,
             request_timeout_sec=self._request_timeout_sec,
             rate_limiter=rate_limiter,
@@ -451,6 +467,10 @@ class VnptAgent(BaselineAgent):
             escalate_after_sec=self._escalate_after_sec,
             long_context_model=long_context_model,
             tool_choice_explicit=bool(self._requested_tool_choice),
+            model_map=model_map,
+            enable_orchestration=True,
+            instruction_text=instruction,
+            step_ref=step_ref,
         )
 
         initial_state: AgentState = {

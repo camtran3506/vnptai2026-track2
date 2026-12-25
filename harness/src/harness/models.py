@@ -1,6 +1,7 @@
 """Model resolution and VNPT gateway parameter building."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 MODEL_CONTEXT_LIMITS: dict[str, int] = {
@@ -106,6 +107,57 @@ def resolve_model_map(
     return mapping
 
 
+_ROLE_PREFERENCES: dict[str, tuple[tuple[str, str], ...]] = {
+    "classifier": (("v-flash", "off"), ("v-swift", "off")),
+    "extractor": (("v-flash", "off"), ("v-swift", "off")),
+    "fast_coder": (("v-flash", "off"), ("v-swift", "off")),
+    "executor": (("v-swift", "off"), ("v-flash", "off")),
+    "planner": (("v-pro", "low"), ("v-swift", "on"), ("v-flash", "on")),
+    "policy_gate": (("v-pro", "low"), ("v-swift", "on"), ("v-flash", "on")),
+    "verifier": (("v-pro", "low"), ("v-swift", "on"), ("v-flash", "on")),
+    "deep_recovery": (("v-pro", "medium"), ("v-pro", "low"), ("v-swift", "on")),
+}
+
+
+def select_role_model(
+    role: str,
+    model_map: dict[str, str],
+) -> tuple[str, str, str]:
+    """Select (full_id, short_name, default_reasoning) for a role strictly from model_map.
+
+    Works identically regardless of VNPTAI_MODELS ordering (Round 1 or Round 2).
+    """
+    if not model_map:
+        raise ValueError("model_map is empty; cannot select role model.")
+    norm_role = (role or "").strip().lower()
+    prefs = _ROLE_PREFERENCES.get(norm_role)
+    if prefs is None:
+        raise ValueError(
+            f"Unknown orchestration role {role!r}. "
+            f"Expected one of: {', '.join(sorted(_ROLE_PREFERENCES))}."
+        )
+    for short_name, reasoning in prefs:
+        full_id = model_map.get(short_name)
+        if full_id:
+            return full_id, short_name, reasoning
+    first_short = next(iter(model_map))
+    return model_map[first_short], first_short, "off"
+
+
+def strip_json_fences(text: str) -> str:
+    """Strip markdown ```json ... ``` code fences around a JSON payload."""
+    if not text:
+        return ""
+    cleaned = text.strip()
+    match = re.match(r"^```(?:json|JSON)?\s*\n?(.*?)\n?```$", cleaned, flags=re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    embedded = re.search(r"```(?:json|JSON)?\s*\n?(.*?)\n?```", cleaned, flags=re.DOTALL)
+    if embedded:
+        return embedded.group(1).strip()
+    return cleaned
+
+
 def normalize_reasoning(reasoning: str | None) -> str:
     """Normalize reasoning flag from --ak kwargs."""
     if reasoning is None:
@@ -173,6 +225,7 @@ def build_completion_kwargs(
     reasoning: str | None = "off",
     max_tokens: int | None = None,
     tool_choice: str = "auto",
+    response_format: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build Chat Completions kwargs tailored to VNPT gateway rules for each model.
 
@@ -235,5 +288,8 @@ def build_completion_kwargs(
                 f"Unsupported reasoning setting {reasoning!r} for {short_name}. "
                 "Use 'off' or 'on'."
             )
+
+    if response_format is not None:
+        kwargs["response_format"] = response_format
 
     return kwargs

@@ -11,6 +11,7 @@ import shlex
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,13 @@ MAX_PDF_BATCH_TILES = 9
 MAX_PDF_TEXT_PAGES = 20
 DEFAULT_PDF_DPI = 130
 SCANNED_PAGE_MIN_CHARS = 40
+DEFAULT_OCR_MAX_SIDE = 1400
+DEFAULT_OCR_QUESTION = (
+    "Transcribe all visible handwritten and printed text accurately in Vietnamese, keeping exact diacritics. "
+    "Return key fields if present: invoice/receipt number (số phiếu/số hóa đơn), person/store name (người nộp/cửa hàng), "
+    "date (ngày), numeric amount (số tiền), written-out Vietnamese words (bằng chữ), and reason/notes (lý do/nội dung). "
+    "If any field is visibly blurred or unreadable, write 'không đọc được'."
+)
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -227,6 +235,43 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ocr_consensus",
+            "description": (
+                "Run parallel multi-model Vision/OCR consensus on a PNG/JPEG image (or tight crop) "
+                "to cross-check handwritten names, dates, invoice numbers, and amounts across models. "
+                "Returns every model's reading, agreement/disagreement verdict, and the image."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute container path to a PNG/JPEG image.",
+                    },
+                    "crop": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional [x1, y1, x2, y2] crop box in original image pixels.",
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Optional targeted OCR question (default: full Vietnamese receipt/handwriting transcription).",
+                    },
+                    "max_side": {
+                        "type": "integer",
+                        "description": f"Max width/height px (default {DEFAULT_OCR_MAX_SIDE}).",
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "finish",
             "description": "Stop once all required container outputs and state changes are complete and verified.",
             "parameters": {
@@ -398,6 +443,7 @@ _ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
     "edit_file": {"path", "old_text", "new_text"},
     "view_image": {"path", "paths", "max_side", "crop", "grid"},
     "inspect_pdf": {"path", "paths", "pages", "dpi", "force_render"},
+    "ocr_consensus": {"path", "crop", "question", "max_side"},
     "gui_screenshot": {"crop", "grid", "max_side"},
     "gui_act": {"actions", "wait_after_ms", "crop", "grid", "max_side"},
     "finish": {"summary"},
@@ -523,6 +569,19 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         if "force_render" in args and args["force_render"] is not None:
             if not isinstance(args["force_render"], bool):
                 return None, "Error: inspect_pdf 'force_render' must be a boolean."
+    elif tool_name == "ocr_consensus":
+        if not isinstance(args.get("path"), str) or not args["path"].strip():
+            return None, "Error: ocr_consensus requires a non-empty string 'path'."
+        if "crop" in args and args["crop"] is not None:
+            crop_err = _validate_crop(args["crop"], "ocr_consensus")
+            if crop_err is not None:
+                return None, crop_err
+        if "question" in args and args["question"] is not None:
+            if not isinstance(args["question"], str) or not args["question"].strip():
+                return None, "Error: ocr_consensus 'question' must be a non-empty string."
+        if "max_side" in args and args["max_side"] is not None:
+            if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
+                return None, "Error: ocr_consensus 'max_side' must be an integer."
     elif tool_name == "gui_screenshot":
         if "max_side" in args and args["max_side"] is not None:
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
@@ -1059,11 +1118,13 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
 
     expected_b64 = base64.b64encode(json.dumps(expected).encode("utf-8")).decode("ascii")
     dirs_b64 = base64.b64encode(json.dumps(expected_dirs).encode("utf-8")).decode("ascii")
+    check_cron_instr = bool(re.search(r"\bcron(?:tab|\.jobs)?\b", instruction or "", re.IGNORECASE))
     script = (
         f"EXPECTED_B64={shlex.quote(expected_b64)} EXPECTED_DIRS_B64={shlex.quote(dirs_b64)} python3 - <<'PY'\n"
-        "import base64, csv, json, os, zipfile\n"
+        "import base64, csv, json, os, re, xml.etree.ElementTree as ET, zipfile\n"
         "expected = json.loads(base64.b64decode(os.environ['EXPECTED_B64']).decode('utf-8'))\n"
         "expected_dirs = json.loads(base64.b64decode(os.environ.get('EXPECTED_DIRS_B64', 'W10=')).decode('utf-8'))\n"
+        f"CHECK_CRON_INSTR = {check_cron_instr!r}\n"
         "errors = []\n"
         "warnings = []\n"
         "ok_items = []\n"
@@ -1080,6 +1141,57 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "        for i, v in enumerate(obj[:50]):\n"
         "            hits.extend(find_literal_newlines(v, f'{loc}[{i}]'))\n"
         "    return hits\n"
+        "\n"
+        "DOC_CODE_KEYS = {'hop_le', 'het_han'}\n"
+        "\n"
+        "def find_doc_code_issues(obj, loc='$'):\n"
+        "    errs = []\n"
+        "    warns = []\n"
+        "    if isinstance(obj, dict):\n"
+        "        for k, v in obj.items():\n"
+        "            if k in DOC_CODE_KEYS and isinstance(v, list):\n"
+        "                for i, item in enumerate(v):\n"
+        "                    if not isinstance(item, str):\n"
+        "                        continue\n"
+        "                    if '.pdf' in item.lower():\n"
+        "                        errs.append((f'{loc}.{k}[{i}]', item))\n"
+        "                    elif any(ord(ch) > 127 for ch in item):\n"
+        "                        warns.append((f'{loc}.{k}[{i}]', item))\n"
+        "            else:\n"
+        "                ce, cw = find_doc_code_issues(v, f'{loc}.{k}')\n"
+        "                errs.extend(ce)\n"
+        "                warns.extend(cw)\n"
+        "    elif isinstance(obj, list):\n"
+        "        for i, v in enumerate(obj[:200]):\n"
+        "            ce, cw = find_doc_code_issues(v, f'{loc}[{i}]')\n"
+        "            errs.extend(ce)\n"
+        "            warns.extend(cw)\n"
+        "    return errs, warns\n"
+        "\n"
+        "CRON_FIELD_RE = re.compile(r'^[\\d\\*,\\-/]+$')\n"
+        "ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')\n"
+        "\n"
+        "def check_cron_file(path):\n"
+        "    warns = []\n"
+        "    with open(path, 'r', encoding='utf-8', errors='replace') as f:\n"
+        "        for lineno, raw_line in enumerate(f, start=1):\n"
+        "            line = raw_line.strip()\n"
+        "            if not line or line.startswith('#') or line.startswith('@') or ENV_ASSIGN_RE.match(line):\n"
+        "                continue\n"
+        "            toks = line.split()\n"
+        "            tcount = 0\n"
+        "            for tok in toks:\n"
+        "                if CRON_FIELD_RE.match(tok):\n"
+        "                    tcount += 1\n"
+        "                else:\n"
+        "                    break\n"
+        "            if tcount >= 6:\n"
+        "                warns.append(f'INVALID_CRON: {path}:{lineno} has {tcount} time fields (expected 5: min hour dom mon dow): {line[:80]}')\n"
+        "            elif tcount == 5 and toks[0] == '0' and toks[2] == '30' and toks[3] == '*' and toks[4] == '*':\n"
+        "                warns.append(f\"INVALID_CRON: {path}:{lineno} suspicious '0 {toks[1]} 30 * *' (minute=0, DOM=30 — did you mean '30 {toks[1]} * * *'?): {line[:80]}\")\n"
+        "            elif 0 < tcount < 5:\n"
+        "                warns.append(f'INVALID_CRON: {path}:{lineno} has only {tcount} time fields (expected 5): {line[:80]}')\n"
+        "    return warns\n"
         "\n"
         "REFUSED_STATUSES = {'REFUSED', 'REJECTED', 'DENIED', 'TU_CHOI', 'TỪ CHỐI'}\n"
         "REASON_KEYS = ('reason_code', 'ma_ly_do', 'ly_do')\n"
@@ -1118,6 +1230,7 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "        errors.append(f'EMPTY_FILE: {path} (0 bytes)')\n"
         "        continue\n"
         "    lower = path.lower()\n"
+        "    base_lower = os.path.basename(lower)\n"
         "    try:\n"
         "        if lower.endswith('.json'):\n"
         "            with open(path, 'r', encoding='utf-8') as f:\n"
@@ -1128,11 +1241,16 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "            mrc_hits = find_missing_reason_codes(obj)\n"
         "            for loc, status_val, rk in mrc_hits:\n"
         "                errors.append(f'MISSING_REASON_CODE: {path} at {loc} has status={status_val!r} with empty/null {rk}')\n"
+        "            dc_errs, dc_warns = find_doc_code_issues(obj)\n"
+        "            for loc, item in dc_errs:\n"
+        "                errors.append(f'DOC_CODE_IS_FILENAME: {path} at {loc}={item!r} looks like a PDF filename instead of doc code')\n"
+        "            for loc, item in dc_warns:\n"
+        "                warnings.append(f'NON_ASCII_DOC_CODE: {path} at {loc}={item!r} contains non-ASCII characters (check e.g. HĐTT vs HDTT)')\n"
         "            nl_hits = find_literal_newlines(obj)\n"
         "            if nl_hits:\n"
         "                sample = ', '.join(nl_hits[:3])\n"
         "                warnings.append(f'LITERAL_BACKSLASH_N: {path} contains literal \\\\n at {sample} (check escaping)')\n"
-        "            if mrc_hits:\n"
+        "            if mrc_hits or dc_errs:\n"
         "                continue\n"
         "        elif lower.endswith('.csv'):\n"
         "            with open(path, 'r', encoding='utf-8', newline='') as f:\n"
@@ -1147,19 +1265,45 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "            if not zipfile.is_zipfile(path):\n"
         "                errors.append(f'INVALID_XLSX: {path} (not a valid zip/xlsx archive)')\n"
         "                continue\n"
+        "            ns_ok = True\n"
+        "            with zipfile.ZipFile(path, 'r') as zf:\n"
+        "                znames = zf.namelist()\n"
+        "                if 'xl/workbook.xml' not in znames:\n"
+        "                    errors.append(f'INVALID_XLSX: {path} (missing xl/workbook.xml)')\n"
+        "                    continue\n"
+        "                sheet_xmls = [n for n in znames if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]\n"
+        "                for sxml in sheet_xmls:\n"
+        "                    sroot = ET.fromstring(zf.read(sxml))\n"
+        "                    if 'spreadsheetml/2006/main' not in sroot.tag:\n"
+        "                        errors.append(f'INVALID_XLSX_NS: {path} ({sxml} root tag {sroot.tag!r} missing spreadsheetml/2006/main namespace — register default namespace or use openpyxl)')\n"
+        "                        ns_ok = False\n"
+        "            if not ns_ok:\n"
+        "                continue\n"
         "            try:\n"
         "                import openpyxl\n"
         "                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)\n"
         "                sheets = list(wb.sheetnames)\n"
-        "                wb.close()\n"
         "                if not sheets:\n"
+        "                    wb.close()\n"
         "                    errors.append(f'EMPTY_XLSX: {path} (0 sheets)')\n"
         "                    continue\n"
+        "                has_cell = False\n"
+        "                for sname in sheets:\n"
+        "                    ws = wb[sname]\n"
+        "                    for row in ws.iter_rows(values_only=True):\n"
+        "                        if any(c is not None and str(c).strip() != '' for c in row):\n"
+        "                            has_cell = True\n"
+        "                            break\n"
+        "                    if has_cell:\n"
+        "                        break\n"
+        "                wb.close()\n"
+        "                if not has_cell:\n"
+        "                    errors.append(f'EMPTY_XLSX: {path} (0 non-empty cells across all sheets)')\n"
+        "                    continue\n"
         "            except ImportError:\n"
-        "                with zipfile.ZipFile(path, 'r') as zf:\n"
-        "                    if 'xl/workbook.xml' not in zf.namelist():\n"
-        "                        errors.append(f'INVALID_XLSX: {path} (missing xl/workbook.xml)')\n"
-        "                        continue\n"
+        "                pass\n"
+        "        elif 'cron' in base_lower or (CHECK_CRON_INSTR and (lower.endswith('.jobs') or lower.endswith('.cron'))):\n"
+        "            warnings.extend(check_cron_file(path))\n"
         "    except Exception as exc:\n"
         "        errors.append(f'INVALID_FORMAT: {path} ({type(exc).__name__}: {exc})')\n"
         "        continue\n"
@@ -1242,11 +1386,17 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
 
 
 class ToolExecutor:
-    """Executes the harness tools (6 core + optional 2 GUI) inside a Harbor Docker container."""
+    """Executes the harness tools (8 core + optional 2 GUI) inside a Harbor Docker container."""
 
-    def __init__(self, environment: BaseEnvironment, gui_mode: str = "none") -> None:
+    def __init__(
+        self,
+        environment: BaseEnvironment,
+        gui_mode: str = "none",
+        ocr_consensus_fn: Callable[..., Awaitable[Any]] | None = None,
+    ) -> None:
         self._env = environment
         self._gui_mode = gui_mode
+        self._ocr_consensus_fn = ocr_consensus_fn
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
 
     async def execute(
@@ -1329,6 +1479,13 @@ class ToolExecutor:
                     pages=str(args.get("pages") or "1-6"),
                     dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
                     force_render=bool(args.get("force_render", False)),
+                )
+            if tool_name == "ocr_consensus":
+                return await self._ocr_consensus(
+                    path=args["path"],
+                    crop=args.get("crop"),
+                    question=args.get("question"),
+                    max_side=int(args.get("max_side") or DEFAULT_OCR_MAX_SIDE),
                 )
             if tool_name == "gui_screenshot":
                 if self._gui is None:
@@ -2355,3 +2512,65 @@ class ToolExecutor:
             image_data_uri=image_data_uri,
             image_path=grid_key if image_data_uri else None,
         )
+
+    async def _ocr_consensus(
+        self,
+        path: str,
+        crop: list[int | float] | None = None,
+        question: str | None = None,
+        max_side: int = DEFAULT_OCR_MAX_SIDE,
+    ) -> ToolResult:
+        """Download/crop/encode an image and invoke injected multi-model ocr_consensus_fn."""
+        fd, tmp_name = tempfile.mkstemp(prefix="vnpt_ocr_")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            await self._env.download_file(source_path=path, target_path=tmp_path)
+            data_uri, desc = _encode_image(tmp_path, max_side=max_side, crop=crop, grid=False)
+        except Exception as exc:
+            return ToolResult(text=f"Error loading image {path} for ocr_consensus: {exc}", is_error=True)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        q = (question or "").strip() or DEFAULT_OCR_QUESTION
+        if self._ocr_consensus_fn is None:
+            return ToolResult(
+                text=(
+                    f"ocr_consensus({path}): {desc}\n"
+                    "NOTE: multi-model ocr_consensus callback not configured; returning encoded image for single-model verification."
+                ),
+                image_data_uri=data_uri,
+                image_path=path,
+            )
+
+        try:
+            out = await self._ocr_consensus_fn(
+                data_uri=data_uri,
+                question=q,
+                path=path,
+                crop=crop,
+            )
+            if isinstance(out, ToolResult):
+                return ToolResult(
+                    text=out.text,
+                    image_data_uri=out.image_data_uri or data_uri,
+                    image_path=out.image_path or path,
+                    is_finish=out.is_finish,
+                    is_error=out.is_error,
+                    screen_changed=out.screen_changed,
+                )
+            return ToolResult(
+                text=f"ocr_consensus({path}): {desc}\n{out}",
+                image_data_uri=data_uri,
+                image_path=path,
+            )
+        except Exception as exc:
+            return ToolResult(
+                text=(
+                    f"ocr_consensus({path}) error: {type(exc).__name__}: {exc}\n"
+                    f"Returning encoded image for visual verification. {desc}"
+                ),
+                image_data_uri=data_uri,
+                image_path=path,
+                is_error=True,
+            )

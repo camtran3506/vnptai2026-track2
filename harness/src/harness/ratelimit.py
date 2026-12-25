@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import time
-from typing import Callable
+from typing import AsyncIterator, Callable
 
 
 DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
-SAFE_MAX_RPM = 16
-SAFE_MAX_TPM = 185_000
+SAFE_MAX_RPM = 22
+SAFE_MAX_TPM = 240_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 1.8
+SAFE_MIN_INTERVAL_SEC = 0.8
+DEFAULT_MAX_CONCURRENCY = 5
 
 
 class RateLimiter:
@@ -30,6 +32,7 @@ class RateLimiter:
         max_tpm: int = DEFAULT_MAX_TPM,
         window_sec: float = DEFAULT_WINDOW_SEC,
         min_interval_sec: float = 0.0,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
         *,
         clock: Callable[[], float] | None = None,
     ) -> None:
@@ -37,6 +40,10 @@ class RateLimiter:
         self.max_tpm = max(0, int(max_tpm))
         self.window_sec = max(0.05, float(window_sec))
         self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self.max_concurrency = max(0, int(max_concurrency))
+        self._sem: asyncio.Semaphore | None = (
+            asyncio.Semaphore(self.max_concurrency) if self.max_concurrency > 0 else None
+        )
         self._adaptive_interval: float = self.min_interval_sec
         self._next_allowed_at: float = 0.0
         self._clock = clock or time.monotonic
@@ -121,6 +128,22 @@ class RateLimiter:
             await asyncio.sleep(sleep_for)
             slept += sleep_for
 
+    @asynccontextmanager
+    async def acquire_slot(
+        self,
+        est_tokens: int,
+        max_wait_sec: float | None = None,
+    ) -> AsyncIterator[tuple[int, float]]:
+        """Acquire both a concurrency semaphore permit and an RPM/TPM pacing slot."""
+        if self._sem is not None:
+            await self._sem.acquire()
+        try:
+            slot_id, slept = await self.acquire(est_tokens, max_wait_sec=max_wait_sec)
+            yield slot_id, slept
+        finally:
+            if self._sem is not None:
+                self._sem.release()
+
     async def record_usage(self, slot_id: int, actual_tokens: int) -> None:
         """Replace a slot's estimated token reservation with actual usage.
 
@@ -160,7 +183,7 @@ class RateLimiter:
         await self.on_rate_limit(cooldown_sec)
 
 
-_LIMITERS: dict[tuple[str, str, int, int, float, float], RateLimiter] = {}
+_LIMITERS: dict[tuple[str, str, int, int, float, float, int], RateLimiter] = {}
 
 
 def get_rate_limiter(
@@ -171,6 +194,7 @@ def get_rate_limiter(
     max_tpm: int = DEFAULT_MAX_TPM,
     window_sec: float = DEFAULT_WINDOW_SEC,
     min_interval_sec: float = 0.0,
+    max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
 ) -> RateLimiter:
     """Get or create a process-wide RateLimiter keyed by (base_url, sha256(api_key)[:16]).
 
@@ -180,6 +204,7 @@ def get_rate_limiter(
     key_hash = hashlib.sha256((api_key or "").encode("utf-8")).hexdigest()[:16]
     norm_window = max(0.05, float(window_sec))
     norm_min_interval = max(0.0, float(min_interval_sec))
+    norm_conc = max(0, int(max_concurrency))
     cache_key = (
         norm_url,
         key_hash,
@@ -187,6 +212,7 @@ def get_rate_limiter(
         max(0, int(max_tpm)),
         norm_window,
         norm_min_interval,
+        norm_conc,
     )
     limiter = _LIMITERS.get(cache_key)
     if limiter is None:
@@ -195,6 +221,7 @@ def get_rate_limiter(
             max_tpm=max_tpm,
             window_sec=norm_window,
             min_interval_sec=norm_min_interval,
+            max_concurrency=norm_conc,
         )
         _LIMITERS[cache_key] = limiter
     return limiter
