@@ -76,7 +76,7 @@ MAX_STDOUT_SUMMARY_CHARS = 3800
 PRO_MAX_TOKENS = 8192
 FLASH_MAX_TOKENS = 8192
 SWIFT_MAX_TOKENS = 2048
-SWIFT_ORCH_MAX_TOKENS = 4096
+SWIFT_ORCH_MAX_TOKENS = 8192
 
 # Third-party libraries guaranteed absent in vnptaihackathon/track2-env-base.
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
@@ -121,8 +121,20 @@ _FILENAME_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _FENCED_BLOCK_RE = re.compile(r"```([A-Za-z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
 _CURL_MUTATE_RE = re.compile(
     r"\bcurl\b[^\n]*?(?:-X\s*|--request\s+)(?:POST|PUT|PATCH|DELETE)\b"
-    r"|\bcurl\b[^\n]*?(?:\s-d\s|--data\b|--data-raw\b|--data-urlencode\b|--form\b|\s-F\s)",
+    r"|\bcurl\b[^\n]*?(?:\s-d\s|--data\b|--data-raw\b|--data-urlencode\b|--data-binary\b|--form\b|\s-F\s)",
     re.IGNORECASE,
+)
+_CURL_MUTATE_DOTALL_RE = re.compile(
+    r"\bcurl\b.*?(?:-X\s*|--request\s+)(?:POST|PUT|PATCH|DELETE)\b"
+    r"|\bcurl\b.*?(?:\s-d\s|--data\b|--data-raw\b|--data-urlencode\b|--data-binary\b|--form\b|\s-F\s)",
+    re.IGNORECASE | re.DOTALL,
+)
+_CURL_MUTATE_FLAGS: frozenset[str] = frozenset(
+    {"-d", "--data", "--data-raw", "--data-urlencode", "--data-binary", "--form", "-F"}
+)
+_COMPACTED_STUB_MARKERS: tuple[str, ...] = (
+    "[compacted step code:",
+    "<OMITTED_PREVIOUS_STEP_CODE",
 )
 _DUAL_READ_KEYWORDS_RE = re.compile(
     r"(?:number|amount|total|sum|price|vnd|money|tiền|tổng|số|hóa đơn|invoice|receipt|"
@@ -241,7 +253,8 @@ _KIT_HELPERS_CHEATSHEET = """\
 - `read_pdf(path, layout=True)` -> UTF-8 text via `pdftotext`.
 - `read_session(path="/app/.session")` -> stripped `session=...` cookie string.
 - `http_get(url, cookie=None, timeout=20, headers=None)` -> `{"status", "url", "headers", "body"}`.
-- `parse_html(html_text, base_url="")` -> `{"text", "links", "tables", "forms", "attachments"}` (preserves EXACT URL case!).
+- `parse_html(html_text, base_url="")` -> `{"text", "links", "tables", "forms", "attachments"}` (preserves EXACT URL case! Each form includes `resolved_action`, `method`, `enctype`, `fields`, `default_body`, and `required_fields`).
+- `build_form_mutation(form, overrides=None, *, description="", verify_url=None, verify_contains=None, verify_not_contains=None)` -> builds a validated `staged_mutations.json` entry directly from a `parse_html` form dict (preserving exact `resolved_action`, hidden fields, `<select>` defaults, and checking `required_fields`).
 - `norm_phone(s)`, `parse_vnd(s)`, `check_mojibake(text)` -> normalization & encoding diagnostics.
 - `save_json(path, obj)`, `save_csv(path, headers, rows)` -> UTF-8 writers (create parent dirs).
 NOTE: NEVER call `kit_helpers.http_post(...)` during Stage 3A — stage mutations to `/tmp/work/staged_mutations.json` instead!"""
@@ -257,10 +270,10 @@ Use the provided tools step-by-step (one tool call per turn):
 4. For bulk datasets/calculations, inspect ALL edge cases before finishing (refund cutoffs, tie-breakers, adjustments, ledger rows, duplicate/canceled items, UTC+7 dates, integer VND math, and decoded Vietnamese text checked with `check_mojibake`).
    **CROSS-PERIOD SECONDARY RECORDS (CRITICAL)**: NEVER write `if parent_id not in target_period_ids: continue` when processing secondary tables (refunds, returns, credit notes, adjustments, amendments, approvals). Always iterate ALL rows in secondary tables and check BOTH the parent record's date AND the secondary record's own creation/approval date against any cutoff / close-day / carry-over / addendum clause in the verbatim policy text. Print a compact cross-period boundary table showing every secondary row where the parent date and secondary date fall in different periods (or past the close-day).
    **CLAUSE SCOPING**: When applying any exclusion rule (e.g., internal accounts, gifts, shipping, test records), double-check WHICH exact questions/metrics the clause governs — never apply a report-specific exclusion globally to other totals.
-5. Write ALL output files strictly under `/tmp/work/candidate_output/`.
-6. For `HTTP_WEB` mutations: inspect exact `<form>` `action`, `method`, `enctype`, and ALL form controls (`hidden`, `select` options/selected values, `checkbox`/`radio`, `textarea`, and `submit` button `name`/`value`) via `kit_helpers.parse_html` (preserving EXACT URL case, e.g. `M-302` != `m-302`) and write a JSON array to `/tmp/work/staged_mutations.json`:
-   {"url": "http://...", "method": "POST", "content_type": "application/x-www-form-urlencoded" | "application/json", "body": {...} | "...", "description": "...", "verify_url": "http://...", "verify_contains": ["..."], "verify_not_contains": ["..."]}
-   (`verify_url`, `verify_contains`, and `verify_not_contains` are optional; populate them whenever a post-commit read-back GET page can confirm the mutation actually persisted.)
+5. Write ALL output files strictly under `/tmp/work/candidate_output/`. Stage 4 `atomic_commit` automatically copies `/tmp/work/candidate_output/` to `/app/output/` and executes `/tmp/work/staged_mutations.json` AFTER verification — NEVER copy directly to `/app/output/` or run live `curl -X POST` in Stage 3A!
+6. For `HTTP_WEB` mutations: ALWAYS inspect the actual `<form>` (`resolved_action`, `method`, `enctype`, `default_body`, `required_fields`, and ALL form controls: `hidden`, `select` options/selected values, `checkbox`/`radio`, `textarea`, and `submit` button `name`/`value`) via `kit_helpers.parse_html` (or actual JS/API routes for SPA apps — NEVER guess POST URLs or field names!). Preserve EXACT URL case (e.g. `M-302` != `m-302`), prefer `kit_helpers.build_form_mutation(form, overrides, ...)` for HTML forms, ALWAYS pass `body` as a JSON object (`dict`) for form/JSON payloads (never hand-concatenated unencoded strings), and write a JSON array to `/tmp/work/staged_mutations.json`:
+   {"url": "http://...", "method": "POST", "content_type": "application/x-www-form-urlencoded" | "application/json", "body": {...}, "description": "...", "verify_url": "http://...", "verify_contains": ["..."], "verify_not_contains": ["..."]}
+   (`verify_url`, `verify_contains`, and `verify_not_contains` are optional; ONLY populate `verify_contains` with strings whose exact format you verified on that specific GET endpoint — never guess Vietnamese labels on JSON APIs or check `/api/v1/mails` inbox for an `/api/v1/outbox` POST.)
 7. Call `finish(summary)` only after printing verification counts, inspecting decoded sample rows, including any cross-period boundary rows / secondary-table totals in `summary`, and double-checking every requirement from the instruction.
 
 STRICT CONTAINER & SAFETY RULES:
@@ -432,11 +445,25 @@ def _call_name(func: ast.AST) -> str:
 def _validate_script_ast(script: str, filename: str = "/tmp/work/step.py") -> list[str]:
     """Validate syntax, disallow third-party packages, protected writes, and live HTTP mutations."""
     errors: list[str] = []
+    if any(marker in script for marker in _COMPACTED_STUB_MARKERS):
+        errors.append(
+            "Blocked compacted-history placeholder in run_python code. "
+            "Write complete, executable Python 3.12 code instead of copying history omission markers."
+        )
+        return errors
+
     try:
         tree = ast.parse(script, filename=filename)
     except SyntaxError as exc:
         loc = f"line {exc.lineno}, col {exc.offset}" if exc.lineno is not None else "unknown location"
         errors.append(f"Python syntax error in {filename} ({loc}): {exc.msg}")
+        return errors
+
+    if not tree.body or all(isinstance(stmt, ast.Pass) for stmt in tree.body):
+        errors.append(
+            "Blocked empty or comment-only Python script. "
+            "Write executable Python 3.12 statements to inspect data, compute results, or stage outputs."
+        )
         return errors
 
     forbidden_found: set[str] = set()
@@ -454,6 +481,36 @@ def _validate_script_ast(script: str, filename: str = "/tmp/work/step.py") -> li
                 top = node.module.split(".", 1)[0]
                 if top in FORBIDDEN_IMPORTS:
                     forbidden_found.add(top)
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            str_elems = [
+                e.value.strip()
+                for e in node.elts
+                if isinstance(e, ast.Constant) and isinstance(e.value, str)
+            ]
+            if any(el == "curl" or el.endswith("/curl") for el in str_elems):
+                has_data_flag = any(
+                    el in _CURL_MUTATE_FLAGS
+                    or el.startswith(("--data=", "--data-raw=", "--data-urlencode=", "--data-binary=", "--form=", "-F"))
+                    or (len(el) > 2 and el.startswith("-d"))
+                    for el in str_elems
+                )
+                has_method_flag = False
+                for idx, el in enumerate(str_elems):
+                    if el in ("-X", "--request") and idx + 1 < len(str_elems):
+                        if str_elems[idx + 1].upper() in VALID_MUTATION_METHODS:
+                            has_method_flag = True
+                            break
+                    elif el.startswith("-X") and el[2:].upper() in VALID_MUTATION_METHODS:
+                        has_method_flag = True
+                        break
+                    elif el.startswith("--request=") and el.split("=", 1)[1].upper() in VALID_MUTATION_METHODS:
+                        has_method_flag = True
+                        break
+                if has_data_flag or has_method_flag:
+                    http_mutations.add("subprocess curl HTTP mutation (POST/PUT/PATCH/DELETE/-d/-F) is forbidden during staging")
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if "curl" in node.value.lower() and _CURL_MUTATE_DOTALL_RE.search(node.value):
+                http_mutations.add("curl HTTP mutation command string is forbidden during staging")
         elif isinstance(node, ast.Call):
             cname = _call_name(node.func)
 
@@ -629,13 +686,29 @@ def _extract_expected_outputs(
         if spec_type in _NON_FILE_SPEC_TYPES:
             continue
 
+        raw_path = ""
+        for key in ("path", "output_path", "target_path", "filename", "file", "name"):
+            val = spec.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_path = val.strip()
+                break
+        low_path = raw_path.lower()
+        if (
+            low_path.startswith(("n/a", "none", "http://", "https://"))
+            or "staged_mutations.json" in low_path
+            or "no file" in low_path
+        ):
+            continue
+
         expects_any_file = True
+        if raw_path.endswith("/"):
+            continue
         for key in ("path", "output_path", "target_path", "filename", "file", "name"):
             val = spec.get(key)
             if not isinstance(val, str):
                 continue
             raw = val.strip()
-            if not raw or raw.startswith("http://") or raw.startswith("https://"):
+            if not raw or raw.startswith("http://") or raw.startswith("https://") or raw.endswith("/"):
                 continue
             if raw.startswith("/app/output/"):
                 rel = raw[len("/app/output/") :].lstrip("/")
@@ -818,7 +891,17 @@ async def _inspect_outputs(
     environment: BaseEnvironment, timeout_sec: int
 ) -> tuple[list[dict[str, Any]], bool, bool, list[str], int, str | None]:
     """Inspect candidate_output directory and validate staged_mutations.json."""
-    res = await environment.exec(_build_inspect_command(), timeout_sec=min(30, timeout_sec))
+    try:
+        res = await environment.exec(_build_inspect_command(), timeout_sec=min(30, timeout_sec))
+    except Exception as exc:
+        return (
+            [],
+            False,
+            True,
+            [],
+            0,
+            f"Output inspection command raised {type(exc).__name__}: {exc}",
+        )
     raw_out = (res.stdout or "").strip()
     raw_err = (res.stderr or "").strip()
     if res.return_code != 0:
@@ -970,9 +1053,7 @@ def _compact_tool_history(messages: list[dict[str, Any]]) -> None:
                     new_tcs.append(tc)
                     continue
                 n_lines = code_val.count("\n") + 1
-                stripped = code_val.strip()
-                first_line = stripped.splitlines()[0][:100] if stripped else ""
-                stub = f"# [compacted step code: {len(code_val)} chars, {n_lines} lines] {first_line}"
+                stub = f"<OMITTED_PREVIOUS_STEP_CODE: {len(code_val)} chars, {n_lines} lines>"
                 new_args = dict(parsed)
                 new_args["code"] = stub
                 new_fn = dict(fn)
@@ -1552,6 +1633,7 @@ async def run_code_stage(
     escalate_next_turn = False
     force_tool_choice_required = False
     stopped_early_reason: str | None = None
+    last_executed_code_norm: str | None = None
     tool_counts: dict[str, int] = {
         "run_python": 0,
         "delegate_flash_script": 0,
@@ -1582,11 +1664,35 @@ async def run_code_stage(
             15,
             min(STEP_EXEC_TIMEOUT_SEC, int(gateway.seconds_remaining() - 20)),
         )
-        await _upload_script_to(environment, local_path, container_path, code, exec_timeout)
-        run_res = await environment.exec(
-            f"PYTHONPATH={WORK_ROOT} python3 {container_path}",
-            timeout_sec=exec_timeout,
-        )
+        try:
+            await _upload_script_to(environment, local_path, container_path, code, exec_timeout)
+            run_res = await environment.exec(
+                f"PYTHONPATH={WORK_ROOT} python3 {container_path}",
+                timeout_sec=exec_timeout,
+            )
+        except Exception as exc:
+            err_msg = _redact_secrets(f"{type(exc).__name__}: {exc}", api_key)
+            timed_out = isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+            last_return_code = -1
+            last_stdout = ""
+            last_stderr = err_msg
+            note = f"[step {step_counter}: {purpose}] {'TIMEOUT' if timed_out else 'EXEC_ERROR'}: {err_msg}"
+            session_entries.append(_truncate_text(note, 1200))
+            payload = {
+                "step": step_counter,
+                "purpose": purpose,
+                "return_code": -1,
+                "timed_out": timed_out,
+                "error": err_msg,
+                "hint": (
+                    "Command timed out or failed during execution. Never start blocking foreground "
+                    "daemons (e.g., Xvfb without backgrounding) and always pass explicit timeouts."
+                ),
+            }
+            step_errs = [
+                f"exec_timeout:{exec_timeout}s" if timed_out else f"exec_error:{type(exc).__name__}"
+            ]
+            return json.dumps(payload, ensure_ascii=False), step_errs
         last_return_code = run_res.return_code
         last_stdout = _redact_secrets(run_res.stdout or "", api_key)
         last_stderr = _redact_secrets(run_res.stderr or "", api_key)
@@ -1808,6 +1914,8 @@ async def run_code_stage(
                 last_errors = [arg_err or "Invalid tool arguments"]
                 if not use_pro:
                     consecutive_errors += 1
+                    if llm_resp.finish_reason == "length":
+                        escalate_next_turn = True
                 continue
 
             if fn_name == "run_python":
@@ -1815,13 +1923,36 @@ async def run_code_stage(
                 code = args.get("code")
                 purpose = str(args.get("purpose", f"step_{step_counter + 1}"))
                 if not isinstance(code, str) or not code.strip():
-                    msg = json.dumps({"error": "run_python requires a non-empty string 'code'."}, ensure_ascii=False)
+                    hint = (
+                        " Your previous response hit finish_reason='length' and truncated the tool call; "
+                        "write a shorter script or call delegate_flash_script."
+                        if llm_resp.finish_reason == "length"
+                        else ""
+                    )
+                    msg = json.dumps(
+                        {"error": f"run_python requires a non-empty string 'code'.{hint}"},
+                        ensure_ascii=False,
+                    )
                     messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(msg)})
                     last_errors = ["run_python called with empty 'code'."]
                     if not use_pro:
                         consecutive_errors += 1
+                        if llm_resp.finish_reason == "length":
+                            escalate_next_turn = True
                     continue
+                code_norm = code.strip()
+                is_duplicate_code = (
+                    last_executed_code_norm is not None and code_norm == last_executed_code_norm
+                )
                 result_text, step_errors = await _execute_python(code, purpose)
+                last_executed_code_norm = code_norm
+                if is_duplicate_code and not step_errors:
+                    step_errors = ["duplicate_script_repeated"]
+                    result_text = (
+                        result_text
+                        + "\n[NOTE: You just ran the exact same script twice in a row. "
+                        "Advance to writing candidate outputs or calling finish().]"
+                    )
                 last_errors = step_errors
                 if not use_pro:
                     if step_errors:
@@ -2005,17 +2136,24 @@ async def run_code_stage(
                 if not use_pro:
                     consecutive_errors += 1
 
-    # Loop exited without a passing `finish` call: restore best_candidate snapshot if available.
-    restored_best = await _restore_best_candidate(environment, 30)
-    if restored_best:
-        (
-            last_candidate_files,
-            last_staged_exists,
-            last_staged_valid,
-            _,
-            last_staged_count,
-            _,
-        ) = await _inspect_outputs(environment, 20)
+    # Loop exited without a passing `finish` call: only restore best_candidate if
+    # current outputs are missing or malformed (never clobber freshly patched valid outputs!).
+    has_valid_current_outputs = bool(
+        (last_candidate_files or (last_staged_exists and last_staged_valid and last_staged_count > 0))
+        and (not last_staged_exists or last_staged_valid)
+    )
+    restored_best = False
+    if not has_valid_current_outputs:
+        restored_best = await _restore_best_candidate(environment, 30)
+        if restored_best:
+            (
+                last_candidate_files,
+                last_staged_exists,
+                last_staged_valid,
+                _,
+                last_staged_count,
+                _,
+            ) = await _inspect_outputs(environment, 20)
 
     _save_final_solution_code(work_dir, writer_scripts, all_executed_scripts, api_key)
     _save_session_notes(

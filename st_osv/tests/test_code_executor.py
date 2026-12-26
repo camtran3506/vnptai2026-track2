@@ -345,7 +345,7 @@ class TestStaticGuardrails(unittest.TestCase):
             parsed = json.loads(tc["function"]["arguments"])
             self.assertEqual(parsed["purpose"], f"step {i}")
             if i < 3:
-                self.assertIn("compacted step code", parsed["code"])
+                self.assertIn("<OMITTED_PREVIOUS_STEP_CODE:", parsed["code"])
                 self.assertLessEqual(len(parsed["code"]), COMPACTED_TOOL_CALL_CODE_CHARS)
             else:
                 self.assertGreater(len(parsed["code"]), 500)
@@ -1249,6 +1249,200 @@ class TestRunCodeStageV2(unittest.IsolatedAsyncioTestCase):
             saved_code.index("COMPUTED_TOTAL_MARKER"),
             saved_code.index("json.dump({'q4': 513658000}, f)"),
         )
+
+    async def test_exec_timeout_returns_recoverable_tool_error(self) -> None:
+        class _TimeoutOnceEnv(FakeEnvironment):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self._raised_timeout = False
+
+            async def exec(self, command: str, timeout_sec: int | None = None, **kwargs: Any) -> ExecResult:
+                if "python3 /tmp/work/step_1.py" in command and not self._raised_timeout:
+                    self._raised_timeout = True
+                    raise RuntimeError("Command timed out after 90 seconds")
+                return await super().exec(command, timeout_sec=timeout_sec, **kwargs)
+
+        gateway = FakeGateway(
+            [
+                _resp(tool_calls=[_tool_call("c1", "run_python", {"code": "print('hang')", "purpose": "start Xvfb"})]),
+                _resp(tool_calls=[_tool_call("c2", "run_python", {"code": "open('/tmp/work/candidate_output/summary.json','w').write('{}')", "purpose": "write output"})]),
+                _resp(tool_calls=[_tool_call("c3", "finish", {"summary": "recovered after timeout"})]),
+            ]
+        )
+        env = _TimeoutOnceEnv(
+            run_results=[ExecResult(stdout="ok\n", stderr="", return_code=0)],
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 2}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 2}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await run_code_stage(
+                env,
+                "Produce summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gateway,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+
+        self.assertTrue(result.success)
+        # Verify the timeout payload was delivered cleanly as a tool message to turn 2
+        tool_msgs = [m for m in gateway.calls[1]["messages"] if m.get("role") == "tool"]
+        self.assertTrue(any('"timed_out": true' in m.get("content", "") for m in tool_msgs))
+
+    def test_blocks_compacted_stub_comment_only_and_multiline_curl_post(self) -> None:
+        # Compacted-stub imitation (b0009 root cause across 53 trials) must be blocked!
+        errs_stub = _validate_script_ast("# [compacted step code: 1641 chars, 55 lines] import os\n")
+        self.assertTrue(any("compacted-history placeholder" in e for e in errs_stub))
+
+        errs_marker = _validate_script_ast("<OMITTED_PREVIOUS_STEP_CODE: 500 chars, 20 lines>")
+        self.assertTrue(any("compacted-history placeholder" in e for e in errs_marker))
+
+        # Comment-only / pass-only scripts must be blocked!
+        errs_comment = _validate_script_ast("# just a comment\n")
+        self.assertTrue(any("empty or comment-only" in e for e in errs_comment))
+
+        # Multi-line subprocess.run(['curl', ..., '-X', 'POST', ...]) (s0100 / s0101 root cause) must be blocked!
+        multiline_curl = (
+            "import subprocess\n"
+            "cmd = [\n"
+            "    'curl', '-s',\n"
+            "    '-X', 'POST',\n"
+            "    '-d', 'a=1',\n"
+            "    'http://shop.local:8080/erp'\n"
+            "]\n"
+            "subprocess.run(cmd)\n"
+        )
+        errs_curl = _validate_script_ast(multiline_curl)
+        self.assertTrue(any("curl" in e.lower() for e in errs_curl), errs_curl)
+
+        # Read-only curl GET list must STILL be allowed!
+        readonly_curl = "import subprocess\nsubprocess.run(['curl', '-s', 'http://shop.local:8080/erp'])\n"
+        self.assertEqual(_validate_script_ast(readonly_curl), [])
+
+    async def test_compacted_stub_imitation_and_length_empty_tool_call_escalate_to_pro(self) -> None:
+        # 1) Two comment-only / stub attempts immediately increment consecutive_errors -> PRO on turn 3
+        gw = FakeGateway(
+            [
+                _resp(tool_calls=[_tool_call("t1", "run_python", {"code": "# [compacted step code: 100 chars, 5 lines] import os", "purpose": "stub1"})]),
+                _resp(tool_calls=[_tool_call("t2", "run_python", {"code": "# comment only", "purpose": "stub2"})]),
+                _resp(tool_calls=[_tool_call("t3", "finish", {"summary": "pro recovered"})]),
+            ]
+        )
+        env = FakeEnvironment(
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 32}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = await run_code_stage(env, "Task", _make_probe(), _make_dossier(), _make_contract(), gw, Path(tmp))  # type: ignore[arg-type]
+        self.assertTrue(res.success)
+        self.assertEqual([c["tier"] for c in gw.calls], [ModelTier.FLASH, ModelTier.FLASH, ModelTier.PRO])
+        self.assertEqual(env.uploads, [])  # neither blocked stub ran in container
+
+        # 2) finish_reason="length" with truncated empty `{}` run_python args -> escalates to PRO immediately!
+        gw2 = FakeGateway(
+            [
+                _resp(
+                    content="Writing script...",
+                    tool_calls=[_tool_call("t1", "run_python", {})],
+                    finish_reason="length",
+                    model="vnptai-hackathon-2026/v-swift",
+                ),
+                _resp(tool_calls=[_tool_call("t2", "finish", {"summary": "pro done"})]),
+            ]
+        )
+        env2 = FakeEnvironment()
+        with tempfile.TemporaryDirectory() as tmp:
+            res2 = await run_code_stage(env2, "Task", _make_probe(), _make_dossier(), _make_contract(), gw2, Path(tmp))  # type: ignore[arg-type]
+        self.assertTrue(res2.success)
+        self.assertEqual([c["tier"] for c in gw2.calls], [ModelTier.FLASH, ModelTier.PRO])
+
+    async def test_early_exit_preserves_valid_fresh_outputs_instead_of_clobbering_with_stale_backup(self) -> None:
+        # Simulates d6.hoan-tien.s0101 round 2: fresh valid files + staged_mutations written,
+        # then loop exits early without finish(). Must NOT restore stale round 1 backup!
+        class StopAfterOneGateway(FakeGateway):
+            def seconds_remaining(self) -> float:
+                return 400.0 if self._responses else 90.0
+
+        muts = [
+            {
+                "url": "http://shop.local:8080/quan-ly/hoan-tien/lap",
+                "method": "POST",
+                "content_type": "application/x-www-form-urlencoded",
+                "body": {"ma_don": "DH-1", "ma_hang": "MH-1", "so_tien": "100000"},
+                "description": "fixed refund",
+            }
+        ]
+        gw = StopAfterOneGateway(
+            [
+                _resp(
+                    tool_calls=[
+                        _tool_call(
+                            "t1",
+                            "run_python",
+                            {"code": "print('wrote fixed outputs')\n", "purpose": "fix outputs"},
+                        )
+                    ]
+                )
+            ]
+        )
+        env = FakeEnvironment(
+            run_results=[ExecResult(stdout="wrote fixed outputs\n", stderr="", return_code=0)],
+            inspect_payloads=[
+                {
+                    "candidate_files": [{"path": "summary.json", "size": 50}],
+                    "staged_exists": True,
+                    "staged_raw": json.dumps(muts),
+                    "staged_read_err": None,
+                },
+            ],
+            restore_returns_true=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = await run_code_stage(
+                env,
+                "Fix refund",
+                _make_probe(SurfaceMode.HTTP_WEB),
+                _make_dossier(),
+                _make_contract(),
+                gw,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertFalse(res.success)
+        self.assertFalse(res.artifacts_notes["restored_best_candidate"])
+        self.assertFalse(any("RESTORED_BEST" in c for c in env.commands))
+
+    async def test_duplicate_script_repeat_counts_as_error_and_escalates(self) -> None:
+        same_code = "print('stuck')\n"
+        gw = FakeGateway(
+            [
+                _resp(tool_calls=[_tool_call("t1", "run_python", {"code": same_code, "purpose": "step1"})]),
+                _resp(tool_calls=[_tool_call("t2", "run_python", {"code": same_code, "purpose": "step2"})]),
+                _resp(tool_calls=[_tool_call("t3", "run_python", {"code": same_code, "purpose": "step3"})]),
+                _resp(tool_calls=[_tool_call("t4", "finish", {"summary": "pro unstuck"})]),
+            ]
+        )
+        env = FakeEnvironment(
+            run_results=[
+                ExecResult(stdout="stuck\n", stderr="", return_code=0),
+                ExecResult(stdout="stuck\n", stderr="", return_code=0),
+                ExecResult(stdout="stuck\n", stderr="", return_code=0),
+            ],
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 40}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 40}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 40}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 40}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res = await run_code_stage(env, "Task", _make_probe(), _make_dossier(), _make_contract(), gw, Path(tmp))  # type: ignore[arg-type]
+        self.assertTrue(res.success)
+        # Turn 2 and Turn 3 both hit duplicate_script_repeated -> Turn 4 escalates to PRO
+        self.assertEqual([c["tier"] for c in gw.calls], [ModelTier.FLASH, ModelTier.FLASH, ModelTier.FLASH, ModelTier.PRO])
 
 
 if __name__ == "__main__":

@@ -710,6 +710,9 @@ class _StructuredHTMLParser(HTMLParser):
                 "type": (attr.get("type") or "text").lower(),
                 "value": attr.get("value", ""),
                 "checked": "checked" in attr,
+                "required": "required" in attr,
+                "disabled": "disabled" in attr,
+                "placeholder": attr.get("placeholder", ""),
             }
             self._cur_form["fields"].append(field)
         elif t == "select" and self._cur_form is not None:
@@ -719,6 +722,8 @@ class _StructuredHTMLParser(HTMLParser):
                 "name": attr.get("name", ""),
                 "type": "select",
                 "multiple": "multiple" in attr,
+                "required": "required" in attr,
+                "disabled": "disabled" in attr,
                 "options": [],
             }
             self._cur_form["fields"].append(self._cur_select)
@@ -735,6 +740,9 @@ class _StructuredHTMLParser(HTMLParser):
                 "tag": "textarea",
                 "name": attr.get("name", ""),
                 "type": "textarea",
+                "required": "required" in attr,
+                "disabled": "disabled" in attr,
+                "placeholder": attr.get("placeholder", ""),
                 "value_parts": [],
             }
             self._cur_form["fields"].append(self._cur_textarea)
@@ -745,6 +753,7 @@ class _StructuredHTMLParser(HTMLParser):
                 "name": attr.get("name", ""),
                 "type": (attr.get("type") or "submit").lower(),
                 "value": attr.get("value", ""),
+                "disabled": "disabled" in attr,
                 "text_parts": [],
             }
             if "formaction" in attr:
@@ -807,6 +816,41 @@ class _StructuredHTMLParser(HTMLParser):
             self._finalize_select()
             self._finalize_textarea()
             self._finalize_button()
+            default_body: dict[str, Any] = {}
+            required_fields: list[str] = []
+            for fld in self._cur_form["fields"]:
+                if fld.get("disabled"):
+                    continue
+                fname = fld.get("name") or ""
+                if not fname:
+                    continue
+                if fld.get("required") and fname not in required_fields:
+                    required_fields.append(fname)
+                ftag = fld.get("tag", "")
+                ftype = fld.get("type", "")
+                if ftag == "input":
+                    if ftype in ("submit", "button", "reset", "image", "file"):
+                        continue
+                    if ftype in ("checkbox", "radio"):
+                        if not fld.get("checked"):
+                            continue
+                        val = fld.get("value") if fld.get("value") != "" else "on"
+                        if ftype == "checkbox" and fname in default_body:
+                            prev = default_body[fname]
+                            default_body[fname] = (prev + [val]) if isinstance(prev, list) else [prev, val]
+                        else:
+                            default_body[fname] = val
+                    else:
+                        default_body[fname] = fld.get("value", "")
+                elif ftag == "select":
+                    if fld.get("multiple"):
+                        default_body[fname] = list(fld.get("selected_values") or [])
+                    else:
+                        default_body[fname] = fld.get("selected_value", "")
+                elif ftag == "textarea":
+                    default_body[fname] = fld.get("value", "")
+            self._cur_form["default_body"] = default_body
+            self._cur_form["required_fields"] = required_fields
             self.forms.append(self._cur_form)
             self._cur_form = None
 
@@ -859,6 +903,73 @@ def parse_html(html_text: str, base_url: str = "") -> dict[str, Any]:
         "forms": parser.forms,
         "attachments": attachments,
     }
+
+
+def build_form_mutation(
+    form: dict[str, Any],
+    overrides: dict[str, Any] | None = None,
+    *,
+    description: str = "",
+    verify_url: str | None = None,
+    verify_contains: list[str] | str | None = None,
+    verify_not_contains: list[str] | str | None = None,
+    submit_name: str | None = None,
+    strict_required: bool = True,
+) -> dict[str, Any]:
+    """Build a staged_mutations.json entry directly from a parse_html() form dict.
+
+    Preserves exact resolved_action URL, HTTP method, hidden/CSRF inputs, and default
+    control values while applying overrides and validating required_fields.
+    """
+    url = str(form.get("resolved_action") or form.get("action") or "").strip()
+    if not url or not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError(f"Form has invalid or unresolved action URL: {url!r}")
+
+    method = str(form.get("method") or "POST").strip().upper()
+    if method == "GET":
+        method = "POST"
+
+    body: dict[str, Any] = dict(form.get("default_body") or {})
+    if submit_name:
+        for fld in form.get("fields") or []:
+            if fld.get("name") == submit_name and fld.get("type") == "submit":
+                body[submit_name] = fld.get("value", "")
+                if fld.get("formaction"):
+                    url = str(fld["formaction"]).strip()
+                if fld.get("formmethod"):
+                    method = str(fld["formmethod"]).strip().upper()
+                break
+
+    if overrides:
+        for k, v in overrides.items():
+            body[str(k)] = v
+
+    if strict_required:
+        missing_req = [
+            req_name
+            for req_name in (form.get("required_fields") or [])
+            if body.get(req_name) in (None, "", [])
+        ]
+        if missing_req:
+            raise ValueError(
+                f"Form mutation for {url} is missing required non-empty field(s): {missing_req}"
+            )
+
+    enctype = str(form.get("enctype") or "application/x-www-form-urlencoded").strip()
+    entry: dict[str, Any] = {
+        "url": url,
+        "method": method,
+        "content_type": enctype,
+        "body": body,
+        "description": description or f"{method} {url}",
+    }
+    if verify_url:
+        entry["verify_url"] = verify_url
+    if verify_contains is not None:
+        entry["verify_contains"] = verify_contains
+    if verify_not_contains is not None:
+        entry["verify_not_contains"] = verify_not_contains
+    return entry
 
 
 def norm_phone(s: Any) -> str:
