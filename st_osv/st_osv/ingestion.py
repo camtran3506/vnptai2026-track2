@@ -12,6 +12,7 @@ Performs:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -25,7 +26,12 @@ from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageEnhance, ImageOps
 
 from st_osv.governor import LLMGateway
-from st_osv.ocr import get_ocr_engine, ocr_image_async, render_pdf_pages_async
+from st_osv.ocr import (
+    detect_handwritten_hint,
+    get_ocr_engine,
+    ocr_image_async,
+    render_pdf_pages_async,
+)
 from st_osv.probe import LEGACY_MARKER_PREFIX
 from st_osv.types import CaseDossier, ModelTier, ProbeReport, SurfaceMode
 
@@ -38,22 +44,36 @@ MAX_OCR_IMAGES = 40
 MAX_OCR_PDF_FILES = 60
 MAX_OCR_PDF_PAGES_TOTAL = 200
 MAX_OCR_WALL_SECONDS = 120.0
+MAX_LOCAL_OCR_SECONDS = 90.0
+MAX_VLM_WALL_SECONDS = 90.0
 MAX_VLM_VISUAL_CALLS = 12
-MAX_VISUAL_BUDGET_CHARS = 60_000
+MAX_VLM_CONCURRENCY = 3
+MAX_VISUAL_BUDGET_CHARS = 90_000
 MAX_TEXT_BUDGET_CHARS = 80_000
 MAX_XLSX_BUDGET_CHARS = 20_000
 MAX_WEB_BUDGET_CHARS = 30_000
 
-_HIGH_STAKES_KEYWORDS = (
-    "invoice", "hoa_don", "hóa đơn", "hoadon",
-    "receipt", "bien_lai", "biên lai", "bienlai",
+_PRINTED_RECEIPT_LABEL_KEYWORDS = (
+    "hoa_don", "hóa đơn", "hoadon",
+    "receipt", "invoice",
+)
+
+_HIGH_STAKES_ALWAYS_VLM_KEYWORDS = (
+    "bien_lai", "biên lai", "bienlai",
     "voucher", "phieu_thu", "phiếu thu", "phieu_chi", "phiếu chi",
     "handwrit", "viet_tay", "viết tay",
     "certificate", "chung_nhan", "chứng nhận", "giay_phep", "giấy phép",
-    "mst", "tax", "ma_so_thue", "mã số thuế",
     "stamp", "signature", "chu_ky", "chữ ký", "con_dau", "con dấu",
     "contract", "hop_dong", "hợp đồng",
     "de_nghi", "đề nghị", "thanh_toan", "thanh toán",
+)
+
+_HIGH_STAKES_KEYWORDS = _PRINTED_RECEIPT_LABEL_KEYWORDS + _HIGH_STAKES_ALWAYS_VLM_KEYWORDS + (
+    "mst", "tax", "ma_so_thue", "mã số thuế",
+)
+
+_RECEIPT_TOTAL_RE = re.compile(
+    r"(?i)(tổng|tong|total|thành\s*tiền|thanh\s*tien|phải\s*trả|phai\s*tra)[^\n]{0,35}\d[\d.,]{2,}"
 )
 
 _COMPLEXITY_KEYWORDS = (
@@ -1277,23 +1297,100 @@ def _build_vision_user_content(prompt: str, images: list[tuple[str, str]]) -> li
     return content
 
 
+def _has_clear_total_amount(text: str) -> bool:
+    """Return True when OCR text of a printed receipt contains a readable numeric total."""
+    return bool(_RECEIPT_TOTAL_RE.search(text or ""))
+
+
+def _is_printed_receipt_label(source_label: str) -> bool:
+    label_norm = _normalize_text(source_label)
+    return any(kw in label_norm for kw in _PRINTED_RECEIPT_LABEL_KEYWORDS)
+
+
 def _ocr_needs_vlm(ocr_res: Any, source_label: str) -> tuple[bool, list[str]]:
     """Decide whether a page needs VLM verification on top of local CPU OCR."""
     reasons: list[str] = []
     if ocr_res is None:
         return True, ["local_ocr_unavailable"]
-    if ocr_res.box_count == 0 or len(ocr_res.full_text.strip()) < 15:
+    text_stripped = (ocr_res.full_text or "").strip()
+    if ocr_res.box_count == 0 or len(text_stripped) < 15:
         return True, ["local_ocr_empty_or_tiny"]
     if ocr_res.is_handwritten_hint:
         reasons.append("handwritten_hint")
-    if ocr_res.has_checkbox_hint:
+    if getattr(ocr_res, "has_red_stamp_hint", False):
+        reasons.append("red_stamp_hint")
+    if getattr(ocr_res, "checkbox_count", 0) > 0 or ocr_res.has_checkbox_hint:
         reasons.append("checkbox_hint")
+
     label_norm = _normalize_text(source_label)
-    for kw in _HIGH_STAKES_KEYWORDS:
-        if kw in label_norm:
-            reasons.append(f"high_stakes_label:{kw}")
-            break
+    if any(kw in label_norm for kw in _HIGH_STAKES_ALWAYS_VLM_KEYWORDS):
+        for kw in _HIGH_STAKES_ALWAYS_VLM_KEYWORDS:
+            if kw in label_norm:
+                reasons.append(f"high_stakes_label:{kw}")
+                break
+    elif _is_printed_receipt_label(source_label):
+        # Clean printed POS receipts are read accurately by local CPU OCR in ~1s.
+        # Escalate to VLM only when total is missing/blurred or text is sparse.
+        if ocr_res.box_count < 8 or len(text_stripped) < 80:
+            reasons.append("receipt_sparse_ocr")
+        elif not _has_clear_total_amount(text_stripped):
+            reasons.append("receipt_missing_or_blurred_total")
+
     return bool(reasons), reasons
+
+
+def _order_visuals_for_ocr(
+    visuals: list[tuple[str, Path]],
+) -> list[tuple[int, str, Path]]:
+    """Order visuals so multi-page PDFs visit page 1 and last page before interior pages.
+
+    Ensures headers (page 1) and signature blocks (last page) are always captured even if
+    a very large batch approaches the local OCR time budget.
+    """
+    ordered: list[tuple[int, str, Path]] = []
+    idx = 0
+    n = len(visuals)
+    while idx < n:
+        src, path = visuals[idx]
+        if "#page=" not in src:
+            ordered.append((idx, src, path))
+            idx += 1
+            continue
+        pdf_prefix = src.rsplit("#page=", 1)[0]
+        group: list[tuple[int, str, Path]] = []
+        while idx < n and visuals[idx][0].startswith(pdf_prefix + "#page="):
+            group.append((idx, visuals[idx][0], visuals[idx][1]))
+            idx += 1
+        if len(group) >= 3:
+            ordered.append(group[0])
+            ordered.append(group[-1])
+            ordered.extend(group[1:-1])
+        else:
+            ordered.extend(group)
+    return ordered
+
+
+def _vlm_candidate_priority(
+    vlm_reasons: list[str],
+    orig_idx: int,
+) -> tuple[int, int]:
+    """Prioritize VLM budget: handwriting/blurred/empty/stamped first, checkbox tables second."""
+    reason_str = " ".join(vlm_reasons)
+    if any(
+        tok in reason_str
+        for tok in (
+            "handwritten",
+            "local_ocr_unavailable",
+            "local_ocr_empty_or_tiny",
+            "receipt_missing_or_blurred_total",
+            "receipt_sparse_ocr",
+            "red_stamp_hint",
+        )
+    ):
+        return (0, orig_idx)
+    if "checkbox_hint" in reason_str:
+        return (1, orig_idx)
+    return (2, orig_idx)
 
 
 def _build_local_ocr_finding(
@@ -1312,14 +1409,15 @@ def _build_local_ocr_finding(
         "source": source_label,
         "doc_type": "ocr_printed",
         "raw_text": ocr_res.full_text,
-        "ocr_rows": ocr_res.rows,
         "ocr_engine": "ppocrv5_det+vietocr_w8",
         "ocr_meta": {
             "box_count": ocr_res.box_count,
             "det_s": ocr_res.det_s,
             "rec_s": ocr_res.rec_s,
+            "checkbox_count": getattr(ocr_res, "checkbox_count", 0),
             "has_checkbox_hint": ocr_res.has_checkbox_hint,
             "is_handwritten_hint": ocr_res.is_handwritten_hint,
+            "has_red_stamp_hint": getattr(ocr_res, "has_red_stamp_hint", False),
             "vlm_reasons": reasons,
         },
         "uncertainty_notes": uncertainty,
@@ -1333,37 +1431,21 @@ def _build_local_ocr_finding(
     }
 
 
-async def _analyze_single_image(
+async def _run_vlm_on_image(
     source_label: str,
     local_path: Path,
     gateway: LLMGateway,
     ambiguities: list[str],
     *,
-    allow_vlm: bool = True,
-) -> tuple[dict[str, Any], bool, bool]:
-    """Run offline CPU OCR first, escalating to SWIFT/FLASH/PRO VLM only when needed.
+    ocr_res: Any = None,
+    vlm_reasons: list[str] | None = None,
+    vlm_deadline: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Run SWIFT (+ Dual-Read FLASH/PRO when warranted) on a single image.
 
-    Returns (finding_dict, had_escalation, used_vlm).
+    Returns (finding_dict, had_escalation).
     """
-    ocr_res = await ocr_image_async(local_path, source_label=source_label)
-    need_vlm, vlm_reasons = _ocr_needs_vlm(ocr_res, source_label)
-
-    # Clean printed pages without checkboxes/handwriting/high-stakes cues: 0 VLM calls
-    if ocr_res is not None and not need_vlm:
-        return (
-            _build_local_ocr_finding(source_label, ocr_res, reasons=[], vlm_budget_exhausted=False),
-            False,
-            False,
-        )
-
-    # If VLM budget is exhausted, preserve the local OCR text instead of dropping the page
-    if ocr_res is not None and not allow_vlm:
-        return (
-            _build_local_ocr_finding(source_label, ocr_res, reasons=vlm_reasons, vlm_budget_exhausted=True),
-            False,
-            False,
-        )
-
+    reasons_in = list(vlm_reasons or [])
     had_escalation = False
     is_receipt_like = any(
         kw in _normalize_text(source_label)
@@ -1377,7 +1459,7 @@ async def _analyze_single_image(
     )
 
     ocr_ref_block = ""
-    if ocr_res is not None and ocr_res.full_text.strip():
+    if ocr_res is not None and (ocr_res.full_text or "").strip():
         ocr_ref_block = (
             "\n\n[LOCAL CPU OCR REFERENCE — verify directly against the image, especially "
             "checkboxes ☑/☒, strikethrough, stamps, signatures, alphanumeric codes, and handwriting]\n"
@@ -1405,16 +1487,62 @@ async def _analyze_single_image(
         max_tokens=2048,
         temperature=0.0,
     )
-    finding = dict(swift_data) if isinstance(swift_data, dict) else {"raw_text": str(swift_data)}
+    if not isinstance(swift_data, dict) or not swift_data:
+        if ocr_res is not None:
+            return (
+                _build_local_ocr_finding(
+                    source_label,
+                    ocr_res,
+                    reasons=reasons_in,
+                    vlm_budget_exhausted=True,
+                ),
+                False,
+            )
+        finding: dict[str, Any] = {"raw_text": ""}
+    else:
+        finding = dict(swift_data)
     finding["source"] = source_label
     finding["image_meta"] = meta
-    if ocr_res is not None and ocr_res.full_text.strip():
+    if ocr_res is not None and (ocr_res.full_text or "").strip():
         finding["local_ocr_text"] = ocr_res.full_text
+
+    # For clean computer-rendered checkbox tables already parsed with OpenCV ☑/☒ + SWIFT,
+    # skip costly 3-pass FLASH+PRO dual-read unless SWIFT reports stamps/signatures/uncertainty.
+    is_clean_checkbox_table = (
+        ocr_res is not None
+        and reasons_in == ["checkbox_hint"]
+        and not ocr_res.is_handwritten_hint
+        and not getattr(ocr_res, "has_red_stamp_hint", False)
+        and not bool(finding.get("has_red_stamp"))
+        and not bool(finding.get("has_signature"))
+        and not (
+            (isinstance(finding.get("uncertainty_notes"), list) and any(str(n).strip() for n in finding["uncertainty_notes"]))
+            or (isinstance(finding.get("uncertainty_notes"), str) and finding["uncertainty_notes"].strip())
+        )
+    )
+    if is_clean_checkbox_table:
+        finding["dual_read"] = {
+            "triggered": False,
+            "reasons": ["checkbox_single_pass_with_local_ocr"],
+            "disagreements": [],
+            "pro_tie_break": False,
+        }
+        return finding, False
 
     need_dual, reasons = _needs_dual_read(finding, source_label)
     if not need_dual:
         finding["dual_read"] = {"triggered": False, "reasons": [], "disagreements": [], "pro_tie_break": False}
-        return finding, False, True
+        return finding, False
+
+    if vlm_deadline is not None and time.monotonic() >= vlm_deadline:
+        finding["dual_read"] = {
+            "triggered": False,
+            "reasons": reasons,
+            "disagreements": [],
+            "pro_tie_break": False,
+            "skipped_due_to_vlm_budget": True,
+        }
+        return finding, False
 
     # Pass 2: independent FLASH read on contrast-enhanced image + targeted crops
     enhanced_uri, _ = preprocess_image_to_data_uri(
@@ -1451,10 +1579,18 @@ async def _analyze_single_image(
         temperature=0.0,
     )
     flash_finding = dict(flash_data) if isinstance(flash_data, dict) else {}
+    if not flash_finding:
+        finding["dual_read"] = {
+            "triggered": True,
+            "reasons": reasons,
+            "disagreements": [],
+            "pro_tie_break": False,
+            "consensus": "flash_empty_fallback_to_swift",
+        }
+        return finding, False
     disagreements = _findings_disagree(finding, flash_finding)
 
     if not disagreements:
-        # Merge any extra uncertainty notes or missing fields cleanly
         finding["dual_read"] = {
             "triggered": True,
             "reasons": reasons,
@@ -1462,7 +1598,20 @@ async def _analyze_single_image(
             "pro_tie_break": False,
             "consensus": "agreed",
         }
-        return finding, False, True
+        return finding, False
+
+    if vlm_deadline is not None and time.monotonic() >= vlm_deadline:
+        finding["dual_read"] = {
+            "triggered": True,
+            "reasons": reasons,
+            "disagreements": disagreements,
+            "pro_tie_break": False,
+            "skipped_pro_due_to_vlm_budget": True,
+        }
+        ambiguities.append(
+            f"[{source_label}] Dual-read disagreement (PRO skipped due to VLM budget): {', '.join(disagreements)}"
+        )
+        return finding, True
 
     # Pass 3: escalate disagreements to PRO (reasoning_effort="low")
     had_escalation = True
@@ -1497,10 +1646,10 @@ async def _analyze_single_image(
         max_tokens=8192,
         temperature=0.0,
     )
-    resolved = dict(pro_data) if isinstance(pro_data, dict) else finding
+    resolved = dict(pro_data) if (isinstance(pro_data, dict) and pro_data) else finding
     resolved["source"] = source_label
     resolved["image_meta"] = meta
-    if ocr_res is not None and ocr_res.full_text.strip():
+    if ocr_res is not None and (ocr_res.full_text or "").strip():
         resolved["local_ocr_text"] = ocr_res.full_text
     resolved["dual_read"] = {
         "triggered": True,
@@ -1521,7 +1670,53 @@ async def _analyze_single_image(
             f"[{source_label}] OCR disagreement escalated to PRO: {', '.join(disagreements)}"
         )
 
-    return resolved, had_escalation, True
+    return resolved, had_escalation
+
+
+async def _analyze_single_image(
+    source_label: str,
+    local_path: Path,
+    gateway: LLMGateway,
+    ambiguities: list[str],
+    *,
+    allow_vlm: bool = True,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Run offline CPU OCR first (skipping inherently handwritten paths), escalating to VLM when needed.
+
+    Returns (finding_dict, had_escalation, used_vlm).
+    """
+    if detect_handwritten_hint(None, source_label, ""):
+        ocr_res = None
+        need_vlm, vlm_reasons = True, ["handwritten_path"]
+    else:
+        ocr_res = await ocr_image_async(local_path, source_label=source_label)
+        need_vlm, vlm_reasons = _ocr_needs_vlm(ocr_res, source_label)
+
+    # Clean printed pages without checkboxes/handwriting/high-stakes cues: 0 VLM calls
+    if ocr_res is not None and not need_vlm:
+        return (
+            _build_local_ocr_finding(source_label, ocr_res, reasons=[], vlm_budget_exhausted=False),
+            False,
+            False,
+        )
+
+    # If VLM budget is exhausted, preserve the local OCR text instead of dropping the page
+    if ocr_res is not None and not allow_vlm:
+        return (
+            _build_local_ocr_finding(source_label, ocr_res, reasons=vlm_reasons, vlm_budget_exhausted=True),
+            False,
+            False,
+        )
+
+    finding, had_escalation = await _run_vlm_on_image(
+        source_label,
+        local_path,
+        gateway,
+        ambiguities,
+        ocr_res=ocr_res,
+        vlm_reasons=vlm_reasons,
+    )
+    return finding, had_escalation, True
 
 
 # ---------------------------------------------------------------------------
@@ -1556,6 +1751,72 @@ def _trim_extracted_texts(
             out[path] = text[:remaining] + f"\n...[TRIMMED_AT_{remaining}_OF_{len(text)}_CHARS]"
             used += remaining
     return out
+
+
+def _compact_visual_findings_for_dossier(
+    prioritized_visuals: list[dict[str, Any]],
+    budget_chars: int = MAX_VISUAL_BUDGET_CHARS,
+) -> str:
+    """Serialize visual findings compactly without duplicating text or breaking JSON mid-object."""
+    packed: list[dict[str, Any]] = []
+    omitted_sources: list[str] = []
+    used = 2  # []
+
+    for vf in prioritized_visuals:
+        slim: dict[str, Any] = {"source": vf.get("source", "")}
+        if vf.get("doc_type"):
+            slim["doc_type"] = vf["doc_type"]
+        raw_text = str(vf.get("raw_text") or "")
+        if raw_text:
+            slim["raw_text"] = raw_text
+        for k in (
+            "key_fields",
+            "line_items",
+            "so_tien_bang_so",
+            "so_tien_bang_chu",
+            "dates",
+            "ids",
+            "dispute_resolution",
+            "remaining_ambiguities",
+            "uncertainty_notes",
+        ):
+            val = vf.get(k)
+            if val not in (None, "", [], {}):
+                slim[k] = val
+        if vf.get("has_red_stamp"):
+            slim["has_red_stamp"] = True
+        if vf.get("has_signature"):
+            slim["has_signature"] = True
+        dr = vf.get("dual_read")
+        if isinstance(dr, dict) and (dr.get("pro_tie_break") or dr.get("disagreements")):
+            slim["dual_read"] = {
+                k: v for k, v in dr.items() if k in ("pro_tie_break", "disagreements", "consensus") and v
+            }
+        # Only include local_ocr_text when VLM produced empty raw_text
+        if not raw_text and vf.get("local_ocr_text"):
+            slim["local_ocr_text"] = str(vf["local_ocr_text"])
+
+        item_json = json.dumps(slim, ensure_ascii=False)
+        cost = len(item_json) + (1 if packed else 0)
+        if used + cost <= budget_chars:
+            packed.append(slim)
+            used += cost
+        elif not packed:
+            # Ensure at least the first finding is included (trimmed cleanly)
+            max_raw = max(200, budget_chars - 600)
+            if "raw_text" in slim and len(slim["raw_text"]) > max_raw:
+                slim["raw_text"] = slim["raw_text"][:max_raw] + "...[TRIMMED]"
+            packed.append(slim)
+            used += len(json.dumps(slim, ensure_ascii=False))
+        else:
+            omitted_sources.append(str(vf.get("source") or ""))
+
+    if omitted_sources:
+        packed.append({
+            "omitted_due_to_visual_budget_count": len(omitted_sources),
+            "omitted_sources_sample": omitted_sources[:30],
+        })
+    return json.dumps(packed, ensure_ascii=False)
 
 
 def _compact_json_budget(data: Any, budget_chars: int) -> str:
@@ -1658,32 +1919,134 @@ async def run_ingestion(
 
     visuals = await _download_and_render_visuals(environment, effective_probe, work_dir, ambiguities)
 
-    # 3. Hybrid visual perception: Offline CPU OCR first, escalating to VLM when needed
-    visual_findings: list[dict[str, Any]] = []
+    # 3. Two-phase hybrid visual perception:
+    #    Phase A: Fast local CPU OCR (separate budget, never polluted by VLM latency/timeouts).
+    #             Skip CPU OCR for inherently handwritten paths (e.g., phieu_thu/viet_tay).
+    #    Phase B: Priority-ordered VLM escalation with bounded concurrency & separate budget.
+    #             Any page exceeding VLM budget retains its Phase A local OCR text (with ☑/☒).
+    results_by_idx: dict[int, dict[str, Any]] = {}
     had_ocr_escalation = False
-    vlm_budget_remaining = MAX_VLM_VISUAL_CALLS
-    ocr_deadline = time.monotonic() + MAX_OCR_WALL_SECONDS
-    for source_label, local_path in visuals:
-        if time.monotonic() >= ocr_deadline and visual_findings:
-            ambiguities.append(
-                f"Local OCR wall-clock budget ({MAX_OCR_WALL_SECONDS:.0f}s) reached; remaining pages starting at {source_label} were skipped (use inspect_image with #page=N if needed)."
-            )
-            break
+    vlm_candidates: list[tuple[int, str, Path, Any, list[str]]] = []
+
+    ordered_visuals = _order_visuals_for_ocr(visuals)
+    local_ocr_elapsed = 0.0
+    local_ocr_skipped: list[str] = []
+
+    for orig_idx, source_label, local_path in ordered_visuals:
+        if detect_handwritten_hint(None, source_label, ""):
+            vlm_candidates.append((orig_idx, source_label, local_path, None, ["handwritten_path"]))
+            continue
+
+        if local_ocr_elapsed >= MAX_LOCAL_OCR_SECONDS and (results_by_idx or vlm_candidates):
+            local_ocr_skipped.append(source_label)
+            continue
+
+        t0 = time.monotonic()
         try:
-            vf, escalated, used_vlm = await _analyze_single_image(
+            ocr_res = await ocr_image_async(local_path, source_label=source_label)
+        except Exception as exc:
+            ocr_res = None
+            ambiguities.append(f"Local OCR failed for {source_label}: {type(exc).__name__}: {exc}")
+        local_ocr_elapsed += time.monotonic() - t0
+
+        need_vlm, vlm_reasons = _ocr_needs_vlm(ocr_res, source_label)
+        if ocr_res is not None and not need_vlm:
+            results_by_idx[orig_idx] = _build_local_ocr_finding(
                 source_label,
-                local_path,
-                gateway,
-                ambiguities,
-                allow_vlm=vlm_budget_remaining > 0,
+                ocr_res,
+                reasons=[],
+                vlm_budget_exhausted=False,
             )
-            if used_vlm:
-                vlm_budget_remaining = max(0, vlm_budget_remaining - 1)
-            visual_findings.append(vf)
+        else:
+            vlm_candidates.append((orig_idx, source_label, local_path, ocr_res, vlm_reasons))
+
+    if local_ocr_skipped:
+        ambiguities.append(
+            f"Local OCR wall-clock budget ({MAX_LOCAL_OCR_SECONDS:.0f}s) reached; {len(local_ocr_skipped)} remaining pages starting at {local_ocr_skipped[0]} were skipped (use inspect_image with #page=N if needed)."
+        )
+
+    if vlm_candidates:
+        vlm_candidates.sort(key=lambda item: _vlm_candidate_priority(item[4], item[0]))
+        to_vlm = vlm_candidates[:MAX_VLM_VISUAL_CALLS]
+        overflow = vlm_candidates[MAX_VLM_VISUAL_CALLS:]
+
+        for orig_idx, source_label, _local_path, ocr_res, vlm_reasons in overflow:
+            if ocr_res is not None:
+                results_by_idx[orig_idx] = _build_local_ocr_finding(
+                    source_label,
+                    ocr_res,
+                    reasons=vlm_reasons,
+                    vlm_budget_exhausted=True,
+                )
+            else:
+                ambiguities.append(
+                    f"VLM call cap ({MAX_VLM_VISUAL_CALLS}) reached; {source_label} was skipped (use inspect_image if needed)."
+                )
+
+        vlm_deadline = time.monotonic() + MAX_VLM_WALL_SECONDS
+        sem = asyncio.Semaphore(MAX_VLM_CONCURRENCY)
+        vlm_budget_skipped: list[str] = []
+
+        async def _process_vlm_item(
+            item: tuple[int, str, Path, Any, list[str]],
+        ) -> tuple[int, dict[str, Any] | None, bool]:
+            orig_idx, source_label, local_path, ocr_res, vlm_reasons = item
+            async with sem:
+                if time.monotonic() >= vlm_deadline and (results_by_idx or len(to_vlm) > 1):
+                    vlm_budget_skipped.append(source_label)
+                    if ocr_res is not None:
+                        return (
+                            orig_idx,
+                            _build_local_ocr_finding(
+                                source_label,
+                                ocr_res,
+                                reasons=vlm_reasons,
+                                vlm_budget_exhausted=True,
+                            ),
+                            False,
+                        )
+                    return orig_idx, None, False
+                try:
+                    vf, escalated = await _run_vlm_on_image(
+                        source_label,
+                        local_path,
+                        gateway,
+                        ambiguities,
+                        ocr_res=ocr_res,
+                        vlm_reasons=vlm_reasons,
+                        vlm_deadline=vlm_deadline,
+                    )
+                    return orig_idx, vf, escalated
+                except Exception as exc:
+                    ambiguities.append(f"Visual analysis failed for {source_label}: {type(exc).__name__}: {exc}")
+                    if ocr_res is not None:
+                        return (
+                            orig_idx,
+                            _build_local_ocr_finding(
+                                source_label,
+                                ocr_res,
+                                reasons=vlm_reasons,
+                                vlm_budget_exhausted=True,
+                            ),
+                            False,
+                        )
+                    return orig_idx, None, False
+
+        vlm_outcomes = await asyncio.gather(*(_process_vlm_item(it) for it in to_vlm))
+        for orig_idx, vf, escalated in vlm_outcomes:
+            if vf is not None:
+                results_by_idx[orig_idx] = vf
             if escalated:
                 had_ocr_escalation = True
-        except Exception as exc:
-            ambiguities.append(f"Visual analysis failed for {source_label}: {type(exc).__name__}: {exc}")
+
+        if vlm_budget_skipped:
+            ambiguities.append(
+                f"VLM wall-clock budget ({MAX_VLM_WALL_SECONDS:.0f}s) reached; {len(vlm_budget_skipped)} images fell back to local OCR / skipped starting at {vlm_budget_skipped[0]}."
+            )
+
+    visual_findings: list[dict[str, Any]] = [
+        results_by_idx[idx] for idx in sorted(results_by_idx.keys())
+    ]
 
     # Flag legacy non-UTF-8 files explicitly
     legacy_files = [p for p, t in effective_probe.extracted_texts.items() if t.startswith(LEGACY_MARKER_PREFIX)]
@@ -1699,13 +2062,13 @@ async def run_ingestion(
         dr = vf.get("dual_read") if isinstance(vf.get("dual_read"), dict) else {}
         om = vf.get("ocr_meta") if isinstance(vf.get("ocr_meta"), dict) else {}
         is_vlm = dr.get("source") != "local_cpu_ocr"
-        is_risky = bool(om.get("has_checkbox_hint") or om.get("is_handwritten_hint"))
+        is_risky = bool(om.get("checkbox_count") or om.get("has_checkbox_hint") or om.get("is_handwritten_hint"))
         text_len = len(str(vf.get("raw_text") or ""))
         tier = 0 if (is_vlm or is_risky) else 1
         return (tier, -text_len)
 
     prioritized_visuals = sorted(visual_findings, key=_visual_priority)
-    visual_json = _compact_json_budget(prioritized_visuals, MAX_VISUAL_BUDGET_CHARS)
+    visual_json = _compact_visual_findings_for_dossier(prioritized_visuals, MAX_VISUAL_BUDGET_CHARS)
 
     dossier_prompt = (
         "You are building a complete CaseDossier JSON for an autonomous task-solving agent.\n"

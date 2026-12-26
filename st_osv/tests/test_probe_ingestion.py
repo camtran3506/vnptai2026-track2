@@ -18,8 +18,11 @@ from PIL import Image, ImageDraw
 from st_osv.ingestion import (
     CRAWL_END_MARKER,
     CRAWL_START_MARKER,
+    _compact_visual_findings_for_dossier,
     _findings_disagree,
     _needs_dual_read,
+    _ocr_needs_vlm,
+    _order_visuals_for_ocr,
     _parse_vn_amount,
     build_crawl_script,
     generate_tile_crops,
@@ -27,6 +30,7 @@ from st_osv.ingestion import (
     run_ingestion,
     run_readonly_crawl,
 )
+from st_osv.ocr import OCRResult
 from st_osv.probe import (
     LEGACY_MARKER_PREFIX,
     PROBE_END_MARKER,
@@ -976,6 +980,338 @@ urllib.request.urlopen = fake_urlopen
             ],
         )
         self.assertEqual(ord_page["forms"][0]["action"], "/admin/orders/ORD-901/note")
+
+    def test_order_visuals_for_ocr_visits_first_and_last_pdf_page_first(self) -> None:
+        visuals = [
+            ("/app/files/img.png", Path("/tmp/img.png")),
+            ("/app/files/cong_van.pdf#page=1", Path("/tmp/p1.png")),
+            ("/app/files/cong_van.pdf#page=2", Path("/tmp/p2.png")),
+            ("/app/files/cong_van.pdf#page=3", Path("/tmp/p3.png")),
+            ("/app/files/cong_van.pdf#page=4", Path("/tmp/p4.png")),
+            ("/app/files/cong_van.pdf#page=5", Path("/tmp/p5.png")),
+        ]
+        ordered = _order_visuals_for_ocr(visuals)
+        self.assertEqual(
+            [src for _, src, _ in ordered],
+            [
+                "/app/files/img.png",
+                "/app/files/cong_van.pdf#page=1",
+                "/app/files/cong_van.pdf#page=5",
+                "/app/files/cong_van.pdf#page=2",
+                "/app/files/cong_van.pdf#page=3",
+                "/app/files/cong_van.pdf#page=4",
+            ],
+        )
+
+    def test_ocr_needs_vlm_clean_printed_receipt_skips_vlm_but_blurred_escalates(self) -> None:
+        clean_receipt = OCRResult(
+            lines=[],
+            rows=["CỬA HÀNG TIỆN LỢI PHÚC LÂM", "TỔNG CỘNG: 2,066,000"],
+            full_text=(
+                "CỬA HÀNG TIỆN LỢI PHÚC LÂM\nsố 7 Láng Hạ, Thanh Hóa\n"
+                "Cà phê phin robusta | 2 | 238.000\nMuối i-ốt | 5 | 570.000\n"
+                "Ngày bán: 09/10/2026 09:35 | TỔNG CỘNG: 2,066,000"
+            ),
+            box_count=18,
+            det_s=0.05,
+            rec_s=0.9,
+            has_checkbox_hint=False,
+            is_handwritten_hint=False,
+            image_size=(430, 700),
+            checkbox_count=0,
+            has_red_stamp_hint=False,
+        )
+        need, reasons = _ocr_needs_vlm(clean_receipt, "/app/files/hoa_don/HD_11037.png")
+        self.assertFalse(need)
+        self.assertEqual(reasons, [])
+
+        blurred_receipt = OCRResult(
+            lines=[],
+            rows=["Cửa hàng tiện lợi An Phát", "Tổng cộng thanh toán:"],
+            full_text=(
+                "Cửa hàng tiện lợi An Phát\nsố 120 Hàng Bài, Bình Dương\n"
+                "Sữa tươi tiệt trùng | 1 | 166.500\nGiảm giá: -23.500\n"
+                "Tổng cộng thanh toán: | Tiền khách đưa: 500.000\nNgày bán: 20/10/2026"
+            ),
+            box_count=19,
+            det_s=0.05,
+            rec_s=1.0,
+            has_checkbox_hint=False,
+            is_handwritten_hint=False,
+            image_size=(430, 700),
+            checkbox_count=0,
+            has_red_stamp_hint=False,
+        )
+        need2, reasons2 = _ocr_needs_vlm(blurred_receipt, "/app/files/hoa_don/HD_68122.png")
+        self.assertTrue(need2)
+        self.assertIn("receipt_missing_or_blurred_total", reasons2)
+
+    def test_handwritten_path_skips_local_ocr_and_vlm_budget_is_isolated(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            img1 = work_dir / "h1.png"
+            img2 = work_dir / "h2.png"
+            _make_sample_png(img1, size=(500, 400))
+            _make_sample_png(img2, size=(500, 400))
+
+            env = MockEnvironment(
+                files_to_copy={
+                    "/app/files/phieu_thu/IMG_1.png": img1,
+                    "/app/files/phieu_thu/IMG_2.png": img2,
+                }
+            )
+            probe = ProbeReport(
+                surface=SurfaceMode.CLI_FILES,
+                image_files=["/app/files/phieu_thu/IMG_1.png", "/app/files/phieu_thu/IMG_2.png"],
+                raw_summary="surface=cli_files",
+            )
+            vlm_ok = {
+                "doc_type": "handwritten_receipt",
+                "key_fields": {"total": "500.000"},
+                "line_items": [],
+                "so_tien_bang_so": "500.000",
+                "so_tien_bang_chu": "Năm trăm nghìn đồng",
+                "has_red_stamp": False,
+                "has_signature": False,
+                "dates": ["2026-02-10"],
+                "ids": ["PT-01"],
+                "raw_text": "PHIẾU THU 500.000",
+                "uncertainty_notes": [],
+            }
+            dossier_resp = {
+                "task_summary": "Read handwritten receipts.",
+                "rules": [],
+                "exceptions": [],
+                "reason_code_priority": [],
+                "scope_constraints": [],
+                "output_requirements": [],
+                "ambiguities": [],
+                "is_read_only_app": False,
+                "high_complexity": False,
+            }
+            # Each image gets SWIFT + FLASH (agree -> no PRO), then 1 FLASH dossier
+            gw = MockGateway([vlm_ok, vlm_ok, vlm_ok, vlm_ok, dossier_resp])
+
+            ocr_called: list[str] = []
+
+            async def _spy_ocr(path: Path, **kwargs: Any) -> Any:
+                ocr_called.append(str(path))
+                return None
+
+            with patch("st_osv.ingestion.ocr_image_async", side_effect=_spy_ocr):
+                dossier = asyncio.run(run_ingestion(env, "Read phieu_thu", probe, gw, work_dir))
+
+            self.assertEqual(ocr_called, [])
+            self.assertEqual(len(dossier.visual_findings), 2)
+            self.assertEqual(
+                [vf["source"] for vf in dossier.visual_findings],
+                ["/app/files/phieu_thu/IMG_1.png", "/app/files/phieu_thu/IMG_2.png"],
+            )
+
+    def test_clean_checkbox_table_uses_single_pass_swift_without_dual_read(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            po_png = work_dir / "po.png"
+            _make_sample_png(po_png, size=(600, 400))
+            env = MockEnvironment(files_to_copy={"/app/files/don_mua/PO-2100.png": po_png})
+            probe = ProbeReport(
+                surface=SurfaceMode.CLI_FILES,
+                image_files=["/app/files/don_mua/PO-2100.png"],
+                raw_summary="surface=cli_files",
+            )
+            fake_ocr = OCRResult(
+                lines=[],
+                rows=["Công ty Thiên Long | 0102345601 | ☑", "Công ty Thiên Long | 0102345688 | ☒"],
+                full_text="ĐƠN ĐẶT MUA HÀNG SỐ PO-2100\nCông ty Thiên Long | 0102345601 | ☑\nCông ty Thiên Long | 0102345688 | ☒",
+                box_count=12,
+                det_s=0.1,
+                rec_s=0.5,
+                has_checkbox_hint=True,
+                is_handwritten_hint=False,
+                image_size=(600, 400),
+                checkbox_count=2,
+                has_red_stamp_hint=False,
+            )
+            swift_resp = {
+                "doc_type": "table",
+                "key_fields": {"mst": "0102345601", "total": "76.000.000"},
+                "line_items": [],
+                "so_tien_bang_so": "76.000.000",
+                "so_tien_bang_chu": None,
+                "has_red_stamp": False,
+                "has_signature": False,
+                "dates": ["2026-08-16"],
+                "ids": ["PO-2100", "0102345601"],
+                "raw_text": "PO-2100 0102345601 ☑",
+                "uncertainty_notes": [],
+            }
+            dossier_resp = {
+                "task_summary": "Reconcile PO-2100.",
+                "rules": [],
+                "exceptions": [],
+                "reason_code_priority": [],
+                "scope_constraints": [],
+                "output_requirements": [],
+                "ambiguities": [],
+                "is_read_only_app": False,
+                "high_complexity": False,
+            }
+            gw = MockGateway([swift_resp, dossier_resp])
+
+            async def _fake_ocr_async(path: Path, **kwargs: Any) -> OCRResult:
+                return fake_ocr
+
+            with patch("st_osv.ingestion.ocr_image_async", side_effect=_fake_ocr_async):
+                dossier = asyncio.run(run_ingestion(env, "Check PO-2100", probe, gw, work_dir))
+
+            # Only 1 SWIFT vision call + 1 FLASH dossier call (NO FLASH dual-read, NO PRO tie-break!)
+            self.assertEqual([c["stage"] for c in gw.calls], ["ingestion_vision_swift", "ingestion_dossier_flash"])
+            self.assertEqual(len(dossier.visual_findings), 1)
+            self.assertFalse(dossier.visual_findings[0]["dual_read"]["triggered"])
+
+    def test_vlm_budget_overflow_preserves_local_ocr_findings(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            p1 = work_dir / "t1.png"
+            p2 = work_dir / "t2.png"
+            _make_sample_png(p1, size=(400, 300))
+            _make_sample_png(p2, size=(400, 300))
+            env = MockEnvironment(
+                files_to_copy={"/app/files/t1.png": p1, "/app/files/t2.png": p2}
+            )
+            probe = ProbeReport(
+                surface=SurfaceMode.CLI_FILES,
+                image_files=["/app/files/t1.png", "/app/files/t2.png"],
+                raw_summary="surface=cli_files",
+            )
+            fake_ocr = OCRResult(
+                lines=[],
+                rows=["Row A | ☑"],
+                full_text="Bảng kiểm soát\nRow A | ☑",
+                box_count=5,
+                det_s=0.1,
+                rec_s=0.2,
+                has_checkbox_hint=True,
+                is_handwritten_hint=False,
+                image_size=(400, 300),
+                checkbox_count=1,
+                has_red_stamp_hint=False,
+            )
+            swift_resp = {
+                "doc_type": "table",
+                "key_fields": {},
+                "line_items": [],
+                "so_tien_bang_so": None,
+                "so_tien_bang_chu": None,
+                "has_red_stamp": False,
+                "has_signature": False,
+                "dates": [],
+                "ids": [],
+                "raw_text": "Row A | ☑",
+                "uncertainty_notes": [],
+            }
+            dossier_resp = {
+                "task_summary": "Check tables.",
+                "rules": [],
+                "exceptions": [],
+                "reason_code_priority": [],
+                "scope_constraints": [],
+                "output_requirements": [],
+                "ambiguities": [],
+                "is_read_only_app": False,
+                "high_complexity": False,
+            }
+            gw = MockGateway([swift_resp, dossier_resp])
+
+            async def _fake_ocr_async(path: Path, **kwargs: Any) -> OCRResult:
+                return fake_ocr
+
+            with (
+                patch("st_osv.ingestion.MAX_VLM_VISUAL_CALLS", 1),
+                patch("st_osv.ingestion.ocr_image_async", side_effect=_fake_ocr_async),
+            ):
+                dossier = asyncio.run(run_ingestion(env, "Check tables", probe, gw, work_dir))
+
+            self.assertEqual(len(dossier.visual_findings), 2)
+            self.assertEqual(dossier.visual_findings[1]["dual_read"]["source"], "local_cpu_ocr")
+            self.assertIn("☑", dossier.visual_findings[1]["raw_text"])
+
+    def test_compact_visual_findings_for_dossier_never_truncates_mid_json(self) -> None:
+        findings = [
+            {
+                "source": f"/app/files/p{i}.pdf#page=1",
+                "doc_type": "ocr_printed",
+                "raw_text": f"Page {i} content " + ("A" * 400),
+                "ocr_rows": ["duplicate row " * 30],
+                "image_meta": {"width": 1000, "height": 1200},
+                "local_ocr_text": "duplicate local text " * 20,
+                "uncertainty_notes": [],
+            }
+            for i in range(10)
+        ]
+        compact = _compact_visual_findings_for_dossier(findings, budget_chars=1500)
+        parsed = json.loads(compact)
+        self.assertIsInstance(parsed, list)
+        self.assertNotIn("ocr_rows", compact)
+        self.assertNotIn("image_meta", compact)
+        self.assertNotIn("duplicate local text", compact)
+        self.assertIn("omitted_due_to_visual_budget_count", parsed[-1])
+
+    def test_empty_vlm_payload_falls_back_to_local_ocr_and_swift(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            p1 = work_dir / "t1.png"
+            _make_sample_png(p1, size=(400, 300))
+            env = MockEnvironment(files_to_copy={"/app/files/t1.png": p1})
+            probe = ProbeReport(
+                surface=SurfaceMode.CLI_FILES,
+                image_files=["/app/files/t1.png"],
+                raw_summary="surface=cli_files",
+            )
+            fake_ocr = OCRResult(
+                lines=[],
+                rows=["Row A | ☑"],
+                full_text="Bảng kiểm soát\nRow A | ☑",
+                box_count=5,
+                det_s=0.1,
+                rec_s=0.2,
+                has_checkbox_hint=True,
+                is_handwritten_hint=False,
+                image_size=(400, 300),
+                checkbox_count=1,
+                has_red_stamp_hint=False,
+            )
+            dossier_resp = {
+                "task_summary": "Check table.",
+                "rules": [],
+                "exceptions": [],
+                "reason_code_priority": [],
+                "scope_constraints": [],
+                "output_requirements": [],
+                "ambiguities": [],
+                "is_read_only_app": False,
+                "high_complexity": False,
+            }
+            # Simulate governor returning empty {} on unrecoverable VLM JSON/timeout
+            gw = MockGateway([{}, dossier_resp])
+
+            async def _fake_ocr_async(path: Path, **kwargs: Any) -> OCRResult:
+                return fake_ocr
+
+            with patch("st_osv.ingestion.ocr_image_async", side_effect=_fake_ocr_async):
+                dossier = asyncio.run(run_ingestion(env, "Check table", probe, gw, work_dir))
+
+            self.assertEqual(len(dossier.visual_findings), 1)
+            self.assertEqual(dossier.visual_findings[0]["dual_read"]["source"], "local_cpu_ocr")
+            self.assertIn("☑", dossier.visual_findings[0]["raw_text"])
 
 
 if __name__ == "__main__":

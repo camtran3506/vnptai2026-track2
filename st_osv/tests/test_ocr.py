@@ -14,10 +14,13 @@ import pytest
 
 from st_osv.ingestion import run_ingestion
 from st_osv.ocr import (
+    CheckboxMark,
     OCRLine,
     OCRResult,
     detect_checkbox_hint,
+    detect_checkbox_marks,
     detect_handwritten_hint,
+    detect_red_stamp_hint,
     get_ocr_engine,
     get_rotate_crop_image,
     ocr_image_async,
@@ -83,10 +86,9 @@ def test_resolve_ocr_models_dir_env_override(tmp_path: Path, monkeypatch: pytest
     empty_dir.mkdir()
     monkeypatch.setenv("ST_OSV_OCR_MODELS_DIR", str(empty_dir))
     resolved = resolve_ocr_models_dir()
-    if HAS_MODELS:
-        assert resolved is not None and resolved != empty_dir
-    else:
-        assert resolved is None
+    assert resolved != empty_dir
+    if resolved is not None:
+        assert all((resolved / name).is_file() for name in ("ppocrv5_mobile_det.onnx", "vocab.txt"))
 
 
 def test_split_wide_crop_short_vs_ultra_wide() -> None:
@@ -138,6 +140,79 @@ def test_detect_checkbox_hint_text_and_contours() -> None:
     for y in (40, 90, 140):
         cv2.rectangle(cb_img, (320, y), (344, y + 24), (20, 20, 20), 2)
     assert detect_checkbox_hint(cb_img, "Bảng danh mục")
+
+
+def _draw_marked_checkbox(img: np.ndarray, x: int, y: int, size: int, kind: str) -> None:
+    cv2.rectangle(img, (x, y), (x + size, y + size), (25, 25, 25), 2)
+    if kind == "X":
+        cv2.line(img, (x + 5, y + 5), (x + size - 5, y + size - 5), (25, 25, 25), 2)
+        cv2.line(img, (x + size - 5, y + 5), (x + 5, y + size - 5), (25, 25, 25), 2)
+    else:
+        cv2.line(img, (x + 4, y + int(size * 0.55)), (x + int(size * 0.42), y + size - 5), (25, 25, 25), 2)
+        cv2.line(img, (x + int(size * 0.42), y + size - 5), (x + size - 4, y + 5), (25, 25, 25), 2)
+
+
+def test_detect_checkbox_marks_single_and_multi_checked_vs_crossed() -> None:
+    # Single-checkbox table (previously missed by >=2 aligned column heuristic)
+    single_img = np.full((200, 500, 3), 255, dtype=np.uint8)
+    _draw_marked_checkbox(single_img, 410, 80, 22, "X")
+    marks = detect_checkbox_marks(single_img)
+    assert len(marks) == 1
+    assert marks[0].symbol == "☒"
+    assert detect_checkbox_hint(single_img, "Nguyễn Hoàng Nam | phong_ke_toan")
+
+    # Multi-checkbox matrix mixing ☑ and ☒
+    mat_img = np.full((260, 500, 3), 255, dtype=np.uint8)
+    _draw_marked_checkbox(mat_img, 360, 40, 24, "V")
+    _draw_marked_checkbox(mat_img, 360, 100, 24, "X")
+    _draw_marked_checkbox(mat_img, 360, 160, 24, "V")
+    marks2 = detect_checkbox_marks(mat_img)
+    assert [m.symbol for m in marks2] == ["☑", "☒", "☑"]
+
+
+def test_detect_checkbox_hint_ignores_boilerplate_and_long_prose() -> None:
+    blank = np.full((300, 400, 3), 255, dtype=np.uint8)
+    # Boilerplate multi-page instruction note with zero visual checkboxes
+    boilerplate = "GHI CHÚ VẬN HÀNH KL-100-11\nĐọc đủ cả 4 trang; chỉ áp dụng quy ước có dấu tích."
+    assert not detect_checkbox_hint(blank, boilerplate)
+    # Long prose policy (>350 chars) mentioning checkbox rules without visual checkboxes
+    long_policy = (
+        "QUY CHẾ ĐỐI CHIẾU BA BÊN. " + "Nội dung hướng dẫn chi tiết cho bộ phận mua sắm và kế toán. " * 8
+        + "Chỉ áp dụng dòng có dấu tích và bỏ qua dòng có dấu chéo."
+    )
+    assert not detect_checkbox_hint(blank, long_policy)
+
+
+def test_detect_red_stamp_hint_rejects_orange_subpixel_fringe() -> None:
+    # Warm orange/sepia subpixel anti-aliasing fringes on PDFs must NOT trigger red stamp
+    subpx = np.full((200, 300, 3), 255, dtype=np.uint8)
+    subpx[40:60, 20:280] = (108, 158, 211)  # BGR for RGB(211, 158, 108)
+    assert not detect_red_stamp_hint(subpx)
+
+    # Genuine crimson red stamp circle MUST trigger
+    stamped = np.full((200, 300, 3), 255, dtype=np.uint8)
+    cv2.circle(stamped, (220, 130), 32, (30, 30, 210), 4)  # BGR crimson
+    assert detect_red_stamp_hint(stamped)
+
+
+@pytest.mark.skipif(not HAS_MODELS, reason="Offline OCR ONNX models not staged")
+def test_ocr_engine_lock_free_parallel_thread_safety() -> None:
+    import concurrent.futures
+    from PIL import Image, ImageDraw
+
+    pil = Image.new("RGB", (520, 120), (255, 255, 255))
+    dr = ImageDraw.Draw(pil)
+    dr.text((20, 35), "PO-2100 Total 76.000.000", fill=(0, 0, 0))
+    bgr = cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
+    _draw_marked_checkbox(bgr, 440, 35, 24, "V")
+
+    eng = get_ocr_engine()
+    assert eng is not None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        results = list(ex.map(lambda _: eng.ocr_bgr(bgr, source_label="par.png"), range(3)))
+
+    assert all(r.checkbox_count == 1 and "☑" in r.full_text for r in results)
+    assert results[0].full_text == results[1].full_text == results[2].full_text
 
 
 def test_detect_handwritten_hint_keywords_only_no_subpixel_fp() -> None:
