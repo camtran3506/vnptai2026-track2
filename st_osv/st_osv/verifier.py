@@ -650,9 +650,14 @@ def _make_response_preview(raw_body, limit=180):
 
 _STRONG_ERROR_CLASS_RE = re.compile(
     r"(?:alert-danger|alert-warning|alert-error|error-msg|error-message|msg-err"
-    r"|flash-error|flash-danger|flash-warning|notice-error|notice-warning"
-    r"|invalid-feedback|text-danger|bg-danger"
-    r"|\bdanger\b|\bwarning\b|\berror\b|\bloi\b|\bfail(?:ed|ure)?\b|\binvalid\b)",
+    r"|flash-err|flash-error|flash-danger|flash-warning"
+    r"|notice-err|notice-error|notice-warning|invalid-feedback"
+    r"|\berror\b|\bloi\b|\bfail(?:ed|ure)?\b|\binvalid\b)",
+    re.I,
+)
+_BADGE_CLASS_RE = re.compile(r"(?:\bbadge\b|\bpill\b|\bchip\b)", re.I)
+_UTILITY_ERROR_CLASS_RE = re.compile(
+    r"(?:text-danger|bg-danger|text-warning|bg-warning|border-danger|border-warning|\bdanger\b|\bwarning\b)",
     re.I,
 )
 _GENERIC_BANNER_CLASS_RE = re.compile(r"(?:\balert\b|\bflash\b|\bnotice\b)", re.I)
@@ -740,25 +745,33 @@ def _detect_body_error(orig_url, final_url, body_text):
             m_cls = re.search(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, re.I)
             cls = (m_cls.group(1) if m_cls and m_cls.group(1) is not None else (m_cls.group(2) if m_cls else "")) or ""
             has_role_alert = bool(re.search(r'\brole\s*=\s*(?:"alert"|\'alert\')', attrs, re.I))
-            is_strong = bool(_STRONG_ERROR_CLASS_RE.search(cls))
+            is_badge = bool(_BADGE_CLASS_RE.search(cls))
+            is_strong = bool(_STRONG_ERROR_CLASS_RE.search(cls)) and not is_badge
+            is_utility = bool(_UTILITY_ERROR_CLASS_RE.search(cls))
             is_generic = bool(_GENERIC_BANNER_CLASS_RE.search(cls)) or has_role_alert
-            if not (is_strong or is_generic):
+            if not (is_strong or is_utility or is_generic or is_badge):
                 continue
 
             inner = _html_to_visible_text(m.group("inner"))
             if not inner or not re.search(r"[A-Za-zÀ-ỹ0-9]", inner):
                 continue
 
-            is_success_cls = bool(_SUCCESS_CLASS_RE.search(cls)) and not is_strong
+            has_explicit_err = bool(
+                _STRICT_VISIBLE_ERROR_RE.search(inner) or _CONTEXTUAL_VISIBLE_ERROR_RE.search(inner)
+            )
+            if is_strong:
+                return f"HTML error banner: {inner[:200]}"
+            if is_badge or (is_utility and not is_generic):
+                if has_explicit_err:
+                    return f"HTML error banner: {inner[:200]}"
+                continue
+
+            is_success_cls = bool(_SUCCESS_CLASS_RE.search(cls))
             if is_success_cls:
                 continue
 
-            if is_strong:
-                return f"HTML error banner: {inner[:200]}"
             # Generic alert/flash/notice/role=alert: skip clear success messages.
-            if _STRICT_VISIBLE_ERROR_RE.search(inner) or _CONTEXTUAL_VISIBLE_ERROR_RE.search(inner):
-                return f"HTML error banner: {inner[:200]}"
-            if not _SUCCESS_SIGNAL_RE.search(inner):
+            if has_explicit_err or not _SUCCESS_SIGNAL_RE.search(inner):
                 return f"HTML error banner: {inner[:200]}"
 
         visible = _html_to_visible_text(cleaned_html)

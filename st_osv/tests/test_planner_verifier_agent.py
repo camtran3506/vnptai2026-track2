@@ -1094,8 +1094,11 @@ class TestAtomicCommit(unittest.IsolatedAsyncioTestCase):
             '<html><body><p class="fail">Cập nhật thất bại</p></body></html>',
             '<html><body><div class="invalid">Dữ liệu sai</div></body></html>',
             '<html><body><div role="alert">Có lỗi khi lưu</div></body></html>',
-            '<html><body><div class="danger">Bị chặn</div></body></html>',
-            '<html><body><div class="warning">Vui lòng kiểm tra lại</div></body></html>',
+            '<html><body><div class="danger">Dữ liệu không hợp lệ</div></body></html>',
+            '<html><body><div class="warning">Thiếu mã hàng hóa</div></body></html>',
+            '<html><body><span class="badge bg-danger">Lỗi hệ thống</span></body></html>',
+            '<html><body><span class="text-danger">Không hợp lệ</span></body></html>',
+            '<html><body><div class="error-message">Something broke</div></body></html>',
         ):
             self.assertTrue(detect("http://x/a", "http://x/a", html_body), f"Expected error for {html_body}")
 
@@ -1114,7 +1117,7 @@ class TestAtomicCommit(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(detect("http://x/a", "http://x/a", html_body), f"Expected error for {html_body}")
 
-        # Benign HTML / CSS / JS / success banners that MUST NOT false-positive
+        # Benign HTML / CSS / JS / success banners / badges / utility classes that MUST NOT false-positive
         for html_body in (
             '<html><head><style>.alert-danger { color: red; } .error { display: block; }</style></head>'
             '<body><script>const err = "không hợp lệ"; const msg = "Invalid CSRF";</script>'
@@ -1125,6 +1128,12 @@ class TestAtomicCommit(unittest.IsolatedAsyncioTestCase):
             '<html><body><span class="text-danger">*</span><div class="alert-info">Lưu ý: đơn vị VND</div></body></html>',
             '<html><body><div class="alert alert-danger" style="display:none">Ẩn</div><p>Đã lưu</p></body></html>',
             '<html><body><div class="notice">Hoàn tất cập nhật 4 mặt hàng thành công</div></body></html>',
+            '<html><body><nav><span class="badge bg-danger">3</span></nav><div class="alert alert-success">Đã cập nhật</div></body></html>',
+            '<html><body><table><tr><td><span class="text-danger">-50,000</span></td></tr></table></body></html>',
+            '<html><body><table><tr><td><span class="badge bg-warning">Chờ duyệt</span></td></tr></table></body></html>',
+            '<html><body><table><tr><td><span class="badge bg-danger">Quá hạn</span></td></tr></table></body></html>',
+            '<html><body><span class="pill danger">Hết hạn</span><span class="chip warning">Tạm ngưng</span></body></html>',
+            '<html><body><div class="text-warning">Cần xem xét</div><div class="bg-danger">Mức cao</div></body></html>',
         ):
             self.assertEqual(detect("http://x/a", "http://x/a", html_body), "", f"Unexpected false positive for {html_body}")
 
