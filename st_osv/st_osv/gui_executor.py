@@ -33,6 +33,7 @@ import io
 import json
 import math
 import operator
+import re
 import shlex
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -71,19 +72,28 @@ MAX_SCREENSHOT_WINDOW = 2
 MIN_REMAINING_SECONDS = 75.0
 URGENCY_REMAINING_SECONDS = 210.0
 SWIFT_TIMEOUT_SECONDS = 55.0
+SWIFT_MAX_TOKENS = 3072
 SWIFT_IMAGE_MAX_DIM = 1024
 SWIFT_PREV_IMAGE_MAX_DIM = 768
 PRO_IMAGE_MAX_DIM = 1280
 STUCK_DIFF_THRESHOLD = 0.002
+LOOP_VISUAL_DIFF_THRESHOLD = 0.015
 STUCK_TRIGGER_COUNT = 2
 MAX_STUCK_ESCALATIONS = 3
 WAIT_TRIGGER_COUNT = 2
 MAX_WAIT_RECOVERIES = 2
 MAX_PRO_CHECKPOINTS = 6
+MAX_CONSECUTIVE_LLM_ERRORS = 2
 MAX_NOTES_JSON_CHARS = 18_000
 MAX_HISTORY_LINES = 14
 ZOOM_BOX_WIDTH = 360
 ZOOM_BOX_HEIGHT = 240
+GUI_HTTP_MAX_SCROLL_DELTA = 10
+OCR_TIMEOUT_SECONDS = 5.0
+OCR_MAX_BOXES = 40
+OCR_MIN_REMAINING_SECONDS = MIN_REMAINING_SECONDS + 45.0
+
+_OCR_INFLIGHT_BY_LOOP: dict[int, asyncio.Task[Any]] = {}
 
 _KEY_ALIASES: dict[str, str] = {
     "enter": "Return",
@@ -545,6 +555,7 @@ class ScreenDriver:
         self.width = int(width) if width else default_w
         self.height = int(height) if height else default_h
         self._explicit_size = bool(width and height)
+        self._http_key_mode: str | None = None
 
     def clamp_xy(self, x: Any, y: Any) -> tuple[int, int]:
         return (
@@ -563,6 +574,10 @@ class ScreenDriver:
             "middle_click": "click",
             "dblclick": "double_click",
             "doubleclick": "double_click",
+            "tripleclick": "triple_click",
+            "clear": "clear_field",
+            "clear_input": "clear_field",
+            "clear_text": "clear_field",
             "input": "type",
             "type_text": "type",
             "keypress": "key",
@@ -593,6 +608,25 @@ class ScreenDriver:
             if btn not in _BUTTON_MAP:
                 btn = "left"
             return {"type": "double_click", "x": x, "y": y, "button": btn}
+
+        if atype == "triple_click":
+            pt = _extract_xy_from_action(action)
+            x, y = self.clamp_xy(pt[0], pt[1]) if pt is not None else self.clamp_xy(0, 0)
+            btn = str(action.get("button") or "left").strip().lower()
+            if btn not in _BUTTON_MAP:
+                btn = "left"
+            return {"type": "triple_click", "x": x, "y": y, "button": btn}
+
+        if atype == "clear_field":
+            out_cf: dict[str, Any] = {"type": "clear_field"}
+            pt = _extract_xy_from_action(action)
+            if pt is not None:
+                cx, cy = self.clamp_xy(pt[0], pt[1])
+                out_cf["x"] = cx
+                out_cf["y"] = cy
+            if action.get("text") is not None:
+                out_cf["text"] = str(action.get("text"))
+            return out_cf
 
         if atype == "drag":
             start_pt = _extract_xy_from_action(
@@ -715,11 +749,50 @@ class ScreenDriver:
     def build_http_action_command(self, action: dict[str, Any]) -> str:
         """Build the strict curl command for ``POST /v1/action``."""
         norm = dict(self.normalize_action(action))
-        if norm.get("type") == "scroll" and norm.get("dx") == 0:
-            norm.pop("dx", None)
-        if norm.get("type") == "scroll" and norm.get("dy") == 0 and "dx" in norm:
-            norm.pop("dy", None)
+        if norm.get("type") == "scroll":
+            if "dx" in norm:
+                norm["dx"] = _clamp_int(
+                    norm["dx"], -GUI_HTTP_MAX_SCROLL_DELTA, GUI_HTTP_MAX_SCROLL_DELTA, 0
+                )
+            if "dy" in norm:
+                norm["dy"] = _clamp_int(
+                    norm["dy"], -GUI_HTTP_MAX_SCROLL_DELTA, GUI_HTTP_MAX_SCROLL_DELTA, 0
+                )
+            if norm.get("dx") == 0:
+                norm.pop("dx", None)
+            if norm.get("dy") == 0 and "dx" in norm:
+                norm.pop("dy", None)
         return self._build_raw_http_action_command(norm)
+
+    async def _exec_http_key(self, raw_key: str) -> tuple[bool, str, int]:
+        """Send a GUI_HTTP key action with automatic schema fallback and mode caching."""
+        cleaned = (raw_key or "").strip()
+        x11_key = normalize_x11_key(cleaned)
+        candidates: list[tuple[str, dict[str, Any]]] = [
+            ("raw_key", {"type": "key", "key": cleaned}),
+        ]
+        if x11_key != cleaned:
+            candidates.append(("x11_key", {"type": "key", "key": x11_key}))
+        parts = [p for p in x11_key.split("+") if p]
+        candidates.append(("keys_list", {"type": "key", "keys": parts}))
+        candidates.append(("keys_str", {"type": "key", "keys": x11_key}))
+        candidates.append(("combo", {"type": "key", "combo": x11_key}))
+
+        if self._http_key_mode:
+            candidates.sort(key=lambda pair: 0 if pair[0] == self._http_key_mode else 1)
+
+        last_err = ""
+        last_rc = 1
+        for mode, payload in candidates:
+            res = await self.environment.exec(
+                self._build_raw_http_action_command(payload), timeout_sec=30
+            )
+            if res.return_code == 0:
+                self._http_key_mode = mode
+                return True, (res.stdout or "").strip()[:160], 0
+            last_rc = res.return_code
+            last_err = (res.stderr or res.stdout or "").strip()[:300]
+        return False, last_err, last_rc
 
     def build_xdotool_command(self, action: dict[str, Any]) -> str:
         """Translate a normalized GUI action into a shell-safe ``xdotool`` command."""
@@ -742,6 +815,29 @@ class ScreenDriver:
             return (
                 f"DISPLAY={disp} xdotool mousemove --sync {norm['x']} {norm['y']} "
                 f"click --repeat 2 --delay 80 {btn}"
+            )
+
+        if atype == "triple_click":
+            btn = _BUTTON_MAP.get(norm.get("button", "left"), "1")
+            return (
+                f"DISPLAY={disp} xdotool mousemove --sync {norm['x']} {norm['y']} "
+                f"click --repeat 3 --delay 60 {btn}"
+            )
+
+        if atype == "clear_field":
+            # Works reliably across Tkinter Entry/Text (where ctrl+a moves cursor to
+            # start-of-line instead of selecting all), GTK, Qt, and browsers.
+            prefix = ""
+            if "x" in norm and "y" in norm:
+                prefix = f"mousemove --sync {norm['x']} {norm['y']} click --repeat 3 --delay 60 1 "
+            return (
+                f"DISPLAY={disp} xdotool {prefix}"
+                "key --clearmodifiers BackSpace "
+                "key --clearmodifiers Home "
+                "key --clearmodifiers shift+End "
+                "key --clearmodifiers BackSpace "
+                "key --clearmodifiers ctrl+slash "
+                "key --clearmodifiers BackSpace"
             )
 
         if atype == "drag":
@@ -842,6 +938,63 @@ class ScreenDriver:
             return "done"
 
         if self.surface == SurfaceMode.GUI_HTTP:
+            if atype == "triple_click":
+                r1 = await self.environment.exec(
+                    self._build_raw_http_action_command(
+                        {"type": "double_click", "x": norm["x"], "y": norm["y"], "button": norm.get("button", "left")}
+                    ),
+                    timeout_sec=30,
+                )
+                r2 = await self.environment.exec(
+                    self._build_raw_http_action_command(
+                        {"type": "click", "x": norm["x"], "y": norm["y"], "button": norm.get("button", "left")}
+                    ),
+                    timeout_sec=30,
+                )
+                if r1.return_code != 0 and r2.return_code != 0:
+                    err = (r2.stderr or r1.stderr or "").strip()[:300]
+                    return f"error(rc={r2.return_code}): {err}"
+                out = (r2.stdout or r1.stdout or "").strip()[:160]
+                return f"http_ok triple_click {out}".strip()
+
+            if atype == "clear_field":
+                if "x" in norm and "y" in norm:
+                    await self.environment.exec(
+                        self._build_raw_http_action_command(
+                            {"type": "double_click", "x": norm["x"], "y": norm["y"], "button": "left"}
+                        ),
+                        timeout_sec=30,
+                    )
+                    await self.environment.exec(
+                        self._build_raw_http_action_command(
+                            {"type": "click", "x": norm["x"], "y": norm["y"], "button": "left"}
+                        ),
+                        timeout_sec=30,
+                    )
+                await self._exec_http_key("ctrl+a")
+                await self._exec_http_key("BackSpace")
+                text_val = norm.get("text")
+                if text_val:
+                    type_res = await self.environment.exec(
+                        self._build_raw_http_action_command({"type": "type", "text": text_val}),
+                        timeout_sec=30,
+                    )
+                    if type_res.return_code != 0:
+                        err = (type_res.stderr or type_res.stdout or "").strip()[:300]
+                        return f"error(rc={type_res.return_code}): {err}"
+                    out = (type_res.stdout or "").strip()[:160]
+                    return f"http_ok clear_field+type {out}".strip()
+                return "http_ok clear_field"
+
+            if atype == "key":
+                ok, out_or_err, rc = await self._exec_http_key(norm["key"])
+                if ok:
+                    return f"http_ok key {out_or_err}".strip()
+                return (
+                    f"error(rc={rc}): {out_or_err} "
+                    "(key rejected by GUI_HTTP server; prefer click/scroll/type)"
+                ).strip()
+
             cmd = self.build_http_action_command(norm)
             res = await self.environment.exec(cmd, timeout_sec=30)
             if res.return_code != 0 and atype == "scroll":
@@ -849,11 +1002,11 @@ class ScreenDriver:
                 dy = int(norm.get("dy", 0))
                 if abs(dy) >= abs(dx):
                     direction = "down" if dy >= 0 else "up"
-                    amount = max(1, min(10, abs(dy) or 3))
+                    amount = max(1, min(GUI_HTTP_MAX_SCROLL_DELTA, abs(dy) or 3))
                     key_fallback = "Page_Down" if dy >= 0 else "Page_Up"
                 else:
                     direction = "right" if dx > 0 else "left"
-                    amount = max(1, min(10, abs(dx) or 3))
+                    amount = max(1, min(GUI_HTTP_MAX_SCROLL_DELTA, abs(dx) or 3))
                     key_fallback = "Right" if dx > 0 else "Left"
                 dir_payload = {
                     "type": "scroll",
@@ -868,14 +1021,10 @@ class ScreenDriver:
                 if dir_res.return_code == 0:
                     out = (dir_res.stdout or "").strip()[:160]
                     return f"http_ok scroll(direction_fallback) {out}".strip()
-                key_res = await self.environment.exec(
-                    self._build_raw_http_action_command({"type": "key", "key": key_fallback}),
-                    timeout_sec=30,
-                )
-                if key_res.return_code == 0:
-                    out = (key_res.stdout or "").strip()[:160]
-                    return f"http_ok scroll(key_fallback:{key_fallback}) {out}".strip()
-                err = (key_res.stderr or dir_res.stderr or res.stderr or "").strip()[:300]
+                key_ok, key_out, _ = await self._exec_http_key(key_fallback)
+                if key_ok:
+                    return f"http_ok scroll(key_fallback:{key_fallback}) {key_out}".strip()
+                err = (key_out or dir_res.stderr or res.stderr or "").strip()[:300]
                 return f"error(rc={res.return_code}): {err}"
             if res.return_code != 0:
                 err = (res.stderr or res.stdout or "").strip()[:300]
@@ -885,6 +1034,18 @@ class ScreenDriver:
 
         cmd = self.build_xdotool_command(norm)
         res = await self.environment.exec(cmd, timeout_sec=30)
+        if atype == "clear_field":
+            if res.return_code != 0:
+                err = (res.stderr or res.stdout or "").strip()[:300]
+                return f"error(rc={res.return_code}): {err}"
+            text_val = norm.get("text")
+            if text_val:
+                type_res_str = await self.act({"type": "type", "text": text_val})
+                if type_res_str.startswith("error("):
+                    return type_res_str
+                return f"x11_ok clear_field+{type_res_str}"
+            return "x11_ok clear_field"
+
         if res.return_code != 0 and atype == "type" and any(ord(ch) > 127 for ch in norm["text"]):
             disp = shlex.quote(self.display)
             qtext = shlex.quote(norm["text"])
@@ -1196,10 +1357,12 @@ _ACTION_SCHEMA_HELP = (
     'Action shapes (ALWAYS use integer "x" and "y" keys, NOT a "coordinate" array):\n'
     '- {"type": "click", "x": 270, "y": 283}\n'
     '- {"type": "double_click", "x": 270, "y": 283}\n'
+    '- {"type": "triple_click", "x": 270, "y": 283}\n'
+    '- {"type": "clear_field", "x": 1050, "y": 663, "text": "optional new value"}\n'
     '- {"type": "drag", "x": 100, "y": 200, "to_x": 400, "to_y": 200}\n'
     '- {"type": "type", "text": "..."}\n'
     '- {"type": "key", "key": "ctrl+a"}\n'
-    '- {"type": "scroll", "x": 640, "y": 360, "dy": 4}\n'
+    '- {"type": "scroll", "x": 640, "y": 360, "dy": 5}  (POSITIVE dy = DOWN, NEGATIVE dy = UP; |dy| <= 10)\n'
     '- {"type": "wait", "seconds": 0.5}\n'
     '- {"type": "done"}\n'
 )
@@ -1216,18 +1379,27 @@ _REACT_SYSTEM_PROMPT = (
     "skip/back out of any out-of-scope row without mutating it.\n"
     "- NO WAIT LOOPS: Never repeat `wait` more than twice in a row on an unchanged screen; reload "
     "via `F5` / `ctrl+r`, click reload, scroll, or go back and re-open the link/PDF.\n"
+    "- SCROLL & CONTROLS: POSITIVE `dy` scrolls DOWN, NEGATIVE `dy` scrolls UP (keep `|dy| <= 10`). "
+    "To replace text in an input box (especially X11/Tkinter where `ctrl+a` moves cursor to start), "
+    "use `clear_field` with `x`,`y` and optional `text` instead of `ctrl+a`. "
+    "For HTML `<select>` dropdowns, click once to open, then click the desired option row directly "
+    "(do NOT type+Enter on native `<select>` or re-click the trigger while open). "
+    "To leave a PDF browser tab, click the original app tab at the top bar (y~15..25).\n"
     "- Work adaptively: read pages/policies/items AND fill/save forms efficiently in parallel where visible.\n"
-    "- Use `actions` (batch of up to 4 primitive actions, e.g. click input -> ctrl+a -> type value -> wait) "
+    "- Use `actions` (batch of up to 4 primitive actions, e.g. clear_field -> click next -> type -> wait) "
     "to cut turns sharply!\n"
     "- Multi-item throughput: when multiple in-scope items remain, batch related clicks/navigations/form fills "
     "cleanly (up to 4 actions/turn) and move straight to the next pending item right after confirming a "
     "completed action — do NOT waste turns re-checking already-processed items.\n"
+    "- Keep `observation` concise (under 60 words); never echo long corrupted strings.\n"
     "- Store discovered facts in `notes_update` (`items`, `policies`, `facts`, `completed_items`).\n"
     "- Use `compute` (pure Python arithmetic like \"125000 + 340000\" or \"round(sum([1,2,3])/3, 2)\") "
     "for ANY calculation — never do mental arithmetic!\n"
     "- Set `request_pro_check=true` if you need a senior check on complex policy rules/decisions/totals.\n"
     "- Set `is_irreversible=true` before your first irreversible Approve/Reject/Save/Submit/Delete click "
     "(a senior checkpoint will verify it immediately).\n"
+    "- If the task requires files under `/app/output/` (e.g. `/app/output/answer.json`), include them in "
+    "`agent_outputs` before setting `all_done=true`.\n"
     "- Set `applied_mutation=true` once you save/approve/reject/submit on screen.\n"
     "- Set `all_done=true` ONLY after ALL required changes are saved and visually confirmed.\n"
     + _ACTION_SCHEMA_HELP
@@ -1237,6 +1409,7 @@ _REACT_SYSTEM_PROMPT = (
     '"compute": str | [str] | null, '
     '"request_pro_check": bool, '
     '"is_irreversible": bool, '
+    '"agent_outputs": obj | null, '
     '"applied_mutation": bool, '
     '"actions": [action_obj, ...], '
     '"all_done": bool}'
@@ -1252,6 +1425,8 @@ _PRO_CHECKPOINT_SYSTEM_PROMPT = (
     "document first.\n"
     "STRICT SCOPE FILTERING: Verify the exact target department/entity from `TASK INSTRUCTION` and "
     "`Scope filter` on BOTH list and detail views; skip/back out of any out-of-scope row without mutating it.\n"
+    "SCROLL & TEXT FIELDS: POSITIVE `dy` scrolls DOWN, NEGATIVE `dy` scrolls UP (|dy| <= 10). "
+    "For replacing text in X11/Tkinter inputs, use `clear_field` with `x`,`y` and `text` (NOT `ctrl+a`).\n"
     "If a red crosshair or 2x zoomed crop is shown, inspect the exact pixel offset and return corrected "
     "ORIGINAL screen coordinates.\n"
     "If ready to act, return up to 4 exact `actions` to execute immediately; otherwise explain exact values "
@@ -1270,6 +1445,69 @@ _PRO_CHECKPOINT_SYSTEM_PROMPT = (
     '"actions": [action_obj, ...], '
     '"all_done": bool}'
 )
+
+_OUTPUT_FINALIZE_SYSTEM_PROMPT = (
+    "You synthesize required `/app/output/...` JSON/CSV/text report files strictly from the "
+    "screen-only GUI agent's harvested notes, decisions, and step history.\n"
+    "Follow the exact schema, keys, rounding, and Vietnamese diacritics required by TASK INSTRUCTION.\n"
+    "Return STRICT JSON ONLY:\n"
+    '{"observation": str, "agent_outputs": {"/app/output/...": obj_or_str}}'
+)
+
+_NO_OUTPUT_FILE_RE = re.compile(
+    r"kh[oô]ng\s+(?:c[aầ]n\s+)?ghi\s+file(?:\s+n[aà]o)?\s+v[aà]o\s+`?/app/output"
+    r"|no\s+file\s+output"
+    r"|no\s+file\s+written\s+to\s+/app/output"
+    r"|gui\s+form\s+submission\s+only",
+    re.IGNORECASE,
+)
+_APP_OUTPUT_PATH_RE = re.compile(r"/app/output/([A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})")
+_VALID_REL_OUTPUT_RE = re.compile(r"^[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}$")
+
+
+def _extract_required_output_files(instruction: str, contract: DecisionContract) -> list[str]:
+    """Return deduplicated real relative filenames required under ``/app/output/``."""
+    instr = instruction or ""
+    if _NO_OUTPUT_FILE_RE.search(instr):
+        return []
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str) -> None:
+        raw_s = str(raw_path or "").strip()
+        if not raw_s:
+            return
+        low = raw_s.lower()
+        if any(tok in low for tok in ("n/a", "(none", "no file", "gui form", "—", "–")):
+            return
+        if " " in raw_s:
+            return
+        rel = _sanitize_rel_output_path(raw_s)
+        if not rel or not _VALID_REL_OUTPUT_RE.match(rel):
+            return
+        if rel not in seen:
+            seen.add(rel)
+            found.append(rel)
+
+    for spec in contract.output_specs or []:
+        if isinstance(spec, dict):
+            _add(str(spec.get("path") or ""))
+        elif isinstance(spec, str):
+            _add(spec)
+
+    for match in _APP_OUTPUT_PATH_RE.finditer(instr):
+        _add(match.group(1))
+
+    return found
+
+
+def _canonical_batch_signature(actions: list[dict[str, Any]]) -> str:
+    """Return a canonical signature of non-wait normalized actions for loop detection."""
+    non_wait = [a for a in actions if isinstance(a, dict) and a.get("type") not in {"wait", "done"}]
+    if not non_wait:
+        return ""
+    return json.dumps(non_wait, ensure_ascii=False, sort_keys=True)
 
 
 def _persist_state_files(
@@ -1304,14 +1542,49 @@ async def _maybe_ocr_screenshot(
     step_idx: int,
     pixel_diff: float,
     stuck_count: int,
+    is_stuck_escalation: bool = False,
+    seconds_remaining: float = float("inf"),
+    timeout_s: float = OCR_TIMEOUT_SECONDS,
 ) -> str:
-    """Return a compact coordinate-grounded OCR index on initial, changed, or stuck screens."""
-    if not (step_idx == 1 or pixel_diff >= 0.05 or stuck_count >= 1):
+    """Return a bounded-latency OCR coordinate index ONLY on stuck escalations.
+
+    Routine GUI turns rely directly on the gridded screenshot so CPU OCR lock
+    contention from concurrent PDF tasks can never starve the GUI loop.
+    """
+    del step_idx, pixel_diff
+    if not (is_stuck_escalation or stuck_count >= STUCK_TRIGGER_COUNT):
         return ""
-    ocr_res = await ocr_image_async(screen_path, source_label="gui_screen", max_boxes=60)
+    if seconds_remaining < OCR_MIN_REMAINING_SECONDS:
+        return ""
+
+    loop_id = id(asyncio.get_running_loop())
+    inflight = _OCR_INFLIGHT_BY_LOOP.get(loop_id)
+    if inflight is not None and not inflight.done():
+        return ""
+
+    task: asyncio.Task[Any] = asyncio.create_task(
+        ocr_image_async(screen_path, source_label="gui_screen", max_boxes=OCR_MAX_BOXES)
+    )
+    _OCR_INFLIGHT_BY_LOOP[loop_id] = task
+
+    def _on_ocr_done(done_task: asyncio.Task[Any]) -> None:
+        if _OCR_INFLIGHT_BY_LOOP.get(loop_id) is done_task:
+            _OCR_INFLIGHT_BY_LOOP.pop(loop_id, None)
+        if not done_task.cancelled():
+            try:
+                done_task.exception()
+            except Exception:
+                pass
+
+    task.add_done_callback(_on_ocr_done)
+    try:
+        ocr_res = await asyncio.wait_for(asyncio.shield(task), timeout=max(0.1, float(timeout_s)))
+    except (asyncio.TimeoutError, TimeoutError, Exception):
+        return ""
+
     if ocr_res is None or ocr_res.box_count == 0:
         return ""
-    grounded = ocr_res.format_grounded_index(max_chars=2400)
+    grounded = ocr_res.format_grounded_index(max_chars=2000)
     if not grounded:
         return ""
     return f"\n## On-Screen OCR Coordinates (px)\n{grounded}\n"
@@ -1370,6 +1643,7 @@ async def run_gui_stage(
     history_lines: list[str] = []
     screen_window_paths: list[tuple[str, Path]] = []
     staged_outputs: list[str] = []
+    required_outputs = _extract_required_output_files(instruction, contract)
 
     steps_taken = 0
     actions_executed = 0
@@ -1378,19 +1652,51 @@ async def run_gui_stage(
     pro_checked_before_commit = False
     consecutive_stuck = 0
     consecutive_waits = 0
+    consecutive_action_errors = 0
+    consecutive_llm_errors = 0
     wait_recovery_count = 0
     last_click_xy: tuple[int, int] | None = None
     last_raw_path: Path | None = None
     last_pixel_diff: float = 1.0
+    recent_action_sigs: list[str] = []
+    recent_raw_paths: list[Path] = []
+    loop_warning_msg = ""
+    tried_output_synthesis = False
     gui_applied = False
     all_done = False
 
     defects_block = ""
     if prior_defects:
         defects_block = (
-            "\nPrior Critic defects to fix carefully:\n- "
+            "\nPrior Critic defects to fix carefully "
+            "(do NOT return all_done=true with 0 actions unless every defect below is already visibly fixed on screen!):\n- "
             + "\n- ".join(str(d) for d in prior_defects)
         )
+
+    x11_tip_block = ""
+    if probe.surface == SurfaceMode.GUI_X11:
+        x11_tip_block = (
+            "X11/Tkinter TIP: `ctrl+a` moves cursor to start (does NOT select all) in Tkinter fields. "
+            'Always use `{"type": "clear_field", "x": ..., "y": ..., "text": "..."}` to replace text.\n'
+        )
+
+    async def _try_stage_payload_outputs(payload_obj: dict[str, Any]) -> None:
+        agent_outputs = payload_obj.get("agent_outputs")
+        if isinstance(agent_outputs, dict) and agent_outputs:
+            decisions_payload["agent_outputs"] = {
+                **(decisions_payload.get("agent_outputs") or {}),
+                **agent_outputs,
+            }
+            try:
+                new_staged = await _stage_agent_outputs(environment, work_dir, agent_outputs)
+                for rel in new_staged:
+                    if rel not in staged_outputs:
+                        staged_outputs.append(rel)
+            except Exception as exc:
+                errors.append(f"Staging agent_outputs failed: {exc}")
+
+    def _missing_required_outputs() -> list[str]:
+        return [rel for rel in required_outputs if rel not in staged_outputs]
 
     for step_idx in range(1, MAX_STEPS + 1):
         rem = gateway.seconds_remaining()
@@ -1410,15 +1716,31 @@ async def run_gui_stage(
                 errors.append(f"Screenshot failed at step {step_idx}: {exc}")
                 break
 
+        if not recent_raw_paths or recent_raw_paths[-1] != before_path:
+            recent_raw_paths.append(before_path)
+            if len(recent_raw_paths) > 4:
+                recent_raw_paths = recent_raw_paths[-4:]
+
         grid_path = steps_dir / f"step_{step_idx:02d}_grid.png"
         draw_coordinate_grid(before_path, grid_path, last_click_xy=last_click_xy)
 
-        ocr_grounding_block = await _maybe_ocr_screenshot(
-            before_path,
-            step_idx=step_idx,
-            pixel_diff=last_pixel_diff,
-            stuck_count=consecutive_stuck,
+        # Case A: Automatic stuck escalation (2 consecutive non-wait stuck/looping turns)
+        auto_stuck_esc = (
+            consecutive_stuck >= STUCK_TRIGGER_COUNT
+            and escalation_count < MAX_STUCK_ESCALATIONS
         )
+
+        # Run local OCR ONLY on stuck escalations (bounded timeout) so routine steps stay fast.
+        ocr_grounding_block = ""
+        if auto_stuck_esc:
+            ocr_grounding_block = await _maybe_ocr_screenshot(
+                before_path,
+                step_idx=step_idx,
+                pixel_diff=last_pixel_diff,
+                stuck_count=consecutive_stuck,
+                is_stuck_escalation=True,
+                seconds_remaining=rem,
+            )
 
         urgency_block = ""
         if rem < URGENCY_REMAINING_SECONDS and not gui_applied:
@@ -1438,12 +1760,32 @@ async def run_gui_stage(
                 "or go back and re-open the link/PDF.\n"
             )
 
+        loop_block = ""
+        if loop_warning_msg:
+            loop_block = f"\nLOOP / OSCILLATION WARNING: {loop_warning_msg}\n"
+
+        missing_now = _missing_required_outputs()
+        required_outputs_block = ""
+        if required_outputs:
+            required_outputs_block = (
+                f"Required /app/output/ files: {required_outputs} | Already staged: {staged_outputs}"
+                + (
+                    f" | STILL MISSING: {missing_now} (emit in `agent_outputs` before `all_done=true`!)"
+                    if missing_now
+                    else " (all required files staged)"
+                )
+                + "\n"
+            )
+
         base_context = (
             f"Step {step_idx}/{MAX_STEPS} | Surface: {probe.surface.value} "
             f"| Screen: {driver.width}x{driver.height} | Remaining: {rem:.0f}s\n"
             f"Last click crosshair: {last_click_xy} | Saved/applied yet: {gui_applied}\n"
+            f"{x11_tip_block}"
+            f"{required_outputs_block}"
             f"{urgency_block}"
             f"{wait_recovery_block}"
+            f"{loop_block}"
             f"TASK INSTRUCTION:\n{instruction}\n\n"
             f"Scope filter: {contract.scope_filter}\n"
             f"Mutation policy: {contract.mutation_policy}\n"
@@ -1451,12 +1793,6 @@ async def run_gui_stage(
             f"Working notes:\n{_format_notes(notes)}\n"
             f"{ocr_grounding_block}"
             f"{defects_block}"
-        )
-
-        # Case A: Automatic stuck escalation (2 consecutive non-wait turns with diff < 0.002)
-        auto_stuck_esc = (
-            consecutive_stuck >= STUCK_TRIGGER_COUNT
-            and escalation_count < MAX_STUCK_ESCALATIONS
         )
 
         active_payload: dict[str, Any]
@@ -1475,13 +1811,13 @@ async def run_gui_stage(
 
             esc_context = (
                 f"STUCK ESCALATION ({escalation_count}/{MAX_STUCK_ESCALATIONS}): "
-                f"{STUCK_TRIGGER_COUNT} consecutive non-wait turns produced "
-                f"pixel_diff_ratio < {STUCK_DIFF_THRESHOLD}.\n"
+                f"{STUCK_TRIGGER_COUNT} consecutive non-wait turns produced no real progress "
+                f"(static screen, loop/oscillation, or repeated action error).\n"
                 f"Last click coordinate: {last_click_xy}.\n"
                 f"Image 1 is the full gridded screen ({driver.width}x{driver.height}) with red crosshair.\n"
                 f"Image 2 is a 2x zoomed crop of ORIGINAL box {box}. "
-                'Return corrected ORIGINAL screen integer "x","y" coordinates and keep '
-                "`observation`/`next_plan`/`note` under 80 words.\n\n"
+                'Return corrected ORIGINAL screen integer "x","y" coordinates (or `clear_field` / '
+                "different control) and keep `observation`/`next_plan`/`note` under 80 words.\n\n"
                 + base_context
                 + f"\nDECISION CONTRACT:\n{json.dumps(contract.to_dict(), ensure_ascii=False)}\n"
                 + f"CASE DOSSIER:\n{json.dumps(dossier.to_dict(), ensure_ascii=False)}\n"
@@ -1504,8 +1840,18 @@ async def run_gui_stage(
                     max_tokens=8192,
                     temperature=0.0,
                 )
+                consecutive_llm_errors = 0
+            except AssertionError:
+                raise
             except Exception as exc:
                 errors.append(f"PRO stuck escalation error at step {step_idx}: {exc}")
+                consecutive_llm_errors += 1
+                if (
+                    consecutive_llm_errors <= MAX_CONSECUTIVE_LLM_ERRORS
+                    and gateway.seconds_remaining() >= MIN_REMAINING_SECONDS + 15.0
+                ):
+                    history_lines.append(f"Step {step_idx}: [PRO_ESC_ERR] {str(exc)[:120]}")
+                    continue
                 break
         else:
             screen_window_paths.append(
@@ -1526,12 +1872,22 @@ async def run_gui_stage(
                     messages,
                     stage="gui_step",
                     thinking=False,
-                    max_tokens=2048,
+                    max_tokens=SWIFT_MAX_TOKENS,
                     temperature=0.1,
                     timeout_override=SWIFT_TIMEOUT_SECONDS,
                 )
+                consecutive_llm_errors = 0
+            except AssertionError:
+                raise
             except Exception as exc:
                 errors.append(f"SWIFT step LLM error at step {step_idx}: {exc}")
+                consecutive_llm_errors += 1
+                if (
+                    consecutive_llm_errors <= MAX_CONSECUTIVE_LLM_ERRORS
+                    and gateway.seconds_remaining() >= MIN_REMAINING_SECONDS + 15.0
+                ):
+                    history_lines.append(f"Step {step_idx}: [SWIFT_ERR] {str(exc)[:120]}")
+                    continue
                 break
 
             if not isinstance(swift_payload, dict):
@@ -1586,7 +1942,7 @@ async def run_gui_stage(
                         max_tokens=8192,
                         temperature=0.0,
                     )
-                    if isinstance(pro_payload, dict):
+                    if isinstance(pro_payload, dict) and pro_payload:
                         active_payload = pro_payload
                         if needs_commit_check:
                             pro_checked_before_commit = True
@@ -1597,6 +1953,8 @@ async def run_gui_stage(
                         active_payload = swift_payload
                         if needs_commit_check:
                             batch_approved = False
+                except AssertionError:
+                    raise
                 except Exception as exc:
                     errors.append(f"PRO checkpoint error at step {step_idx}: {exc}")
                     active_payload = swift_payload
@@ -1625,16 +1983,8 @@ async def run_gui_stage(
             elif active_payload.get("observation"):
                 notes["last_pro_check"] = str(active_payload["observation"])[:600]
 
-            agent_outputs = active_payload.get("agent_outputs")
-            if isinstance(agent_outputs, dict) and agent_outputs:
-                decisions_payload["agent_outputs"] = agent_outputs
-                try:
-                    new_staged = await _stage_agent_outputs(environment, work_dir, agent_outputs)
-                    for rel in new_staged:
-                        if rel not in staged_outputs:
-                            staged_outputs.append(rel)
-                except Exception as exc:
-                    errors.append(f"Staging agent_outputs failed: {exc}")
+        # Stage agent_outputs from BOTH v-swift and v-pro turns!
+        await _try_stage_payload_outputs(active_payload)
 
         _persist_state_files(notes_path, harvest_path, decisions_path, notes, decisions_payload)
 
@@ -1687,7 +2037,10 @@ async def run_gui_stage(
 
         steps_taken += 1
         batch_results: list[str] = []
+        norm_batch_executed: list[dict[str, Any]] = []
         had_non_wait = False
+        had_action_error = False
+        had_negative_scroll = False
         saw_done = False
 
         for raw_action in raw_batch:
@@ -1696,6 +2049,7 @@ async def run_gui_stage(
             except Exception as exc:
                 errors.append(f"Invalid action at step {step_idx}: {exc}")
                 batch_results.append(f"invalid_action({exc})")
+                had_action_error = True
                 break
 
             if norm_action["type"] == "done":
@@ -1708,22 +2062,25 @@ async def run_gui_stage(
             except Exception as exc:
                 errors.append(f"Action raised at step {step_idx}: {exc}")
                 batch_results.append(f"error({exc})")
+                had_action_error = True
                 break
             actions_executed += 1
+            norm_batch_executed.append(norm_action)
             xy = _extract_xy(norm_action)
             if xy is not None:
                 last_click_xy = xy
             if norm_action["type"] != "wait":
                 had_non_wait = True
+            if norm_action["type"] == "scroll" and int(norm_action.get("dy", 0)) < 0:
+                had_negative_scroll = True
 
             batch_results.append(f"{json.dumps(norm_action, ensure_ascii=False)} -> {act_res}")
             if act_res.startswith("error("):
                 errors.append(f"Action failed at step {step_idx}: {act_res}")
+                had_action_error = True
                 break
 
-        if active_payload.get("applied_mutation") and not any(
-            r.startswith("error(") or r.startswith("invalid_action(") for r in batch_results
-        ):
+        if active_payload.get("applied_mutation") and not had_action_error:
             gui_applied = True
 
         if saw_done:
@@ -1741,14 +2098,33 @@ async def run_gui_stage(
         if had_non_wait and not triggered_wait_recovery:
             consecutive_waits = 0
 
+        if had_action_error:
+            consecutive_action_errors += 1
+        else:
+            consecutive_action_errors = 0
+
+        batch_sig = _canonical_batch_signature(norm_batch_executed)
+        if had_non_wait and not triggered_wait_recovery and batch_sig:
+            recent_action_sigs.append(batch_sig)
+            if len(recent_action_sigs) > 8:
+                recent_action_sigs = recent_action_sigs[-8:]
+
         # ALWAYS capture a fresh screenshot after EVERY turn (including wait-only turns)
         # so subsequent steps never re-send a stale frozen screenshot.
         after_path = steps_dir / f"step_{step_idx:02d}_after.png"
         try:
             await driver.screenshot(after_path)
             diff = pixel_diff_ratio(before_path, after_path)
+            diff_vs_2_ago = (
+                pixel_diff_ratio(recent_raw_paths[-2], after_path)
+                if len(recent_raw_paths) >= 2 and recent_raw_paths[-2].exists()
+                else 1.0
+            )
             last_pixel_diff = diff
             last_raw_path = after_path
+            loop_warning_msg = ""
+            extra_hint = ""
+
             if diff >= STUCK_DIFF_THRESHOLD:
                 consecutive_waits = 0
                 consecutive_stuck = 0
@@ -1763,13 +2139,59 @@ async def run_gui_stage(
                     consecutive_stuck = 0
                 else:
                     consecutive_stuck += 1
+                if had_negative_scroll:
+                    extra_hint = " (hint: negative dy scrolls UP; use POSITIVE dy e.g. +6 to scroll DOWN)"
             else:
                 consecutive_waits += 1
+
+            # Detect visual+action loops / ABAB oscillations / repeated action errors
+            # that bypass the static 1-step pixel_diff_ratio < 0.002 check.
+            if had_non_wait and not triggered_wait_recovery and not auto_stuck_esc:
+                is_abab = (
+                    len(recent_action_sigs) >= 4
+                    and recent_action_sigs[-1] == recent_action_sigs[-3]
+                    and recent_action_sigs[-2] == recent_action_sigs[-4]
+                    and diff_vs_2_ago < LOOP_VISUAL_DIFF_THRESHOLD
+                )
+                is_same_repeat = (
+                    len(recent_action_sigs) >= 2
+                    and recent_action_sigs[-1] == recent_action_sigs[-2]
+                    and (diff < LOOP_VISUAL_DIFF_THRESHOLD or diff_vs_2_ago < LOOP_VISUAL_DIFF_THRESHOLD)
+                )
+                if is_abab:
+                    consecutive_stuck = max(consecutive_stuck, STUCK_TRIGGER_COUNT)
+                    loop_warning_msg = (
+                        f"ABAB oscillation detected (screen returned to 2-steps-ago state, "
+                        f"diff_2={diff_vs_2_ago:.4f}) repeating {recent_action_sigs[-2][:120]} <-> "
+                        f"{recent_action_sigs[-1][:120]}. STOP repeating these actions! "
+                        "Use a DIFFERENT coordinate/option/control (for dropdowns click the option row "
+                        "directly; for X11 inputs use `clear_field`)."
+                    )
+                    extra_hint += " [ABAB_LOOP]"
+                elif is_same_repeat:
+                    if diff >= STUCK_DIFF_THRESHOLD:
+                        # Count repeated identical low-progress/toggling turns toward stuck trigger
+                        consecutive_stuck = max(consecutive_stuck + 1, STUCK_TRIGGER_COUNT)
+                    loop_warning_msg = (
+                        f"Identical action repeated without lasting progress: {recent_action_sigs[-1][:160]} "
+                        f"(diff={diff:.4f}, diff_2={diff_vs_2_ago:.4f}). "
+                        "STOP repeating the same click/key! Choose a DIFFERENT target, `clear_field`, "
+                        "`Escape`, or scroll direction."
+                    )
+                    extra_hint += " [REPEAT_LOOP]"
+                elif consecutive_action_errors >= 2:
+                    consecutive_stuck = max(consecutive_stuck, STUCK_TRIGGER_COUNT)
+                    loop_warning_msg = (
+                        f"Action returned error {consecutive_action_errors} turns in a row. "
+                        "STOP repeating failing `key`/`scroll` calls; use `click`, `type`, `clear_field`, "
+                        "or bounded `scroll` (|dy| <= 10)."
+                    )
+                    extra_hint += " [REPEATED_ERR]"
 
             wait_tag = "wait, " if not had_non_wait else ""
             history_lines.append(
                 f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] "
-                f"({wait_tag}diff={diff:.4f}, stuck={consecutive_stuck}, waits={consecutive_waits})"
+                f"({wait_tag}diff={diff:.4f}, stuck={consecutive_stuck}, waits={consecutive_waits}){extra_hint}"
             )
         except Exception as exc:
             errors.append(f"Post-action screenshot failed at step {step_idx}: {exc}")
@@ -1780,6 +2202,52 @@ async def run_gui_stage(
                 f"(after_capture_err, waits={consecutive_waits})"
             )
             last_raw_path = None
+
+    # Output finalization gate: if required /app/output/... files were NOT yet staged
+    # despite making GUI progress, run one fast text-only synthesis call so atomic_commit
+    # never loses the report file.
+    missing_after_loop = _missing_required_outputs()
+    has_gathered_progress = bool(
+        gui_applied
+        or all_done
+        or notes.get("completed_items")
+        or notes.get("items")
+        or decisions_payload.get("decisions")
+    )
+    if (
+        missing_after_loop
+        and not tried_output_synthesis
+        and (steps_taken > 0 or all_done)
+        and has_gathered_progress
+        and gateway.seconds_remaining() >= 20.0
+    ):
+        tried_output_synthesis = True
+        synth_user = (
+            f"TASK INSTRUCTION:\n{instruction}\n\n"
+            f"Missing required /app/output/ files: {missing_after_loop}\n"
+            f"DecisionContract output_specs: {json.dumps(contract.output_specs, ensure_ascii=False)}\n"
+            f"Working notes:\n{_format_notes(notes)}\n"
+            f"Decisions:\n{json.dumps(decisions_payload.get('decisions') or [], ensure_ascii=False)}\n"
+            f"Recent history:\n" + "\n".join(history_lines[-MAX_HISTORY_LINES:])
+        )
+        synth_messages = [
+            {"role": "system", "content": _OUTPUT_FINALIZE_SYSTEM_PROMPT},
+            {"role": "user", "content": synth_user},
+        ]
+        try:
+            synth_payload, _ = await gateway.complete_json(
+                ModelTier.SWIFT,
+                synth_messages,
+                stage="gui_output_finalize",
+                thinking=False,
+                max_tokens=2048,
+                temperature=0.0,
+                timeout_override=25.0,
+            )
+            if isinstance(synth_payload, dict):
+                await _try_stage_payload_outputs(synth_payload)
+        except Exception as exc:
+            errors.append(f"Output finalization synthesis error: {exc}")
 
     _persist_state_files(notes_path, harvest_path, decisions_path, notes, decisions_payload)
 
@@ -1794,7 +2262,7 @@ async def run_gui_stage(
             confirm_path.write_bytes(last_raw_path.read_bytes())
             confirm_ok = True
 
-    if all_done and actions_executed > 0 and not gui_applied:
+    if actions_executed > 0 and not gui_applied and (all_done or bool(notes.get("completed_items"))):
         gui_applied = True
 
     decisions_count = len(decisions_payload.get("decisions") or [])

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -9,13 +10,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 from harbor.environments.base import ExecResult
 from PIL import Image, ImageDraw
 
 from st_osv.gui_executor import (
     ALLOWED_GUI_HTTP_PATHS,
+    GUI_HTTP_MAX_SCROLL_DELTA,
     GUI_HTTP_TOKEN_PATH,
+    OCR_MIN_REMAINING_SECONDS,
     PRO_IMAGE_MAX_DIM,
     SWIFT_IMAGE_MAX_DIM,
     SWIFT_PREV_IMAGE_MAX_DIM,
@@ -23,6 +27,8 @@ from st_osv.gui_executor import (
     ScreenDriver,
     _PRO_CHECKPOINT_SYSTEM_PROMPT,
     _REACT_SYSTEM_PROMPT,
+    _extract_required_output_files,
+    _maybe_ocr_screenshot,
     crop_zoom,
     draw_coordinate_grid,
     enforce_image_window,
@@ -1111,6 +1117,442 @@ class TestRunGuiStageV2(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(p_sizes), 2)
             self.assertEqual(max(p_sizes[0]), PRO_IMAGE_MAX_DIM)
             self.assertEqual(max(p_sizes[1]), PRO_IMAGE_MAX_DIM)
+
+
+class TestGuiB0009Fixes(unittest.IsolatedAsyncioTestCase):
+    async def test_ocr_skipped_on_routine_steps_and_bounded_on_stuck_escalation(self) -> None:
+        """OCR must NOT run on routine steps, must time out cleanly, and must not stack threads."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = _make_png(Path(tmp) / "screen.png", size=(640, 480))
+            mock_ocr = AsyncMock(return_value=None)
+            with patch("st_osv.gui_executor.ocr_image_async", mock_ocr):
+                # Routine step 1 / high pixel_diff / stuck=1 should NOT invoke OCR at all
+                self.assertEqual(
+                    await _maybe_ocr_screenshot(
+                        img, step_idx=1, pixel_diff=0.8, stuck_count=0, is_stuck_escalation=False
+                    ),
+                    "",
+                )
+                self.assertEqual(
+                    await _maybe_ocr_screenshot(
+                        img, step_idx=2, pixel_diff=0.5, stuck_count=1, is_stuck_escalation=False
+                    ),
+                    "",
+                )
+                # Low remaining time must also skip OCR even on stuck escalation
+                self.assertEqual(
+                    await _maybe_ocr_screenshot(
+                        img,
+                        step_idx=3,
+                        pixel_diff=0.0,
+                        stuck_count=2,
+                        is_stuck_escalation=True,
+                        seconds_remaining=OCR_MIN_REMAINING_SECONDS - 10.0,
+                    ),
+                    "",
+                )
+                self.assertEqual(mock_ocr.await_count, 0)
+
+            # Simulate lock-contended hanging OCR: must return "" quickly and NOT stack a 2nd call
+            release_evt = asyncio.Event()
+            call_count = 0
+
+            async def _hanging_ocr(*_args: Any, **_kwargs: Any) -> Any:
+                nonlocal call_count
+                call_count += 1
+                await release_evt.wait()
+                return None
+
+            with patch("st_osv.gui_executor.ocr_image_async", side_effect=_hanging_ocr):
+                out1 = await _maybe_ocr_screenshot(
+                    img,
+                    step_idx=4,
+                    pixel_diff=0.0,
+                    stuck_count=2,
+                    is_stuck_escalation=True,
+                    seconds_remaining=400.0,
+                    timeout_s=0.1,
+                )
+                self.assertEqual(out1, "")
+                # Second call while first is still blocked on lock must skip immediately (no stacking)
+                out2 = await _maybe_ocr_screenshot(
+                    img,
+                    step_idx=5,
+                    pixel_diff=0.0,
+                    stuck_count=2,
+                    is_stuck_escalation=True,
+                    seconds_remaining=390.0,
+                    timeout_s=0.1,
+                )
+                self.assertEqual(out2, "")
+                self.assertEqual(call_count, 1)
+                release_evt.set()
+                await asyncio.sleep(0.02)
+
+    async def test_run_gui_stage_never_calls_ocr_on_normal_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480), color=(240, 240, 240))
+            s2 = _make_png(tmp_path / "s2.png", size=(640, 480), color=(20, 120, 220))
+            env = FakeEnvironment([s1, s2, s2])
+            script = [
+                {"observation": "step 1", "actions": [{"type": "click", "x": 100, "y": 100}], "all_done": False},
+                {"observation": "done", "applied_mutation": True, "actions": [{"type": "done"}], "all_done": True},
+            ]
+            gw = FakeGateway(script)
+            mock_ocr = AsyncMock(return_value=None)
+            with patch("st_osv.gui_executor.ocr_image_async", mock_ocr):
+                res = await run_gui_stage(
+                    env,
+                    "Read report",
+                    _make_probe(SurfaceMode.GUI_X11),
+                    _make_dossier(),
+                    _make_contract(),
+                    gw,
+                    tmp_path / "work",
+                )
+            self.assertTrue(res.success)
+            self.assertEqual(mock_ocr.await_count, 0)
+            self.assertIn("X11/Tkinter TIP", _user_text(gw.calls[0]["messages"]))
+
+    async def test_triple_click_and_clear_field_x11_and_http(self) -> None:
+        # X11 triple_click + clear_field (with Vietnamese replacement text)
+        env_x11 = FakeEnvironment([])
+        drv_x11 = ScreenDriver(env_x11, SurfaceMode.GUI_X11, display=":99")
+        self.assertEqual(
+            drv_x11.normalize_action({"type": "tripleclick", "coordinate": [1050, 663]}),
+            {"type": "triple_click", "x": 1050, "y": 663, "button": "left"},
+        )
+        self.assertIn(
+            "click --repeat 3 --delay 60 1",
+            drv_x11.build_xdotool_command({"type": "triple_click", "x": 1050, "y": 663}),
+        )
+        cf_cmd = drv_x11.build_xdotool_command(
+            {"type": "clear_field", "x": 1050, "y": 663, "text": "Đà Nẵng"}
+        )
+        self.assertIn("click --repeat 3 --delay 60 1", cf_cmd)
+        self.assertIn("shift+End", cf_cmd)
+        self.assertIn("ctrl+slash", cf_cmd)
+
+        res_x11 = await drv_x11.act({"type": "clear_field", "x": 1050, "y": 663, "text": "Đà Nẵng"})
+        self.assertIn("x11_ok clear_field+x11_ok type", res_x11)
+        self.assertTrue(any("xdotool type" in c and "Đà Nẵng" in c for c in env_x11.commands))
+
+        # GUI_HTTP triple_click + clear_field (strictly via /v1/action)
+        env_http = FakeEnvironment([])
+        drv_http = ScreenDriver(env_http, SurfaceMode.GUI_HTTP, gui_url="http://gui.local:8000")
+        res_tc = await drv_http.act({"type": "triple_click", "x": 500, "y": 300})
+        self.assertIn("http_ok triple_click", res_tc)
+        self.assertTrue(any('"double_click"' in c for c in env_http.commands))
+        res_cf = await drv_http.act({"type": "clear_field", "x": 500, "y": 300, "text": "43.41"})
+        self.assertIn("http_ok clear_field+type", res_cf)
+        self.assertTrue(any('"text": "43.41"' in c for c in env_http.commands))
+        for cmd in env_http.commands:
+            self.assertIn("/v1/action", cmd)
+
+    async def test_gui_http_scroll_clamping_and_key_schema_fallback_caching(self) -> None:
+        env = FakeEnvironment([])
+        drv = ScreenDriver(env, SurfaceMode.GUI_HTTP, gui_url="http://gui.local:8000")
+        cmd_pos = drv.build_http_action_command({"type": "scroll", "x": 640, "y": 360, "dy": 20})
+        cmd_neg = drv.build_http_action_command({"type": "scroll", "x": 640, "y": 360, "dy": -15})
+        self.assertIn(f'"dy": {GUI_HTTP_MAX_SCROLL_DELTA}', cmd_pos)
+        self.assertIn(f'"dy": {-GUI_HTTP_MAX_SCROLL_DELTA}', cmd_neg)
+
+        # Simulate GUI_HTTP server rejecting {"key": ...} with HTTP 400 and accepting {"keys": [...]}
+        class KeysListOnlyEnv(FakeEnvironment):
+            async def exec(
+                self,
+                command: str,
+                cwd: str | None = None,
+                env: dict[str, str] | None = None,
+                timeout_sec: int | None = None,
+                user: str | int | None = None,
+            ) -> ExecResult:
+                self.commands.append(command)
+                if '"keys": [' in command:
+                    return ExecResult(stdout='{"ok": true}', stderr="", return_code=0)
+                return ExecResult(stdout="", stderr="HTTP 400", return_code=22)
+
+        env_k = KeysListOnlyEnv([])
+        drv_k = ScreenDriver(env_k, SurfaceMode.GUI_HTTP, gui_url="http://gui.local:8000")
+        r1 = await drv_k.act({"type": "key", "key": "Enter"})
+        self.assertIn("http_ok key", r1)
+        self.assertEqual(drv_k._http_key_mode, "keys_list")
+        cmds_before = len(env_k.commands)
+        # Second key call must immediately hit cached keys_list mode in 1 exec call!
+        r2 = await drv_k.act({"type": "key", "key": "End"})
+        self.assertIn("http_ok key", r2)
+        self.assertEqual(len(env_k.commands) - cmds_before, 1)
+        self.assertIn('"keys": ["End"]', env_k.commands[-1])
+
+    async def test_abab_oscillation_triggers_pro_stuck_even_when_diff_exceeds_0002(self) -> None:
+        """Regression for d6.han-muc-cong-no.s0100: dropdown open/close ABAB loop (diff~0.005)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            closed = _make_png(tmp_path / "closed.png", size=(640, 480), color=(240, 240, 240))
+            # Draw small dropdown menu so diff vs closed is ~0.006 (> 0.002, < 0.015)
+            opened = _make_png(
+                tmp_path / "opened.png",
+                size=(640, 480),
+                color=(240, 240, 240),
+                rect=(300, 280, 420, 340),
+                rect_color=(200, 200, 200),
+            )
+            diff_val = pixel_diff_ratio(closed, opened)
+            self.assertGreater(diff_val, 0.002)
+            self.assertLess(diff_val, 0.015)
+
+            # Sequence of screenshots:
+            # step1 before=closed, step1 after=opened (A)
+            # step2 after=closed (B) -> diff_vs_2_ago == 0
+            # step3 after=opened (A) -> diff_vs_2_ago == 0
+            # step4 after=closed (B) -> ABAB detected! -> step5 escalates to gui_pro_stuck!
+            env = FakeEnvironment([closed, opened, closed, opened, closed, closed])
+            script = [
+                {"observation": "open dd", "actions": [{"type": "click", "x": 363, "y": 278}], "all_done": False},
+                {"observation": "close dd", "actions": [{"type": "click", "x": 363, "y": 460}], "all_done": False},
+                {"observation": "open dd 2", "actions": [{"type": "click", "x": 363, "y": 278}], "all_done": False},
+                {"observation": "close dd 2", "actions": [{"type": "click", "x": 363, "y": 460}], "all_done": False},
+                {
+                    "observation": "PRO broke ABAB oscillation",
+                    "next_plan": "Done",
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                },
+            ]
+            gw = FakeGateway(script)
+            res = await run_gui_stage(
+                env,
+                "Filter pending orders",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(res.success)
+            self.assertEqual(gw.calls[4]["stage"], "gui_pro_stuck")
+            self.assertIn("LOOP / OSCILLATION WARNING", _user_text(gw.calls[4]["messages"]))
+            self.assertIn("ABAB_LOOP", _user_text(gw.calls[4]["messages"]))
+
+    async def test_required_output_extraction_and_swift_output_finalization_gate(self) -> None:
+        # Must ignore "không cần ghi file nào vào `/app/output/`" and "N/A" sentinels
+        no_file_contract = _make_contract()
+        no_file_contract.output_specs = [
+            {"path": "N/A — GUI form submission only", "format": "other"}
+        ]
+        self.assertEqual(
+            _extract_required_output_files(
+                "Điền form rồi bấm Lưu đáp án; không cần ghi file nào vào `/app/output/`.",
+                no_file_contract,
+            ),
+            [],
+        )
+
+        # Must extract real /app/output/answer.json
+        req_contract = _make_contract()
+        req_contract.output_specs = [{"path": "/app/output/answer.json", "format": "json"}]
+        self.assertEqual(
+            _extract_required_output_files(
+                "Cuối cùng, ghi báo cáo vào `/app/output/answer.json`.",
+                req_contract,
+            ),
+            ["answer.json"],
+        )
+
+        # Test 1: v-swift directly emitting agent_outputs stages answer.json without needing PRO
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480))
+            env1 = FakeEnvironment([s1])
+            script1 = [
+                {
+                    "observation": "All approved and report ready",
+                    "agent_outputs": {"/app/output/answer.json": {"da_duyet": ["PC-1"], "tu_choi": {}}},
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                }
+            ]
+            gw1 = FakeGateway(script1)
+            res1 = await run_gui_stage(
+                env1,
+                "Duyệt phiếu rồi ghi vào /app/output/answer.json",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                req_contract,
+                gw1,
+                tmp_path / "w1",
+            )
+            self.assertTrue(res1.success)
+            self.assertEqual(res1.artifacts_notes["staged_outputs"], ["answer.json"])
+            self.assertEqual(len(gw1.calls), 1)
+
+        # Test 2: v-swift finishes without agent_outputs -> output finalization gate synthesizes answer.json!
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480))
+            s2 = _make_png(tmp_path / "s2.png", size=(640, 480), color=(20, 150, 80))
+            env2 = FakeEnvironment([s1, s2, s2])
+            script2 = [
+                {
+                    "observation": "Approved PC-1",
+                    "notes_update": {"completed_items": ["PC-1"]},
+                    "applied_mutation": True,
+                    "actions": [{"type": "click", "x": 200, "y": 200}],
+                    "all_done": False,
+                },
+                {
+                    "observation": "All done on GUI",
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                },
+                # Finalization gate call (gui_output_finalize)
+                {
+                    "observation": "Synthesized answer.json",
+                    "agent_outputs": {"/app/output/answer.json": {"da_duyet": ["PC-1"], "tu_choi": {}}},
+                },
+            ]
+            gw2 = FakeGateway(script2)
+            res2 = await run_gui_stage(
+                env2,
+                "Duyệt phiếu rồi ghi vào /app/output/answer.json",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                req_contract,
+                gw2,
+                tmp_path / "w2",
+            )
+            self.assertTrue(res2.success)
+            self.assertEqual(res2.artifacts_notes["staged_outputs"], ["answer.json"])
+            self.assertEqual(gw2.calls[-1]["stage"], "gui_output_finalize")
+            self.assertEqual(gw2.calls[-1]["total_images"], 0)
+
+    async def test_transient_swift_llm_error_recovers_instead_of_aborting_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480))
+            env = FakeEnvironment([s1])
+
+            class FlakyGateway(FakeGateway):
+                def __init__(self, script: list[dict[str, Any]]) -> None:
+                    super().__init__(script)
+                    self.failed_once = False
+
+                async def complete_json(self, *args: Any, **kwargs: Any) -> tuple[dict[str, Any], LLMResponse]:
+                    if not self.failed_once:
+                        self.failed_once = True
+                        raise TimeoutError("transient timeout on step 1")
+                    return await super().complete_json(*args, **kwargs)
+
+            gw = FlakyGateway(
+                [
+                    {
+                        "observation": "Recovered on step 2",
+                        "applied_mutation": True,
+                        "actions": [{"type": "done"}],
+                        "all_done": True,
+                    }
+                ]
+            )
+            res = await run_gui_stage(
+                env,
+                "Recover from transient timeout",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(res.success)
+            self.assertTrue(res.gui_applied)
+            self.assertEqual(len(gw.calls), 1)
+            self.assertTrue(any("transient timeout on step 1" in e for e in res.errors))
+
+    async def test_same_click_toggle_repeat_and_negative_scroll_hint(self) -> None:
+        """Regression for d2.duyet-chi-quy.s0101 (dropdown toggle loop) & negative dy scroll confusion."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            closed = _make_png(tmp_path / "c.png", size=(640, 480), color=(240, 240, 240))
+            opened = _make_png(
+                tmp_path / "o.png",
+                size=(640, 480),
+                color=(240, 240, 240),
+                rect=(300, 280, 420, 340),
+                rect_color=(200, 200, 200),
+            )
+            # step 1: negative scroll on unchanged screen -> hint appears in step 2 prompt
+            # step 2: click(1085,145) -> opened
+            # step 3: click(1085,145) -> closed (diff_vs_2_ago==0 + identical sig -> REPEAT_LOOP -> step 4 PRO stuck!)
+            env = FakeEnvironment([closed, closed, opened, closed, closed])
+            script = [
+                {"observation": "scroll down?", "actions": [{"type": "scroll", "x": 320, "y": 240, "dy": -5}], "all_done": False},
+                {"observation": "open dd", "actions": [{"type": "click", "x": 500, "y": 145}], "all_done": False},
+                {"observation": "click dd again", "actions": [{"type": "click", "x": 500, "y": 145}], "all_done": False},
+                {
+                    "observation": "PRO fixed dropdown",
+                    "next_plan": "Done",
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                },
+            ]
+            gw = FakeGateway(script)
+            res = await run_gui_stage(
+                env,
+                "Select reason code",
+                _make_probe(SurfaceMode.GUI_X11),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(res.success)
+            self.assertIn("negative dy scrolls UP", _user_text(gw.calls[1]["messages"]))
+            self.assertEqual(gw.calls[3]["stage"], "gui_pro_stuck")
+            self.assertIn("REPEAT_LOOP", _user_text(gw.calls[3]["messages"]))
+
+    async def test_completed_items_marks_gui_applied_on_graceful_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480), color=(240, 240, 240))
+            s2 = _make_png(tmp_path / "s2.png", size=(640, 480), color=(20, 120, 200))
+            env = FakeEnvironment([s1, s2, s2])
+
+            class DroppingTimeGateway(FakeGateway):
+                def __init__(self, script: list[dict[str, Any]]) -> None:
+                    super().__init__(script, remaining=300.0)
+                    self.checks = 0
+
+                def seconds_remaining(self) -> float:
+                    self.checks += 1
+                    # Step 1 has plenty of time, step 2 drops below 75s
+                    return 300.0 if self.checks == 1 else 60.0
+
+            gw = DroppingTimeGateway(
+                [
+                    {
+                        "observation": "Processed item PC-1",
+                        "notes_update": {"completed_items": ["PC-1"]},
+                        "applied_mutation": False,
+                        "actions": [{"type": "click", "x": 150, "y": 150}],
+                        "all_done": False,
+                    }
+                ]
+            )
+            res = await run_gui_stage(
+                env,
+                "Approve items",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(res.gui_applied)
+            self.assertTrue(res.success)
 
 
 if __name__ == "__main__":
