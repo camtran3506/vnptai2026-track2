@@ -528,6 +528,51 @@ class TestLayer1AndCriticFixes(unittest.IsolatedAsyncioTestCase):
             self.assertIn("STAGING ARCHITECTURE", sys_prompt)
             self.assertIn("/tmp/work/candidate_output/", sys_prompt)
 
+            # 3) complete_json returning ({}, resp) (governor graceful fallback) retries at low and recovers
+            gw3 = MagicMock()
+            gw3.seconds_remaining.return_value = 350.0
+            gw3.complete_json = AsyncMock(
+                side_effect=[
+                    ({}, _fake_llm_resp()),
+                    ({"verdict": "PASS", "defects": [], "patch_instructions": ""}, _fake_llm_resp()),
+                ]
+            )
+            v_empty_retry = await verify_candidate(
+                env, "test", _make_probe(SurfaceMode.CLI_FILES), _make_dossier(), contract, ok_exec, gw3, root
+            )
+            self.assertEqual(v_empty_retry.verdict, "PASS")
+            self.assertEqual(gw3.complete_json.call_count, 2)
+            self.assertEqual(gw3.complete_json.call_args_list[0].kwargs["reasoning_effort"], "medium")
+            self.assertEqual(gw3.complete_json.call_args_list[1].kwargs["reasoning_effort"], "low")
+
+            # 4) complete_json returning ({}, resp) on both medium and low falls back cleanly to Layer 1 PASS
+            gw4 = MagicMock()
+            gw4.seconds_remaining.return_value = 350.0
+            gw4.complete_json = AsyncMock(
+                side_effect=[
+                    ({}, _fake_llm_resp()),
+                    ({}, _fake_llm_resp()),
+                ]
+            )
+            v_layer1_fb = await verify_candidate(
+                env, "test", _make_probe(SurfaceMode.CLI_FILES), _make_dossier(), contract, ok_exec, gw4, root
+            )
+            self.assertEqual(v_layer1_fb.verdict, "PASS")
+            self.assertEqual(v_layer1_fb.defects, [])
+            self.assertEqual(gw4.complete_json.call_count, 2)
+
+            # 5) Layer 1 fallback still returns FAIL when deterministic_errors is non-empty
+            (cand / "answer.json").write_text("{bad json", encoding="utf-8")
+            gw5 = MagicMock()
+            gw5.seconds_remaining.return_value = 250.0  # starts at low
+            gw5.complete_json = AsyncMock(return_value=({}, _fake_llm_resp()))
+            v_layer1_fail = await verify_candidate(
+                env, "test", _make_probe(SurfaceMode.CLI_FILES), _make_dossier(), contract, ok_exec, gw5, root
+            )
+            self.assertEqual(v_layer1_fail.verdict, "FAIL")
+            self.assertTrue(v_layer1_fail.deterministic_errors)
+            self.assertEqual(gw5.complete_json.call_count, 1)
+
 
 class TestHelpersBuildFormMutation(unittest.TestCase):
     def test_parse_html_default_body_required_fields_and_build_form_mutation(self) -> None:

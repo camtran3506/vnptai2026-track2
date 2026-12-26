@@ -1821,6 +1821,10 @@ async def verify_candidate(
         if gateway.seconds_remaining() >= _CRITIC_MEDIUM_MIN_REMAINING_S
         else "low"
     )
+
+    def _has_verdict(payload: Any) -> bool:
+        return isinstance(payload, dict) and bool(str(payload.get("verdict") or "").strip())
+
     llm_data: dict[str, Any] | None = None
     try:
         llm_data, _resp = await gateway.complete_json(
@@ -1831,6 +1835,9 @@ async def verify_candidate(
             max_tokens=8192,
         )
     except ValueError:
+        llm_data = None
+
+    if not _has_verdict(llm_data):
         if critic_effort != "low" and gateway.seconds_remaining() >= _LOW_TIME_SKIP_CRITIC_S:
             try:
                 llm_data, _resp = await gateway.complete_json(
@@ -1842,7 +1849,7 @@ async def verify_candidate(
                 )
             except ValueError:
                 llm_data = None
-        if llm_data is None:
+        if not _has_verdict(llm_data):
             passed = len(deterministic_errors) == 0 and exec_result.success
             defects = list(deterministic_errors)
             if not exec_result.success and not defects:
