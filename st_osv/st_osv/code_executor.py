@@ -1,7 +1,16 @@
 """Stage 3A: Interactive Multi-Model Tool-Calling CodeAct Executor (ST-OSV v2).
 
-Orchestrates on `ModelTier.PRO` (`reasoning_effort="low"`, `"medium"` on Critic patch
-rounds when >= 200s remain) with OpenAI tool calling (`parallel_tool_calls=False`):
+Routes routine turns to `ModelTier.FLASH` (`thinking=False`, dynamically overflowing to
+`ModelTier.SWIFT` via `LLMGateway.pick_available_tier`) and reserves `ModelTier.PRO`
+(`reasoning_effort="low"`, `"medium"` on Critic patch rounds when >= 200s remain) for
+high-leverage escalation turns:
+  - Turn 1 of a Critic patch round (`prior_defects` non-empty).
+  - Escalation after `consecutive_errors >= 2` (counter reset after the Pro turn).
+  - Escalation if a fast model hits `finish_reason == "length"` without tool calls or
+    fails `finish()` validation twice in a row.
+
+Uses OpenAI tool calling (`parallel_tool_calls=False`; `tool_choice="required"` on a fast
+turn immediately following plain-text non-tool output):
   - `run_python(code, purpose)`: AST-validated Python 3.12 stdlib execution inside the
     container (`PYTHONPATH=/tmp/work python3 /tmp/work/step_N.py`, timeout <= 90s).
     Blocks direct writes to read-only input dirs and `/app/output/`, and blocks live
@@ -50,9 +59,10 @@ FINAL_SOLUTION_CODE_FILENAME = "final_solution_code.py"
 MAX_TURNS = 16
 MIN_REMAINING_SECONDS = 105.0
 STEP_EXEC_TIMEOUT_SEC = 90
-MAX_TOOL_RESULT_CHARS = 8000
-COMPACTED_TOOL_RESULT_CHARS = 1000
-KEEP_FULL_TOOL_RESULTS = 4
+MAX_TOOL_RESULT_CHARS = 5000
+COMPACTED_TOOL_RESULT_CHARS = 600
+KEEP_FULL_TOOL_RESULTS = 2
+COMPACTED_TOOL_CALL_CODE_CHARS = 300
 
 MAX_EXTRACTED_TEXT_CHARS = 40000
 MAX_INSTRUCTION_CHARS = 12000
@@ -65,6 +75,7 @@ MAX_STDOUT_SUMMARY_CHARS = 3800
 PRO_MAX_TOKENS = 8192
 FLASH_MAX_TOKENS = 8192
 SWIFT_MAX_TOKENS = 2048
+SWIFT_ORCH_MAX_TOKENS = 4096
 
 # Third-party libraries guaranteed absent in vnptaihackathon/track2-env-base.
 FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
@@ -246,8 +257,9 @@ Use the provided tools step-by-step (one tool call per turn):
    **CROSS-PERIOD SECONDARY RECORDS (CRITICAL)**: NEVER write `if parent_id not in target_period_ids: continue` when processing secondary tables (refunds, returns, credit notes, adjustments, amendments, approvals). Always iterate ALL rows in secondary tables and check BOTH the parent record's date AND the secondary record's own creation/approval date against any cutoff / close-day / carry-over / addendum clause in the verbatim policy text. Print a compact cross-period boundary table showing every secondary row where the parent date and secondary date fall in different periods (or past the close-day).
    **CLAUSE SCOPING**: When applying any exclusion rule (e.g., internal accounts, gifts, shipping, test records), double-check WHICH exact questions/metrics the clause governs — never apply a report-specific exclusion globally to other totals.
 5. Write ALL output files strictly under `/tmp/work/candidate_output/`.
-6. For `HTTP_WEB` mutations: inspect exact `<form>` `action`, `method`, and field `name`s via `kit_helpers.parse_html` (preserving EXACT URL case, e.g. `M-302` != `m-302`) and write a JSON array to `/tmp/work/staged_mutations.json`:
-   {"url": "http://...", "method": "POST", "content_type": "application/x-www-form-urlencoded" | "application/json", "body": {...} | "...", "description": "..."}
+6. For `HTTP_WEB` mutations: inspect exact `<form>` `action`, `method`, `enctype`, and ALL form controls (`hidden`, `select` options/selected values, `checkbox`/`radio`, `textarea`, and `submit` button `name`/`value`) via `kit_helpers.parse_html` (preserving EXACT URL case, e.g. `M-302` != `m-302`) and write a JSON array to `/tmp/work/staged_mutations.json`:
+   {"url": "http://...", "method": "POST", "content_type": "application/x-www-form-urlencoded" | "application/json", "body": {...} | "...", "description": "...", "verify_url": "http://...", "verify_contains": ["..."], "verify_not_contains": ["..."]}
+   (`verify_url`, `verify_contains`, and `verify_not_contains` are optional; populate them whenever a post-commit read-back GET page can confirm the mutation actually persisted.)
 7. Call `finish(summary)` only after printing verification counts, inspecting decoded sample rows, including any cross-period boundary rows / secondary-table totals in `summary`, and double-checking every requirement from the instruction.
 
 STRICT CONTAINER & SAFETY RULES:
@@ -570,6 +582,23 @@ def _validate_staged_mutations_payload(payload: Any) -> tuple[bool, list[str], i
             if not isinstance(entry["description"], str):
                 errors.append(f"staged_mutations[{idx}].description must be a string.")
 
+        if "verify_url" in entry and entry["verify_url"] is not None:
+            vurl = entry["verify_url"]
+            if not isinstance(vurl, str) or not vurl.strip():
+                errors.append(f"staged_mutations[{idx}].verify_url must be a non-empty string.")
+
+        for vkey in ("verify_contains", "verify_not_contains"):
+            if vkey in entry and entry[vkey] is not None:
+                vval = entry[vkey]
+                is_valid_str = isinstance(vval, str)
+                is_valid_list = isinstance(vval, list) and all(
+                    isinstance(item, str) for item in vval
+                )
+                if not (is_valid_str or is_valid_list):
+                    errors.append(
+                        f"staged_mutations[{idx}].{vkey} must be a string or list of strings."
+                    )
+
         if "body" not in entry:
             errors.append(f"staged_mutations[{idx}] is missing required field 'body'.")
         else:
@@ -888,15 +917,71 @@ async def _restore_best_candidate(environment: BaseEnvironment, timeout_sec: int
 
 
 def _compact_tool_history(messages: list[dict[str, Any]]) -> None:
-    """Keep the last KEEP_FULL_TOOL_RESULTS tool outputs full; compact older ones <= 1000 chars."""
+    """Keep the last KEEP_FULL_TOOL_RESULTS tool outputs & tool_calls full; compact older ones.
+
+    Compacts old `tool` contents to <= COMPACTED_TOOL_RESULT_CHARS and compacts bulky
+    `run_python` `code` arguments in old assistant `tool_calls` beyond the last
+    KEEP_FULL_TOOL_RESULTS assistant tool-calling turns while preserving valid OpenAI
+    `tool_calls` JSON and exact `tool_call_id` matching.
+    """
     tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    if len(tool_indices) <= KEEP_FULL_TOOL_RESULTS:
-        return
-    older_indices = tool_indices[:-KEEP_FULL_TOOL_RESULTS]
-    for idx in older_indices:
-        content = messages[idx].get("content")
-        if isinstance(content, str) and len(content) > COMPACTED_TOOL_RESULT_CHARS:
-            messages[idx]["content"] = _head_tail(content, COMPACTED_TOOL_RESULT_CHARS)
+    if len(tool_indices) > KEEP_FULL_TOOL_RESULTS:
+        older_indices = tool_indices[:-KEEP_FULL_TOOL_RESULTS]
+        for idx in older_indices:
+            content = messages[idx].get("content")
+            if isinstance(content, str) and len(content) > COMPACTED_TOOL_RESULT_CHARS:
+                messages[idx]["content"] = _head_tail(content, COMPACTED_TOOL_RESULT_CHARS)
+
+    assistant_tc_indices = [
+        i
+        for i, m in enumerate(messages)
+        if m.get("role") == "assistant"
+        and isinstance(m.get("tool_calls"), list)
+        and m.get("tool_calls")
+    ]
+    if len(assistant_tc_indices) > KEEP_FULL_TOOL_RESULTS:
+        for idx in assistant_tc_indices[:-KEEP_FULL_TOOL_RESULTS]:
+            orig_tcs = messages[idx]["tool_calls"]
+            new_tcs: list[dict[str, Any]] = []
+            changed = False
+            for tc in orig_tcs:
+                if not isinstance(tc, dict):
+                    new_tcs.append(tc)
+                    continue
+                fn = tc.get("function")
+                if not isinstance(fn, dict) or fn.get("name") != "run_python":
+                    new_tcs.append(tc)
+                    continue
+                raw_args = fn.get("arguments")
+                if not isinstance(raw_args, str):
+                    new_tcs.append(tc)
+                    continue
+                try:
+                    parsed = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    new_tcs.append(tc)
+                    continue
+                if not isinstance(parsed, dict):
+                    new_tcs.append(tc)
+                    continue
+                code_val = parsed.get("code")
+                if not isinstance(code_val, str) or len(code_val) <= COMPACTED_TOOL_CALL_CODE_CHARS:
+                    new_tcs.append(tc)
+                    continue
+                n_lines = code_val.count("\n") + 1
+                stripped = code_val.strip()
+                first_line = stripped.splitlines()[0][:100] if stripped else ""
+                stub = f"# [compacted step code: {len(code_val)} chars, {n_lines} lines] {first_line}"
+                new_args = dict(parsed)
+                new_args["code"] = stub
+                new_fn = dict(fn)
+                new_fn["arguments"] = json.dumps(new_args, ensure_ascii=False)
+                new_tc = dict(tc)
+                new_tc["function"] = new_fn
+                new_tcs.append(new_tc)
+                changed = True
+            if changed:
+                messages[idx] = {**messages[idx], "tool_calls": new_tcs}
 
 
 def _append_budget_footer(
@@ -1429,6 +1514,12 @@ async def run_code_stage(
     step_counter = 0
     img_counter = 0
     turns_run = 0
+    pro_turns = 0
+    fast_turns = 0
+    consecutive_errors = 0
+    consecutive_finish_failures = 0
+    escalate_next_turn = False
+    force_tool_choice_required = False
     stopped_early_reason: str | None = None
     tool_counts: dict[str, int] = {
         "run_python": 0,
@@ -1486,8 +1577,8 @@ async def run_code_stage(
         if last_staged_exists and not last_staged_valid:
             step_errors.extend(staged_errors)
 
-        out_budget = 3400
-        err_budget = 2200
+        out_budget = 2800
+        err_budget = 1400
         stdout_slice = _head_tail(last_stdout, out_budget) if last_stdout else ""
         stderr_slice = _head_tail(last_stderr, err_budget) if last_stderr else ""
 
@@ -1533,21 +1624,66 @@ async def run_code_stage(
         turns_run = turn
         _compact_tool_history(messages)
 
+        use_pro = (
+            (has_prior_defects and turn == 1)
+            or consecutive_errors >= 2
+            or escalate_next_turn
+            or consecutive_finish_failures >= 2
+        )
+        if use_pro:
+            turn_tier = ModelTier.PRO
+            turn_effort: str | None = (
+                "medium" if has_prior_defects and remaining >= 200.0 else "low"
+            )
+            turn_max_tokens = PRO_MAX_TOKENS
+            turn_tool_choice = "auto"
+            pro_turns += 1
+        else:
+            picker = getattr(gateway, "pick_available_tier", None)
+            if callable(picker):
+                turn_tier = picker(
+                    [ModelTier.FLASH, ModelTier.SWIFT],
+                    messages,
+                    max_tokens=FLASH_MAX_TOKENS,
+                )
+            else:
+                turn_tier = ModelTier.FLASH
+            # Never pass reasoning_effort to non-Pro models.
+            turn_effort = (
+                ("medium" if has_prior_defects and remaining >= 200.0 else "low")
+                if turn_tier == ModelTier.PRO
+                else None
+            )
+            turn_max_tokens = (
+                FLASH_MAX_TOKENS if turn_tier == ModelTier.FLASH else SWIFT_ORCH_MAX_TOKENS
+            )
+            turn_tool_choice = "required" if force_tool_choice_required else "auto"
+            fast_turns += 1
+
         llm_resp: LLMResponse = await gateway.complete(
-            ModelTier.PRO,
+            turn_tier,
             messages,
-            stage=f"code_agent_turn_{turn}_{ModelTier.PRO.value}",
+            stage=f"code_agent_turn_{turn}_{turn_tier.value}",
             thinking=False,
-            reasoning_effort=orchestrator_effort,
-            max_tokens=PRO_MAX_TOKENS,
+            reasoning_effort=turn_effort,
+            max_tokens=turn_max_tokens,
             temperature=0.0,
             tools=_TOOLS,
-            tool_choice="auto",
+            tool_choice=turn_tool_choice,
             parallel_tool_calls=False,
         )
-        models_used.append(llm_resp.model or ModelTier.PRO.value)
+        models_used.append(llm_resp.model or turn_tier.value)
+
+        if use_pro:
+            consecutive_errors = 0
+            consecutive_finish_failures = 0
+            escalate_next_turn = False
+            force_tool_choice_required = False
 
         if llm_resp.finish_reason == "length" and not llm_resp.tool_calls:
+            if not use_pro:
+                escalate_next_turn = True
+                consecutive_errors += 1
             messages.append(
                 {
                     "role": "user",
@@ -1576,9 +1712,17 @@ async def run_code_stage(
             script, _ = extract_python_script(llm_resp.content)
             if script:
                 tool_counts["fenced_fallback"] += 1
+                if not use_pro:
+                    force_tool_choice_required = False
                 messages.append({"role": "assistant", "content": llm_resp.content})
                 result_text, step_errors = await _execute_python(script, f"fenced_fallback_turn_{turn}")
                 last_errors = step_errors
+                if not use_pro:
+                    if step_errors:
+                        consecutive_errors += 1
+                    else:
+                        consecutive_errors = 0
+                        consecutive_finish_failures = 0
                 messages.append(
                     {
                         "role": "user",
@@ -1592,6 +1736,9 @@ async def run_code_stage(
                 )
                 continue
 
+            if not use_pro:
+                force_tool_choice_required = True
+                consecutive_errors += 1
             if llm_resp.content.strip():
                 messages.append({"role": "assistant", "content": llm_resp.content})
             messages.append(
@@ -1605,6 +1752,9 @@ async def run_code_stage(
             )
             last_errors = ["Model returned text without calling a tool or emitting Python code."]
             continue
+
+        if not use_pro:
+            force_tool_choice_required = False
 
         # Preserve assistant tool_calls message verbatim per OpenAI contract.
         assistant_msg: dict[str, Any] = {
@@ -1625,6 +1775,8 @@ async def run_code_stage(
                 err_text = json.dumps({"error": arg_err or "Invalid tool arguments"}, ensure_ascii=False)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(err_text)})
                 last_errors = [arg_err or "Invalid tool arguments"]
+                if not use_pro:
+                    consecutive_errors += 1
                 continue
 
             if fn_name == "run_python":
@@ -1635,9 +1787,17 @@ async def run_code_stage(
                     msg = json.dumps({"error": "run_python requires a non-empty string 'code'."}, ensure_ascii=False)
                     messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(msg)})
                     last_errors = ["run_python called with empty 'code'."]
+                    if not use_pro:
+                        consecutive_errors += 1
                     continue
                 result_text, step_errors = await _execute_python(code, purpose)
                 last_errors = step_errors
+                if not use_pro:
+                    if step_errors:
+                        consecutive_errors += 1
+                    else:
+                        consecutive_errors = 0
+                        consecutive_finish_failures = 0
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(result_text)})
 
             elif fn_name == "delegate_flash_script":
@@ -1647,6 +1807,8 @@ async def run_code_stage(
                 if not task_spec:
                     msg = json.dumps({"error": "delegate_flash_script requires non-empty 'task_spec'."}, ensure_ascii=False)
                     messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(msg)})
+                    if not use_pro:
+                        consecutive_errors += 1
                     continue
                 delegated = await _handle_delegate_flash(
                     gateway=gateway,
@@ -1657,6 +1819,9 @@ async def run_code_stage(
                 )
                 models_used.append(delegated.get("model", ModelTier.FLASH.value))
                 session_entries.append(f"[delegate_flash turn {turn}] {task_spec[:240]}")
+                if not use_pro:
+                    consecutive_errors = 0
+                    consecutive_finish_failures = 0
                 result_text = _head_tail(json.dumps(delegated, ensure_ascii=False), MAX_TOOL_RESULT_CHARS)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(result_text)})
 
@@ -1671,6 +1836,8 @@ async def run_code_stage(
                         ensure_ascii=False,
                     )
                     messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(msg)})
+                    if not use_pro:
+                        consecutive_errors += 1
                     continue
                 img_result = await _handle_inspect_image(
                     environment=environment,
@@ -1688,6 +1855,12 @@ async def run_code_stage(
                     f"[inspect_image {container_path}] {question[:120]} -> "
                     + _truncate_text(str(img_result.get("swift_read", img_result.get("error", ""))), 400)
                 )
+                if not use_pro:
+                    if img_result.get("error"):
+                        consecutive_errors += 1
+                    else:
+                        consecutive_errors = 0
+                        consecutive_finish_failures = 0
                 result_text = _head_tail(json.dumps(img_result, ensure_ascii=False), MAX_TOOL_RESULT_CHARS)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": _with_budget(result_text)})
 
@@ -1721,6 +1894,9 @@ async def run_code_stage(
 
                 if finish_errors:
                     last_errors = finish_errors
+                    if not use_pro:
+                        consecutive_finish_failures += 1
+                        consecutive_errors += 1
                     err_payload = json.dumps(
                         {
                             "ok": False,
@@ -1750,7 +1926,7 @@ async def run_code_stage(
                 )
                 stdout_summary = _build_stdout_summary(
                     turns=turns_run,
-                    model_name=llm_resp.model or ModelTier.PRO.value,
+                    model_name=llm_resp.model or turn_tier.value,
                     return_code=last_return_code if last_return_code is not None else 0,
                     stdout_text=(finish_summary + "\n" + last_stdout).strip(),
                     stderr_text=last_stderr,
@@ -1777,6 +1953,8 @@ async def run_code_stage(
                     artifacts_notes={
                         "turns": turns_run,
                         "orchestrator_effort": orchestrator_effort,
+                        "pro_turns": pro_turns,
+                        "fast_turns": fast_turns,
                         "tool_counts": tool_counts,
                         "models_used": models_used,
                         "candidate_files": last_candidate_files,
@@ -1793,6 +1971,8 @@ async def run_code_stage(
                 msg = json.dumps({"error": f"Unknown tool '{fn_name}'."}, ensure_ascii=False)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": msg})
                 last_errors = [f"Model called unknown tool '{fn_name}'."]
+                if not use_pro:
+                    consecutive_errors += 1
 
     # Loop exited without a passing `finish` call: restore best_candidate snapshot if available.
     restored_best = await _restore_best_candidate(environment, 30)
@@ -1841,6 +2021,8 @@ async def run_code_stage(
         artifacts_notes={
             "turns": turns_run,
             "orchestrator_effort": orchestrator_effort,
+            "pro_turns": pro_turns,
+            "fast_turns": fast_turns,
             "tool_counts": tool_counts,
             "models_used": models_used,
             "candidate_files": last_candidate_files,

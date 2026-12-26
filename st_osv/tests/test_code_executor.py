@@ -14,17 +14,22 @@ from PIL import Image
 
 from st_osv.code_executor import (
     CANDIDATE_OUTPUT_DIR,
+    COMPACTED_TOOL_CALL_CODE_CHARS,
     COMPACTED_TOOL_RESULT_CHARS,
     EXPLORE_SUMMARY_FILENAME,
     FINAL_SOLUTION_CODE_FILENAME,
+    KEEP_FULL_TOOL_RESULTS,
     MAX_FINAL_CODE_CHARS,
+    MAX_TOOL_RESULT_CHARS,
     SESSION_NOTES_FILENAME,
     STAGED_MUTATIONS_PATH,
+    _SYSTEM_PROMPT,
     _append_budget_footer,
     _build_inspect_command,
     _compact_tool_history,
     _inspect_outputs,
     _validate_script_ast,
+    _validate_staged_mutations_payload,
     extract_python_script,
     run_code_stage,
 )
@@ -291,16 +296,112 @@ class TestStaticGuardrails(unittest.TestCase):
         )
         self.assertEqual(_validate_script_ast(safe), [])
 
-    def test_compact_tool_history_keeps_last_four_full(self) -> None:
-        msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}, {"role": "user", "content": "u"}]
-        for i in range(6):
-            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"R{i}-" + ("X" * 3000)})
+    def test_compact_tool_history_keeps_last_two_full_and_compacts_old_tool_calls(self) -> None:
+        self.assertEqual(KEEP_FULL_TOOL_RESULTS, 2)
+        self.assertEqual(MAX_TOOL_RESULT_CHARS, 5000)
+        self.assertEqual(COMPACTED_TOOL_RESULT_CHARS, 600)
+
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "u"},
+        ]
+        orig_ids: list[str] = []
+        for i in range(5):
+            cid = f"call_{i}"
+            orig_ids.append(cid)
+            long_code = f"import json\n# step {i}\n" + ("x = 1\n" * 120)
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        _tool_call(cid, "run_python", {"code": long_code, "purpose": f"step {i}"})
+                    ],
+                }
+            )
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": f"R{i}-" + ("X" * 3000),
+                }
+            )
+
         _compact_tool_history(msgs)
-        # First 2 tool messages compacted; last 4 remain full.
-        self.assertLessEqual(len(msgs[2]["content"]), COMPACTED_TOOL_RESULT_CHARS)
-        self.assertLessEqual(len(msgs[3]["content"]), COMPACTED_TOOL_RESULT_CHARS)
-        self.assertGreater(len(msgs[4]["content"]), 2500)
-        self.assertGreater(len(msgs[7]["content"]), 2500)
+
+        assistant_msgs = [m for m in msgs if m["role"] == "assistant"]
+        tool_msgs = [m for m in msgs if m["role"] == "tool"]
+
+        # First 3 tool messages compacted <= 600; last 2 remain full.
+        for i in range(3):
+            self.assertLessEqual(len(tool_msgs[i]["content"]), COMPACTED_TOOL_RESULT_CHARS)
+        for i in range(3, 5):
+            self.assertGreater(len(tool_msgs[i]["content"]), 2500)
+
+        # Exact tool_call_id matching and valid JSON preserved for every turn.
+        for i in range(5):
+            tc = assistant_msgs[i]["tool_calls"][0]
+            self.assertEqual(tc["id"], orig_ids[i])
+            self.assertEqual(tool_msgs[i]["tool_call_id"], orig_ids[i])
+            parsed = json.loads(tc["function"]["arguments"])
+            self.assertEqual(parsed["purpose"], f"step {i}")
+            if i < 3:
+                self.assertIn("compacted step code", parsed["code"])
+                self.assertLessEqual(len(parsed["code"]), COMPACTED_TOOL_CALL_CODE_CHARS)
+            else:
+                self.assertGreater(len(parsed["code"]), 500)
+
+    def test_validate_staged_mutations_optional_verify_fields(self) -> None:
+        base = {
+            "url": "http://shop.local:8080/update",
+            "method": "POST",
+            "content_type": "application/x-www-form-urlencoded",
+            "body": {"id": "1"},
+            "description": "update price",
+        }
+        # Omitted optional fields remain valid.
+        ok, errs, cnt = _validate_staged_mutations_payload([dict(base)])
+        self.assertTrue(ok, errs)
+        self.assertEqual(cnt, 1)
+
+        # String and list[str] forms accepted.
+        valid_str = {
+            **base,
+            "verify_url": "http://shop.local:8080/items/1",
+            "verify_contains": "120000",
+            "verify_not_contains": "100000",
+        }
+        ok, errs, _ = _validate_staged_mutations_payload([valid_str])
+        self.assertTrue(ok, errs)
+
+        valid_list = {
+            **base,
+            "verify_url": "/items/1",
+            "verify_contains": ["120000", "saved"],
+            "verify_not_contains": ["100000"],
+        }
+        ok, errs, _ = _validate_staged_mutations_payload([valid_list])
+        self.assertTrue(ok, errs)
+
+        # Invalid types rejected cleanly.
+        for bad_patch in (
+            {"verify_url": 123},
+            {"verify_url": "   "},
+            {"verify_contains": 456},
+            {"verify_contains": ["ok", 7]},
+            {"verify_not_contains": {"k": "v"}},
+            {"verify_not_contains": [None]},
+        ):
+            ok, errs, _ = _validate_staged_mutations_payload([{**base, **bad_patch}])
+            self.assertFalse(ok, f"Expected failure for {bad_patch}")
+            self.assertTrue(errs)
+
+    def test_system_prompt_mentions_form_controls_and_verify_fields(self) -> None:
+        self.assertIn("hidden", _SYSTEM_PROMPT)
+        self.assertIn("select", _SYSTEM_PROMPT)
+        self.assertIn("submit", _SYSTEM_PROMPT)
+        self.assertIn("verify_url", _SYSTEM_PROMPT)
+        self.assertIn("verify_contains", _SYSTEM_PROMPT)
+        self.assertIn("verify_not_contains", _SYSTEM_PROMPT)
 
     def test_build_inspect_command_runs_in_real_shell(self) -> None:
         proc = subprocess.run(_build_inspect_command(), shell=True, capture_output=True, text=True, timeout=15)
@@ -400,13 +501,18 @@ class TestRunCodeStageV2(unittest.IsolatedAsyncioTestCase):
         self.assertIn("staged 1 POST mutation", explore)
         self.assertTrue(any("PYTHONPATH=/tmp/work python3 /tmp/work/step_1.py" in c for c in env.commands))
 
-        # Orchestrator runs on v-pro with parallel_tool_calls=False and verbatim extracted text.
+        # Routine turns fall back to v-flash (when gateway lacks pick_available_tier)
+        # with reasoning_effort=None, parallel_tool_calls=False, and verbatim extracted text.
         call0 = gateway.calls[0]
-        self.assertEqual(call0["tier"], ModelTier.PRO)
-        self.assertEqual(call0["reasoning_effort"], "low")
+        self.assertEqual(call0["tier"], ModelTier.FLASH)
+        self.assertFalse(call0["thinking"])
+        self.assertIsNone(call0["reasoning_effort"])
+        self.assertEqual(call0["tool_choice"], "auto")
         self.assertFalse(call0["parallel_tool_calls"])
         self.assertIn("EXACT_POLICY_TOKEN_99", call0["messages"][1]["content"])
         self.assertIn("kit_helpers", call0["messages"][1]["content"])
+        self.assertEqual(result.artifacts_notes["pro_turns"], 0)
+        self.assertEqual(result.artifacts_notes["fast_turns"], 2)
 
     async def test_blocked_write_and_post_returns_error_to_model(self) -> None:
         gateway = FakeGateway(
@@ -538,14 +644,20 @@ class TestRunCodeStageV2(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(gateway.calls[idx]["messages"][1]["content"], list)
         self.assertEqual(result.artifacts_notes["tool_counts"]["inspect_image"], 1)
 
-    async def test_prior_defects_uses_pro_medium_and_resumes_notes(self) -> None:
+    async def test_prior_defects_uses_pro_medium_turn1_then_fast_turn2_and_resumes_notes(self) -> None:
         gateway = FakeGateway(
             [
-                _resp(tool_calls=[_tool_call("tc1", "finish", {"summary": "patched ok"})]),
+                _resp(
+                    tool_calls=[
+                        _tool_call("tc1", "run_python", {"code": "print('patch')\n", "purpose": "inspect defect"})
+                    ]
+                ),
+                _resp(tool_calls=[_tool_call("tc2", "finish", {"summary": "patched ok"})]),
             ]
         )
         env = FakeEnvironment(
             inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
                 {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
                 {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
             ]
@@ -569,6 +681,225 @@ class TestRunCodeStageV2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call0["reasoning_effort"], "medium")
         self.assertIn("Wrong total on row 9", call0["messages"][1]["content"])
         self.assertIn("PREV_STEP_NOTE=ABC123", call0["messages"][1]["content"])
+        call1 = gateway.calls[1]
+        self.assertEqual(call1["tier"], ModelTier.FLASH)
+        self.assertIsNone(call1["reasoning_effort"])
+        self.assertEqual(result.artifacts_notes["pro_turns"], 1)
+        self.assertEqual(result.artifacts_notes["fast_turns"], 1)
+
+    async def test_patch_round_uses_pro_low_when_under_200s(self) -> None:
+        gateway = FakeGateway(
+            [_resp(tool_calls=[_tool_call("tc1", "finish", {"summary": "patched"})])],
+            remaining=180.0,
+        )
+        env = FakeEnvironment(
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await run_code_stage(
+                env,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gateway,  # type: ignore[arg-type]
+                Path(tmp),
+                prior_defects=["Fix typo"],
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(gateway.calls[0]["tier"], ModelTier.PRO)
+        self.assertEqual(gateway.calls[0]["reasoning_effort"], "low")
+
+    async def test_routine_routing_uses_pick_available_tier_overflow_to_swift(self) -> None:
+        class PickerGateway(FakeGateway):
+            def __init__(self, responses: list[LLMResponse], choices: list[ModelTier]) -> None:
+                super().__init__(responses)
+                self._choices = list(choices)
+                self.picker_calls: list[dict[str, Any]] = []
+
+            def pick_available_tier(
+                self,
+                candidates: list[ModelTier],
+                messages: list[dict[str, Any]],
+                max_tokens: int | None = None,
+                max_acceptable_wait: float = 3.0,
+            ) -> ModelTier:
+                self.picker_calls.append(
+                    {"candidates": list(candidates), "max_tokens": max_tokens}
+                )
+                return self._choices.pop(0)
+
+        gateway = PickerGateway(
+            [
+                _resp(
+                    model="vnptai-hackathon-2026/v-swift",
+                    tool_calls=[_tool_call("t1", "run_python", {"code": "print('hi')\n", "purpose": "inspect"})],
+                ),
+                _resp(
+                    model="vnptai-hackathon-2026/v-flash",
+                    tool_calls=[_tool_call("t2", "finish", {"summary": "done"})],
+                ),
+            ],
+            choices=[ModelTier.SWIFT, ModelTier.FLASH],
+        )
+        env = FakeEnvironment(
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await run_code_stage(
+                env,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gateway,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(len(gateway.picker_calls), 2)
+        self.assertEqual(gateway.picker_calls[0]["candidates"], [ModelTier.FLASH, ModelTier.SWIFT])
+        self.assertEqual(gateway.calls[0]["tier"], ModelTier.SWIFT)
+        self.assertIsNone(gateway.calls[0]["reasoning_effort"])
+        self.assertFalse(gateway.calls[0]["thinking"])
+        self.assertEqual(gateway.calls[0]["tool_choice"], "auto")
+        self.assertEqual(gateway.calls[1]["tier"], ModelTier.FLASH)
+        self.assertIsNone(gateway.calls[1]["reasoning_effort"])
+        self.assertEqual(result.artifacts_notes["pro_turns"], 0)
+        self.assertEqual(result.artifacts_notes["fast_turns"], 2)
+
+    async def test_pro_escalation_after_two_consecutive_errors_and_resets(self) -> None:
+        gateway = FakeGateway(
+            [
+                _resp(tool_calls=[_tool_call("e1", "run_python", {"code": "raise ValueError('a')\n", "purpose": "err1"})]),
+                _resp(tool_calls=[_tool_call("e2", "run_python", {"code": "raise ValueError('b')\n", "purpose": "err2"})]),
+                # Turn 3 escalates to PRO; even if it errors, counter resets after Pro turn.
+                _resp(tool_calls=[_tool_call("p1", "run_python", {"code": "raise ValueError('c')\n", "purpose": "pro_try"})]),
+                _resp(tool_calls=[_tool_call("f4", "finish", {"summary": "recovered"})]),
+            ]
+        )
+        env = FakeEnvironment(
+            run_results=[
+                ExecResult(stdout="", stderr="ValueError: a", return_code=1),
+                ExecResult(stdout="", stderr="ValueError: b", return_code=1),
+                ExecResult(stdout="", stderr="ValueError: c", return_code=1),
+            ],
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await run_code_stage(
+                env,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gateway,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(
+            [c["tier"] for c in gateway.calls],
+            [ModelTier.FLASH, ModelTier.FLASH, ModelTier.PRO, ModelTier.FLASH],
+        )
+        self.assertIsNone(gateway.calls[0]["reasoning_effort"])
+        self.assertIsNone(gateway.calls[1]["reasoning_effort"])
+        self.assertEqual(gateway.calls[2]["reasoning_effort"], "low")
+        self.assertIsNone(gateway.calls[3]["reasoning_effort"])
+
+    async def test_pro_escalation_after_fast_length_and_tool_choice_required_after_plain_text(self) -> None:
+        # 1) Plain text -> next fast turn gets tool_choice="required" -> resets to "auto"
+        gw_plain = FakeGateway(
+            [
+                _resp(content="I will inspect the files next.", tool_calls=[], model="vnptai-hackathon-2026/v-flash"),
+                _resp(tool_calls=[_tool_call("t2", "run_python", {"code": "print('ok')\n", "purpose": "inspect"})]),
+                _resp(tool_calls=[_tool_call("t3", "finish", {"summary": "done"})]),
+            ]
+        )
+        env_plain = FakeEnvironment(
+            inspect_payloads=[
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            res_plain = await run_code_stage(
+                env_plain,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gw_plain,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertTrue(res_plain.success)
+        self.assertEqual(
+            [c["tool_choice"] for c in gw_plain.calls],
+            ["auto", "required", "auto"],
+        )
+
+        # 2) finish_reason="length" without tool calls -> next turn escalates to PRO
+        gw_len = FakeGateway(
+            [
+                _resp(content="", tool_calls=[], finish_reason="length", model="vnptai-hackathon-2026/v-flash"),
+                _resp(tool_calls=[_tool_call("p2", "finish", {"summary": "done via pro"})]),
+            ]
+        )
+        env_len = FakeEnvironment()
+        with tempfile.TemporaryDirectory() as tmp:
+            res_len = await run_code_stage(
+                env_len,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gw_len,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertTrue(res_len.success)
+        self.assertEqual([c["tier"] for c in gw_len.calls], [ModelTier.FLASH, ModelTier.PRO])
+        self.assertEqual(gw_len.calls[1]["reasoning_effort"], "low")
+
+    async def test_pro_escalation_after_two_failed_finish_validations(self) -> None:
+        gateway = FakeGateway(
+            [
+                _resp(tool_calls=[_tool_call("f1", "finish", {"summary": "too early 1"})]),
+                _resp(tool_calls=[_tool_call("f2", "finish", {"summary": "too early 2"})]),
+                _resp(tool_calls=[_tool_call("f3", "finish", {"summary": "done via pro"})]),
+            ]
+        )
+        env = FakeEnvironment(
+            inspect_payloads=[
+                {"candidate_files": [], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+                {"candidate_files": [{"path": "summary.json", "size": 64}], "staged_exists": False, "staged_raw": None, "staged_read_err": None},
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await run_code_stage(
+                env,
+                "Generate summary.json",
+                _make_probe(),
+                _make_dossier(),
+                _make_contract(),
+                gateway,  # type: ignore[arg-type]
+                Path(tmp),
+            )
+        self.assertTrue(result.success)
+        self.assertEqual(
+            [c["tier"] for c in gateway.calls],
+            [ModelTier.FLASH, ModelTier.FLASH, ModelTier.PRO],
+        )
+        self.assertEqual(gateway.calls[2]["reasoning_effort"], "low")
 
     async def test_fenced_python_fallback_when_no_tool_calls(self) -> None:
         gateway = FakeGateway(
