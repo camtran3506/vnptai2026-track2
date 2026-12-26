@@ -16,6 +16,7 @@ import base64
 import io
 import json
 import re
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageEnhance, ImageOps
 
 from st_osv.governor import LLMGateway
+from st_osv.ocr import get_ocr_engine, ocr_image_async, render_pdf_pages_async
 from st_osv.probe import LEGACY_MARKER_PREFIX
 from st_osv.types import CaseDossier, ModelTier, ProbeReport, SurfaceMode
 
@@ -32,6 +34,12 @@ CRAWL_END_MARKER = "===ST_OSV_CRAWL_JSON_END==="
 
 MAX_DOWNLOAD_IMAGES = 12
 MAX_SCANNED_PDF_PAGES = 6
+MAX_OCR_IMAGES = 40
+MAX_OCR_PDF_FILES = 60
+MAX_OCR_PDF_PAGES_TOTAL = 200
+MAX_OCR_WALL_SECONDS = 120.0
+MAX_VLM_VISUAL_CALLS = 12
+MAX_VISUAL_BUDGET_CHARS = 60_000
 MAX_TEXT_BUDGET_CHARS = 80_000
 MAX_XLSX_BUDGET_CHARS = 20_000
 MAX_WEB_BUDGET_CHARS = 30_000
@@ -945,8 +953,11 @@ async def _download_and_render_visuals(
     img_dir.mkdir(parents=True, exist_ok=True)
     visuals: list[tuple[str, Path]] = []
 
+    has_local_ocr = get_ocr_engine() is not None
+    img_limit = MAX_OCR_IMAGES if has_local_ocr else MAX_DOWNLOAD_IMAGES
+
     # 1. Existing image files
-    for idx, remote_path in enumerate(probe.image_files[:MAX_DOWNLOAD_IMAGES]):
+    for idx, remote_path in enumerate(probe.image_files[:img_limit]):
         ext = Path(remote_path).suffix.lower() or ".png"
         safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(remote_path).stem)[:40]
         local_path = img_dir / f"img_{idx:02d}_{safe_stem}{ext}"
@@ -957,9 +968,74 @@ async def _download_and_render_visuals(
         except Exception as exc:
             ambiguities.append(f"Failed to download image {remote_path}: {type(exc).__name__}: {exc}")
 
-    # 2. Render scanned PDFs (if room left and pdftoppm available)
+    # 2. Render scanned PDFs
+    if not probe.scanned_pdfs:
+        return visuals
+
+    if has_local_ocr:
+        pdf_dir = work_dir / "pdfs"
+        pdf_dir.mkdir(parents=True, exist_ok=True)
+        pages_rendered = 0
+        fallback_pdfs: list[tuple[int, str]] = []
+        for pdf_idx, pdf_path in enumerate(probe.scanned_pdfs[:MAX_OCR_PDF_FILES]):
+            if pages_rendered >= MAX_OCR_PDF_PAGES_TOTAL:
+                break
+            remaining = MAX_OCR_PDF_PAGES_TOTAL - pages_rendered
+            safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(pdf_path).stem)[:40]
+            local_pdf = pdf_dir / f"pdf_{pdf_idx:02d}_{safe_stem}.pdf"
+            try:
+                await environment.download_file(pdf_path, local_pdf)
+                if local_pdf.exists() and local_pdf.stat().st_size > 0:
+                    rendered = await render_pdf_pages_async(
+                        local_pdf,
+                        img_dir / f"pdf_{pdf_idx:02d}_{safe_stem}",
+                        dpi=150,
+                        max_pages=remaining,
+                    )
+                    if rendered:
+                        for page_num, local_png in rendered:
+                            visuals.append((f"{pdf_path}#page={page_num}", local_png))
+                            pages_rendered += 1
+                        continue
+            except Exception:  # noqa: BLE001
+                pass
+            fallback_pdfs.append((pdf_idx, pdf_path))
+
+        # Fall back to container pdftoppm only for PDFs that could not be downloaded/rendered locally
+        if fallback_pdfs and pages_rendered < MAX_OCR_PDF_PAGES_TOTAL and "pdftoppm" in probe.available_tools:
+            for pdf_idx, pdf_path in fallback_pdfs:
+                if pages_rendered >= MAX_OCR_PDF_PAGES_TOTAL:
+                    break
+                limit = min(MAX_SCANNED_PDF_PAGES, MAX_OCR_PDF_PAGES_TOTAL - pages_rendered)
+                prefix = f"/tmp/work/scanned_{pdf_idx:02d}"
+                safe_pdf = pdf_path.replace("'", "'\"'\"'")
+                cmd = (
+                    f"rm -f {prefix}-*.png && "
+                    f"pdftoppm -png -r 150 -f 1 -l {limit} '{safe_pdf}' '{prefix}' && "
+                    f"ls -1 {prefix}-*.png 2>/dev/null || true"
+                )
+                try:
+                    res = await environment.exec(cmd, timeout_sec=45)
+                    rendered_remote = [
+                        ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip().endswith(".png")
+                    ]
+                    for r_idx, r_png in enumerate(rendered_remote):
+                        if pages_rendered >= MAX_OCR_PDF_PAGES_TOTAL:
+                            break
+                        local_png = img_dir / f"pdf_{pdf_idx:02d}_p{r_idx + 1:02d}.png"
+                        await environment.download_file(r_png, local_png)
+                        if local_png.exists() and local_png.stat().st_size > 0:
+                            visuals.append((f"{pdf_path}#page={r_idx + 1}", local_png))
+                            pages_rendered += 1
+                except Exception as exc:
+                    ambiguities.append(
+                        f"Failed to render scanned PDF {pdf_path}: {type(exc).__name__}: {exc}"
+                    )
+        return visuals
+
+    # Legacy path when offline OCR engine is disabled/unavailable
     remaining_pages = min(MAX_SCANNED_PDF_PAGES, max(0, MAX_DOWNLOAD_IMAGES - len(visuals)))
-    if probe.scanned_pdfs and remaining_pages > 0:
+    if remaining_pages > 0:
         if "pdftoppm" not in probe.available_tools:
             ambiguities.append(
                 f"Scanned PDFs detected ({len(probe.scanned_pdfs)}) but pdftoppm is unavailable."
@@ -1201,16 +1277,93 @@ def _build_vision_user_content(prompt: str, images: list[tuple[str, str]]) -> li
     return content
 
 
+def _ocr_needs_vlm(ocr_res: Any, source_label: str) -> tuple[bool, list[str]]:
+    """Decide whether a page needs VLM verification on top of local CPU OCR."""
+    reasons: list[str] = []
+    if ocr_res is None:
+        return True, ["local_ocr_unavailable"]
+    if ocr_res.box_count == 0 or len(ocr_res.full_text.strip()) < 15:
+        return True, ["local_ocr_empty_or_tiny"]
+    if ocr_res.is_handwritten_hint:
+        reasons.append("handwritten_hint")
+    if ocr_res.has_checkbox_hint:
+        reasons.append("checkbox_hint")
+    label_norm = _normalize_text(source_label)
+    for kw in _HIGH_STAKES_KEYWORDS:
+        if kw in label_norm:
+            reasons.append(f"high_stakes_label:{kw}")
+            break
+    return bool(reasons), reasons
+
+
+def _build_local_ocr_finding(
+    source_label: str,
+    ocr_res: Any,
+    *,
+    reasons: list[str],
+    vlm_budget_exhausted: bool = False,
+) -> dict[str, Any]:
+    uncertainty: list[str] = []
+    if vlm_budget_exhausted:
+        uncertainty.append(
+            "VLM budget reached; verify visual cues (checkboxes/stamps/signatures) via inspect_image if needed for this page."
+        )
+    return {
+        "source": source_label,
+        "doc_type": "ocr_printed",
+        "raw_text": ocr_res.full_text,
+        "ocr_rows": ocr_res.rows,
+        "ocr_engine": "ppocrv5_det+vietocr_w8",
+        "ocr_meta": {
+            "box_count": ocr_res.box_count,
+            "det_s": ocr_res.det_s,
+            "rec_s": ocr_res.rec_s,
+            "has_checkbox_hint": ocr_res.has_checkbox_hint,
+            "is_handwritten_hint": ocr_res.is_handwritten_hint,
+            "vlm_reasons": reasons,
+        },
+        "uncertainty_notes": uncertainty,
+        "dual_read": {
+            "triggered": False,
+            "reasons": reasons,
+            "disagreements": [],
+            "pro_tie_break": False,
+            "source": "local_cpu_ocr",
+        },
+    }
+
+
 async def _analyze_single_image(
     source_label: str,
     local_path: Path,
     gateway: LLMGateway,
     ambiguities: list[str],
-) -> tuple[dict[str, Any], bool]:
-    """Run SWIFT read, optional FLASH dual-read, and optional PRO tie-breaker.
+    *,
+    allow_vlm: bool = True,
+) -> tuple[dict[str, Any], bool, bool]:
+    """Run offline CPU OCR first, escalating to SWIFT/FLASH/PRO VLM only when needed.
 
-    Returns (finding_dict, had_escalation).
+    Returns (finding_dict, had_escalation, used_vlm).
     """
+    ocr_res = await ocr_image_async(local_path, source_label=source_label)
+    need_vlm, vlm_reasons = _ocr_needs_vlm(ocr_res, source_label)
+
+    # Clean printed pages without checkboxes/handwriting/high-stakes cues: 0 VLM calls
+    if ocr_res is not None and not need_vlm:
+        return (
+            _build_local_ocr_finding(source_label, ocr_res, reasons=[], vlm_budget_exhausted=False),
+            False,
+            False,
+        )
+
+    # If VLM budget is exhausted, preserve the local OCR text instead of dropping the page
+    if ocr_res is not None and not allow_vlm:
+        return (
+            _build_local_ocr_finding(source_label, ocr_res, reasons=vlm_reasons, vlm_budget_exhausted=True),
+            False,
+            False,
+        )
+
     had_escalation = False
     is_receipt_like = any(
         kw in _normalize_text(source_label)
@@ -1223,6 +1376,14 @@ async def _analyze_single_image(
         high_contrast=False,
     )
 
+    ocr_ref_block = ""
+    if ocr_res is not None and ocr_res.full_text.strip():
+        ocr_ref_block = (
+            "\n\n[LOCAL CPU OCR REFERENCE — verify directly against the image, especially "
+            "checkboxes ☑/☒, strikethrough, stamps, signatures, alphanumeric codes, and handwriting]\n"
+            f"{ocr_res.full_text[:4000]}"
+        )
+
     swift_messages = [
         {
             "role": "system",
@@ -1231,7 +1392,7 @@ async def _analyze_single_image(
         {
             "role": "user",
             "content": _build_vision_user_content(
-                f"Source: {source_label}\n\n{_VISION_SCHEMA_INSTRUCTION}",
+                f"Source: {source_label}\n\n{_VISION_SCHEMA_INSTRUCTION}{ocr_ref_block}",
                 [("full", primary_uri)],
             ),
         },
@@ -1247,11 +1408,13 @@ async def _analyze_single_image(
     finding = dict(swift_data) if isinstance(swift_data, dict) else {"raw_text": str(swift_data)}
     finding["source"] = source_label
     finding["image_meta"] = meta
+    if ocr_res is not None and ocr_res.full_text.strip():
+        finding["local_ocr_text"] = ocr_res.full_text
 
     need_dual, reasons = _needs_dual_read(finding, source_label)
     if not need_dual:
         finding["dual_read"] = {"triggered": False, "reasons": [], "disagreements": [], "pro_tie_break": False}
-        return finding, False
+        return finding, False, True
 
     # Pass 2: independent FLASH read on contrast-enhanced image + targeted crops
     enhanced_uri, _ = preprocess_image_to_data_uri(
@@ -1299,7 +1462,7 @@ async def _analyze_single_image(
             "pro_tie_break": False,
             "consensus": "agreed",
         }
-        return finding, False
+        return finding, False, True
 
     # Pass 3: escalate disagreements to PRO (reasoning_effort="low")
     had_escalation = True
@@ -1337,6 +1500,8 @@ async def _analyze_single_image(
     resolved = dict(pro_data) if isinstance(pro_data, dict) else finding
     resolved["source"] = source_label
     resolved["image_meta"] = meta
+    if ocr_res is not None and ocr_res.full_text.strip():
+        resolved["local_ocr_text"] = ocr_res.full_text
     resolved["dual_read"] = {
         "triggered": True,
         "reasons": reasons,
@@ -1356,7 +1521,7 @@ async def _analyze_single_image(
             f"[{source_label}] OCR disagreement escalated to PRO: {', '.join(disagreements)}"
         )
 
-    return resolved, had_escalation
+    return resolved, had_escalation, True
 
 
 # ---------------------------------------------------------------------------
@@ -1493,12 +1658,27 @@ async def run_ingestion(
 
     visuals = await _download_and_render_visuals(environment, effective_probe, work_dir, ambiguities)
 
-    # 3. Visual perception + Dual-Read Consensus
+    # 3. Hybrid visual perception: Offline CPU OCR first, escalating to VLM when needed
     visual_findings: list[dict[str, Any]] = []
     had_ocr_escalation = False
+    vlm_budget_remaining = MAX_VLM_VISUAL_CALLS
+    ocr_deadline = time.monotonic() + MAX_OCR_WALL_SECONDS
     for source_label, local_path in visuals:
+        if time.monotonic() >= ocr_deadline and visual_findings:
+            ambiguities.append(
+                f"Local OCR wall-clock budget ({MAX_OCR_WALL_SECONDS:.0f}s) reached; remaining pages starting at {source_label} were skipped (use inspect_image with #page=N if needed)."
+            )
+            break
         try:
-            vf, escalated = await _analyze_single_image(source_label, local_path, gateway, ambiguities)
+            vf, escalated, used_vlm = await _analyze_single_image(
+                source_label,
+                local_path,
+                gateway,
+                ambiguities,
+                allow_vlm=vlm_budget_remaining > 0,
+            )
+            if used_vlm:
+                vlm_budget_remaining = max(0, vlm_budget_remaining - 1)
             visual_findings.append(vf)
             if escalated:
                 had_ocr_escalation = True
@@ -1514,7 +1694,18 @@ async def run_ingestion(
     trimmed_texts = _trim_extracted_texts(effective_probe.extracted_texts, instruction, MAX_TEXT_BUDGET_CHARS)
     xlsx_json = _compact_json_budget(effective_probe.xlsx_previews, MAX_XLSX_BUDGET_CHARS)
     web_json = _compact_json_budget(web_findings, MAX_WEB_BUDGET_CHARS)
-    visual_json = json.dumps(visual_findings, ensure_ascii=False)
+
+    def _visual_priority(vf: dict[str, Any]) -> tuple[int, int]:
+        dr = vf.get("dual_read") if isinstance(vf.get("dual_read"), dict) else {}
+        om = vf.get("ocr_meta") if isinstance(vf.get("ocr_meta"), dict) else {}
+        is_vlm = dr.get("source") != "local_cpu_ocr"
+        is_risky = bool(om.get("has_checkbox_hint") or om.get("is_handwritten_hint"))
+        text_len = len(str(vf.get("raw_text") or ""))
+        tier = 0 if (is_vlm or is_risky) else 1
+        return (tier, -text_len)
+
+    prioritized_visuals = sorted(visual_findings, key=_visual_priority)
+    visual_json = _compact_json_budget(prioritized_visuals, MAX_VISUAL_BUDGET_CHARS)
 
     dossier_prompt = (
         "You are building a complete CaseDossier JSON for an autonomous task-solving agent.\n"

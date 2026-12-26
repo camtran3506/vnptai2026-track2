@@ -38,6 +38,7 @@ from typing import Any
 from harbor.environments.base import BaseEnvironment
 
 from st_osv.governor import LLMGateway
+from st_osv.ocr import ocr_image_async, render_pdf_pages_async
 from st_osv.types import (
     CaseDossier,
     DecisionContract,
@@ -1122,26 +1123,54 @@ async def _handle_inspect_image(
     img_counter: int,
     api_key: str | None,
 ) -> dict[str, Any]:
-    """Download container image, enhance via Pillow, and run SWIFT (+ FLASH Dual-Read)."""
+    """Download container image (or PDF `#page=N`), run offline OCR, and verify via SWIFT (+ FLASH Dual-Read)."""
     path = container_path.strip()
     if not path or not path.startswith("/"):
         return {"error": f"container_path must be an absolute path inside the container: {path!r}"}
 
+    page_match = re.match(r"^(.*\.pdf)#page=(\d+)$", path, flags=re.IGNORECASE)
     local_img = work_dir / f"inspect_img_{img_counter}.png"
-    try:
-        await environment.download_file(path, local_img)
-    except Exception as exc:
-        return {"error": f"Failed to download image {path}: {_redact_secrets(str(exc), api_key)}"}
+    if page_match:
+        pdf_remote = page_match.group(1)
+        page_num = int(page_match.group(2))
+        local_pdf = work_dir / f"inspect_pdf_{img_counter}.pdf"
+        try:
+            await environment.download_file(pdf_remote, local_pdf)
+            rendered = await render_pdf_pages_async(
+                local_pdf,
+                work_dir / f"inspect_pdf_pages_{img_counter}",
+                dpi=150,
+                pages=[page_num],
+            )
+            if not rendered:
+                return {"error": f"PDF page {page_num} not found in {pdf_remote}"}
+            local_img = rendered[0][1]
+        except Exception as exc:
+            return {"error": f"Failed to download/render PDF {path}: {_redact_secrets(str(exc), api_key)}"}
+    else:
+        try:
+            await environment.download_file(path, local_img)
+        except Exception as exc:
+            return {"error": f"Failed to download image {path}: {_redact_secrets(str(exc), api_key)}"}
 
     try:
         primary_uri, enhanced_uri = _encode_image_variants(local_img)
     except Exception as exc:
         return {"error": f"Failed to process image {path} with Pillow: {exc}"}
 
+    ocr_res = await ocr_image_async(local_img, source_label=path)
+    ocr_text = _redact_secrets(ocr_res.full_text.strip(), api_key) if ocr_res is not None else ""
+    ocr_ref = (
+        f"\n\n[LOCAL CPU OCR REFERENCE — verify directly against the image, especially "
+        f"checkboxes ☑/☒, strikethrough, stamps, signatures, and handwriting]\n{ocr_text[:3000]}"
+        if ocr_text
+        else ""
+    )
+
     prompt_text = (
         f"Answer this question accurately from the image. Respond with concise JSON "
         f'({{"answer": ..., "key_values": {{...}}, "notes": "..."}}). '
-        f"Question: {question}"
+        f"Question: {question}{ocr_ref}"
     )
 
     swift_resp = await gateway.complete(
@@ -1197,6 +1226,8 @@ async def _handle_inspect_image(
         "swift_read": _truncate_text(swift_text, 2500),
         "dual_read_used": flash_text is not None,
     }
+    if ocr_text:
+        result["local_ocr_text"] = _truncate_text(ocr_text, 3000)
     if flash_text is not None:
         result["flash_read"] = _truncate_text(flash_text, 2500)
         result["consensus_match"] = swift_text.strip() == flash_text.strip()

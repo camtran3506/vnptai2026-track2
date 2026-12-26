@@ -42,6 +42,7 @@ from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
 from st_osv.governor import LLMGateway
+from st_osv.ocr import ocr_image_async
 from st_osv.types import (
     CaseDossier,
     DecisionContract,
@@ -1297,6 +1298,25 @@ def _persist_state_files(
     )
 
 
+async def _maybe_ocr_screenshot(
+    screen_path: Path,
+    *,
+    step_idx: int,
+    pixel_diff: float,
+    stuck_count: int,
+) -> str:
+    """Return a compact coordinate-grounded OCR index on initial, changed, or stuck screens."""
+    if not (step_idx == 1 or pixel_diff >= 0.05 or stuck_count >= 1):
+        return ""
+    ocr_res = await ocr_image_async(screen_path, source_label="gui_screen", max_boxes=60)
+    if ocr_res is None or ocr_res.box_count == 0:
+        return ""
+    grounded = ocr_res.format_grounded_index(max_chars=2400)
+    if not grounded:
+        return ""
+    return f"\n## On-Screen OCR Coordinates (px)\n{grounded}\n"
+
+
 async def run_gui_stage(
     environment: BaseEnvironment,
     instruction: str,
@@ -1361,6 +1381,7 @@ async def run_gui_stage(
     wait_recovery_count = 0
     last_click_xy: tuple[int, int] | None = None
     last_raw_path: Path | None = None
+    last_pixel_diff: float = 1.0
     gui_applied = False
     all_done = False
 
@@ -1392,6 +1413,13 @@ async def run_gui_stage(
         grid_path = steps_dir / f"step_{step_idx:02d}_grid.png"
         draw_coordinate_grid(before_path, grid_path, last_click_xy=last_click_xy)
 
+        ocr_grounding_block = await _maybe_ocr_screenshot(
+            before_path,
+            step_idx=step_idx,
+            pixel_diff=last_pixel_diff,
+            stuck_count=consecutive_stuck,
+        )
+
         urgency_block = ""
         if rem < URGENCY_REMAINING_SECONDS and not gui_applied:
             urgency_block = (
@@ -1421,6 +1449,7 @@ async def run_gui_stage(
             f"Mutation policy: {contract.mutation_policy}\n"
             f"Rules: {json.dumps(contract.rules_ordered[:12], ensure_ascii=False)}\n"
             f"Working notes:\n{_format_notes(notes)}\n"
+            f"{ocr_grounding_block}"
             f"{defects_block}"
         )
 
@@ -1718,6 +1747,7 @@ async def run_gui_stage(
         try:
             await driver.screenshot(after_path)
             diff = pixel_diff_ratio(before_path, after_path)
+            last_pixel_diff = diff
             last_raw_path = after_path
             if diff >= STUCK_DIFF_THRESHOLD:
                 consecutive_waits = 0

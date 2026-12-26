@@ -49,3 +49,6 @@ Thumbs.db
 
 # Local tooling
 kit/
+
+# Offline OCR ONNX weights (reproducible via st_osv/scripts/download_ocr_models.py)
+st_osv/ocr_models/*.onnx
