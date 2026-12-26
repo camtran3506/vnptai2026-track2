@@ -73,7 +73,34 @@ _HIGH_STAKES_KEYWORDS = _PRINTED_RECEIPT_LABEL_KEYWORDS + _HIGH_STAKES_ALWAYS_VL
 )
 
 _RECEIPT_TOTAL_RE = re.compile(
-    r"(?i)(tổng|tong|total|thành\s*tiền|thanh\s*tien|phải\s*trả|phai\s*tra)[^\n]{0,35}\d[\d.,]{2,}"
+    r"(?i)(?:tổng|tong|total|thành\s*tiền|thanh\s*tien|phải\s*trả|phai\s*tra)[^\n]{0,35}?(\d[\d.,]{2,})"
+)
+
+_READ_ONLY_APP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)chỉ\s+tra\s+cứu"),
+    re.compile(r"(?i)việc\s+tra\s+cứu"),
+    re.compile(r"(?i)không\s+tạo\s*,?\s*sửa\s*,?\s*hủy"),
+    re.compile(
+        r"(?i)không\s+(?:tạo|sửa|cập\s+nhật|hủy|xóa|thay\s+đổi|ghi\s+đè|thao\s+tác\s+ghi)"
+        r"[^.\n]{0,60}(?:trang\s+quản\s+trị|hệ\s+thống|ứng\s+dụng|phần\s+mềm|web|erp|cơ\s+sở\s+dữ\s+liệu)"
+    ),
+    re.compile(
+        r"(?i)chỉ\s+đọc[^.\n]{0,40}(?:trang\s+quản\s+trị|hệ\s+thống|ứng\s+dụng|phần\s+mềm|web|erp)"
+    ),
+    re.compile(r"(?i)read[-\s]?only\s+(?:mode|access|app|web|portal)"),
+)
+
+_WEB_MUTATION_REQUIRED_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)trả\s+lời[^.\n]{0,40}(?:thư|email|mail)"),
+    re.compile(r"(?i)gửi[^.\n]{0,40}(?:thư|email|mail|phản\s+hồi)"),
+    re.compile(r"(?i)reply\s+to\s+(?:the\s+)?(?:email|mail|message)"),
+    re.compile(r"(?i)send\s+(?:an?\s+|reply\s+)?(?:email|mail)"),
+    re.compile(
+        r"(?i)\b(?:cập\s+nhật|tạo\s+đơn|nhập\s+kho|điều\s+chỉnh|hoàn\s+tiền|"
+        r"hủy\s+(?:hoặc\s+đổi\s+)?đơn|đổi\s+đơn|phê\s+duyệt|"
+        r"duyệt\s+(?:phiếu|đơn|yêu\s+cầu)|từ\s+chối\s+(?:phiếu|đơn|yêu\s+cầu)|"
+        r"đóng\s+(?:phiếu|yêu\s+cầu|ticket))\b"
+    ),
 )
 
 _COMPLEXITY_KEYWORDS = (
@@ -1297,9 +1324,47 @@ def _build_vision_user_content(prompt: str, images: list[tuple[str, str]]) -> li
     return content
 
 
+def _extract_receipt_total_amount(text: str) -> float | None:
+    """Extract the final numeric total amount from printed receipt OCR text, if present."""
+    matches = list(_RECEIPT_TOTAL_RE.finditer(text or ""))
+    if not matches:
+        return None
+    return _parse_vn_amount(matches[-1].group(1))
+
+
 def _has_clear_total_amount(text: str) -> bool:
     """Return True when OCR text of a printed receipt contains a readable numeric total."""
-    return bool(_RECEIPT_TOTAL_RE.search(text or ""))
+    return _extract_receipt_total_amount(text) is not None
+
+
+def _receipt_total_disagrees_with_ocr(finding: dict[str, Any], ocr_text: str) -> bool:
+    """Return True when SWIFT's total conflicts with local OCR's extracted receipt total."""
+    ocr_total = _extract_receipt_total_amount(ocr_text)
+    if ocr_total is None:
+        return False
+    swift_total = _parse_vn_amount(finding.get("so_tien_bang_so"))
+    if swift_total is None and isinstance(finding.get("key_fields"), dict):
+        for k, v in finding["key_fields"].items():
+            kl = _normalize_text(k)
+            if any(tok in kl for tok in ("total", "tong_cong", "tong_tien", "grand_total")) and "bang_chu" not in kl:
+                swift_total = _parse_vn_amount(v)
+                if swift_total is not None:
+                    break
+    if swift_total is None:
+        return True
+    return abs(swift_total - ocr_total) > max(1.0, 0.005 * max(abs(swift_total), abs(ocr_total)))
+
+
+def _resolve_is_read_only_app(llm_flag: bool, instruction: str) -> bool:
+    """Resolve `is_read_only_app` deterministically so local-file guards never block web/mail mutations."""
+    text = unicodedata.normalize("NFC", instruction or "")
+    has_explicit_readonly = any(pat.search(text) for pat in _READ_ONLY_APP_PATTERNS)
+    if has_explicit_readonly:
+        return True
+    has_web_mutation = any(pat.search(text) for pat in _WEB_MUTATION_REQUIRED_PATTERNS)
+    if has_web_mutation:
+        return False
+    return bool(llm_flag)
 
 
 def _is_printed_receipt_label(source_label: str) -> bool:
@@ -1329,12 +1394,15 @@ def _ocr_needs_vlm(ocr_res: Any, source_label: str) -> tuple[bool, list[str]]:
                 reasons.append(f"high_stakes_label:{kw}")
                 break
     elif _is_printed_receipt_label(source_label):
-        # Clean printed POS receipts are read accurately by local CPU OCR in ~1s.
-        # Escalate to VLM only when total is missing/blurred or text is sparse.
+        # Always verify printed receipts/invoices via VLM (narrow 1-digit SL columns can be
+        # misread by VietOCR). Clean receipts use single-pass SWIFT; sparse/blurred receipts
+        # escalate to full Dual-Read consensus.
         if ocr_res.box_count < 8 or len(text_stripped) < 80:
             reasons.append("receipt_sparse_ocr")
         elif not _has_clear_total_amount(text_stripped):
             reasons.append("receipt_missing_or_blurred_total")
+        else:
+            reasons.append("printed_receipt_verify")
 
     return bool(reasons), reasons
 
@@ -1388,7 +1456,7 @@ def _vlm_candidate_priority(
         )
     ):
         return (0, orig_idx)
-    if "checkbox_hint" in reason_str:
+    if "checkbox_hint" in reason_str or "printed_receipt_verify" in reason_str:
         return (1, orig_idx)
     return (2, orig_idx)
 
@@ -1462,7 +1530,8 @@ async def _run_vlm_on_image(
     if ocr_res is not None and (ocr_res.full_text or "").strip():
         ocr_ref_block = (
             "\n\n[LOCAL CPU OCR REFERENCE — verify directly against the image, especially "
-            "checkboxes ☑/☒, strikethrough, stamps, signatures, alphanumeric codes, and handwriting]\n"
+            "checkboxes ☑/☒, strikethrough, stamps, signatures, narrow quantity (SL) digits, "
+            "totals, alphanumeric codes, and handwriting]\n"
             f"{ocr_res.full_text[:4000]}"
         )
 
@@ -1506,24 +1575,36 @@ async def _run_vlm_on_image(
     if ocr_res is not None and (ocr_res.full_text or "").strip():
         finding["local_ocr_text"] = ocr_res.full_text
 
-    # For clean computer-rendered checkbox tables already parsed with OpenCV ☑/☒ + SWIFT,
-    # skip costly 3-pass FLASH+PRO dual-read unless SWIFT reports stamps/signatures/uncertainty.
-    is_clean_checkbox_table = (
+    # For clean computer-rendered checkbox tables or clean printed POS receipts already cross-checked
+    # by local CPU OCR + SWIFT, skip costly 3-pass FLASH+PRO dual-read unless SWIFT reports stamps,
+    # signatures, uncertainty, or a total disagreement with local OCR.
+    has_uncertainty = bool(
+        (isinstance(finding.get("uncertainty_notes"), list) and any(str(n).strip() for n in finding["uncertainty_notes"]))
+        or (isinstance(finding.get("uncertainty_notes"), str) and finding["uncertainty_notes"].strip())
+    )
+    clean_base = (
         ocr_res is not None
-        and reasons_in == ["checkbox_hint"]
         and not ocr_res.is_handwritten_hint
         and not getattr(ocr_res, "has_red_stamp_hint", False)
         and not bool(finding.get("has_red_stamp"))
         and not bool(finding.get("has_signature"))
-        and not (
-            (isinstance(finding.get("uncertainty_notes"), list) and any(str(n).strip() for n in finding["uncertainty_notes"]))
-            or (isinstance(finding.get("uncertainty_notes"), str) and finding["uncertainty_notes"].strip())
-        )
+        and not has_uncertainty
     )
-    if is_clean_checkbox_table:
+    is_clean_checkbox_table = clean_base and reasons_in == ["checkbox_hint"]
+    is_clean_printed_receipt = (
+        clean_base
+        and reasons_in == ["printed_receipt_verify"]
+        and not _receipt_total_disagrees_with_ocr(finding, ocr_res.full_text)
+    )
+    if is_clean_checkbox_table or is_clean_printed_receipt:
+        single_reason = (
+            "checkbox_single_pass_with_local_ocr"
+            if is_clean_checkbox_table
+            else "printed_receipt_single_pass_with_local_ocr"
+        )
         finding["dual_read"] = {
             "triggered": False,
-            "reasons": ["checkbox_single_pass_with_local_ocr"],
+            "reasons": [single_reason],
             "disagreements": [],
             "pro_tie_break": False,
         }
@@ -2075,7 +2156,8 @@ async def run_ingestion(
         "Analyze the task instruction, extracted texts, spreadsheets, crawled web pages, and OCR/vision findings.\n\n"
         "CRITICAL INTERPRETATION RULES:\n"
         "1. Formulas vs plain values: Phrases like \"bạn được dùng công thức\" / \"bộ chấm sẽ mở file bằng LibreOffice, tính lại mọi công thức rồi so giá trị kết quả\" / \"formulas are allowed\" mean formulas are OPTIONAL/ALLOWED — NOT mandatory. Plain computed values are valid and must NOT be forbidden unless the instruction explicitly requires formulas (e.g., \"bắt buộc dùng công thức\" / \"must use formulas\").\n"
-        "2. Ambiguities discipline: Record ONLY genuine unresolved contradictions, missing required data, legacy encodings, or OCR disagreements in `ambiguities`. Do NOT add self-resolved style remarks, hypothetical edge cases, or speculative notes. Return `[]` if there are no real unresolved ambiguities.\n\n"
+        "2. Ambiguities discipline: Record ONLY genuine unresolved contradictions, missing required data, legacy encodings, or OCR disagreements in `ambiguities`. Do NOT add self-resolved style remarks, hypothetical edge cases, or speculative notes. Return `[]` if there are no real unresolved ambiguities.\n"
+        "3. `is_read_only_app` discipline: Set `is_read_only_app` to `true` ONLY when the instruction explicitly forbids mutating the WEB/GUI application (e.g., \"chỉ tra cứu\", \"việc tra cứu\", \"không tạo, sửa, hủy hay xóa ... trên trang quản trị\"). NEVER set `is_read_only_app=true` because of local input-file immutability guards like \"không sửa tệp gốc\" / read-only `/app/files/`. If the task requires sending/replying to emails or creating/updating/approving/canceling web/GUI records, `is_read_only_app` MUST be `false`.\n\n"
         "Return a SINGLE JSON object with EXACTLY these keys:\n"
         "- task_summary (string): clear summary of goal and deliverables\n"
         "- rules (array of strings): all business/calculation/validation rules verbatim or precisely summarized\n"
@@ -2084,7 +2166,7 @@ async def run_ingestion(
         "- scope_constraints (array of strings): date ranges, filters, entities, read-only rules, explicitly forbidden actions\n"
         "- output_requirements (array of objects): each describing path, format, schema/columns, sheet names, encoding\n"
         "- ambiguities (array of strings): ONLY genuine unresolved contradictions, missing data, OCR disagreements, or legacy encodings\n"
-        "- is_read_only_app (boolean): true if task asks NOT to mutate a web/GUI app\n"
+        "- is_read_only_app (boolean): true ONLY if task forbids mutating a web/GUI app (NEVER for local-file guards like \"không sửa tệp gốc\")\n"
         "- high_complexity (boolean): true if multiple policies/addenda, optimization/scheduling, legacy encodings, OCR disagreements, or >5 exceptions\n\n"
         f"=== SURFACE ===\n{probe.surface.value}\n\n"
         f"=== PROBE SUMMARY ===\n{probe.raw_summary}\n\n"
@@ -2139,6 +2221,9 @@ async def run_ingestion(
         visual_findings=visual_findings,
         web_findings=web_findings,
         ambiguities=merged_ambiguities,
-        is_read_only_app=bool(dossier_raw.get("is_read_only_app", False)),
+        is_read_only_app=_resolve_is_read_only_app(
+            bool(dossier_raw.get("is_read_only_app", False)),
+            instruction,
+        ),
         high_complexity=high_complexity,
     )
