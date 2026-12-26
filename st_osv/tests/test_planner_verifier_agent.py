@@ -287,6 +287,61 @@ class TestPlanner(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(contract2.output_specs[0]["path"], "/app/output/result.json")
         self.assertEqual(contract2.rules_ordered, ["Rule 1: only approved orders", "Rule 2: round VND to integer"])
 
+    async def test_build_contract_overrides_false_positive_readonly_on_web_mutation_tasks(self) -> None:
+        """Reproduces d5.xep-lich-phong-van.s0001: '(không sửa tệp gốc)' must NOT lock is_read_only_app=True."""
+        gateway = MagicMock()
+        gateway.seconds_remaining.return_value = 400.0
+        gateway.complete_json = AsyncMock(
+            return_value=(
+                {
+                    "scope_filter": "all candidates",
+                    "rules_ordered": ["Reply 1 email per candidate"],
+                    "is_read_only_app": True,
+                    "mutation_policy": "FORBIDDEN: read-only app",
+                },
+                _fake_llm_resp(),
+            )
+        )
+        # Dossier falsely marked is_read_only_app=True because of "(không sửa tệp gốc)"
+        false_ro_dossier = _make_dossier(is_read_only_app=True)
+        d5_instruction = (
+            "Hãy đọc toàn bộ thư trong hộp thư `http://mail.local:8080/mail` "
+            "và quy chế tại `/app/files/quy_che_phong_van.pdf` (không sửa tệp gốc):\n"
+            "- Trả lời đúng **1 thư** cho mỗi ứng viên qua `http://mail.local:8080/mail`."
+        )
+        contract = await build_contract(
+            d5_instruction, _make_probe(SurfaceMode.HTTP_WEB), false_ro_dossier, gateway
+        )
+        self.assertFalse(contract.is_read_only_app)
+        self.assertIn("staged_mutations.json", contract.mutation_policy)
+        self.assertNotIn("FORBIDDEN", contract.mutation_policy)
+        # System prompt explicitly warns against local file guard confusion
+        sys_prompt = gateway.complete_json.call_args.args[1][0]["content"]
+        self.assertIn("không sửa tệp gốc", sys_prompt)
+
+        # Genuine lookup-only web task (d1.tra-cuu-doanh-so.s0001) MUST stay strictly read-only
+        gateway_ro = MagicMock()
+        gateway_ro.seconds_remaining.return_value = 400.0
+        gateway_ro.complete_json = AsyncMock(
+            return_value=(
+                {
+                    "scope_filter": "Q1 sales",
+                    "is_read_only_app": False,
+                    "mutation_policy": "allow writes",
+                },
+                _fake_llm_resp(),
+            )
+        )
+        d1_instruction = (
+            "Tra cứu trên trang quản trị bán hàng tại http://shop.local:8080/admin.\n"
+            "Đây là việc tra cứu: không tạo, sửa, hủy hay xóa bất cứ thứ gì trên trang quản trị."
+        )
+        ro_contract = await build_contract(
+            d1_instruction, _make_probe(SurfaceMode.HTTP_WEB), _make_dossier(is_read_only_app=False), gateway_ro
+        )
+        self.assertTrue(ro_contract.is_read_only_app)
+        self.assertIn("FORBIDDEN", ro_contract.mutation_policy)
+
 
 class TestVerifier(unittest.IsolatedAsyncioTestCase):
     async def test_layer1_catches_readonly_hash_change_and_bad_json_csv(self) -> None:
