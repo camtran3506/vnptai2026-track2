@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import tempfile
 import unittest
@@ -14,8 +16,13 @@ from PIL import Image, ImageDraw
 from st_osv.gui_executor import (
     ALLOWED_GUI_HTTP_PATHS,
     GUI_HTTP_TOKEN_PATH,
+    PRO_IMAGE_MAX_DIM,
+    SWIFT_IMAGE_MAX_DIM,
+    SWIFT_PREV_IMAGE_MAX_DIM,
     SWIFT_TIMEOUT_SECONDS,
     ScreenDriver,
+    _PRO_CHECKPOINT_SYSTEM_PROMPT,
+    _REACT_SYSTEM_PROMPT,
     crop_zoom,
     draw_coordinate_grid,
     enforce_image_window,
@@ -139,6 +146,25 @@ def _user_text(messages: list[dict[str, Any]]) -> str:
                 if isinstance(part, dict) and part.get("type") == "text":
                     chunks.append(str(part.get("text", "")))
     return "\n".join(chunks)
+
+
+def _user_image_sizes(messages: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    sizes: list[tuple[int, int]] = []
+    for msg in messages:
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                url = str(part.get("image_url", {}).get("url", ""))
+                prefix = "data:image/png;base64,"
+                if url.startswith(prefix):
+                    raw = base64.b64decode(url[len(prefix):])
+                    with Image.open(io.BytesIO(raw)) as im:
+                        sizes.append(im.size)
+    return sizes
 
 
 class FakeEnvironment:
@@ -663,14 +689,14 @@ class TestRunGuiStageV2(unittest.IsolatedAsyncioTestCase):
                 ["/tmp/work/candidate_output/sub/result.json"],
             )
 
-            # Verify API v1.2, sliding 2-screenshot window, timeout_override=35.0 on SWIFT
-            self.assertEqual(SWIFT_TIMEOUT_SECONDS, 35.0)
+            # Verify API v1.2, sliding 2-screenshot window, timeout_override=55.0 on SWIFT
+            self.assertEqual(SWIFT_TIMEOUT_SECONDS, 55.0)
             for call in gw.calls:
                 self.assertEqual(call["system_images"], 0)
                 self.assertLessEqual(call["total_images"], 2)
                 if call["tier"] == ModelTier.SWIFT:
                     self.assertFalse(call["thinking"])
-                    self.assertEqual(call["timeout_override"], 35.0)
+                    self.assertEqual(call["timeout_override"], 55.0)
                     sys_prompt = call["messages"][0]["content"]
                     self.assertIn("Multi-item throughput", sys_prompt)
                     self.assertIn("do NOT waste turns re-checking already-processed items", sys_prompt)
@@ -817,6 +843,274 @@ class TestRunGuiStageV2(unittest.IsolatedAsyncioTestCase):
             self.assertIn("under 80 words", stuck_call["messages"][0]["content"])
             self.assertEqual(stuck_call["max_tokens"], 8192)
             self.assertEqual(stuck_call["reasoning_effort"], "low")
+
+    async def test_wait_only_turn_captures_fresh_screenshot(self) -> None:
+        """Regression test for s0104: wait-only turns MUST capture a fresh screenshot."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            loading = _make_png(tmp_path / "loading.png", size=(640, 480), color=(240, 240, 240))
+            loaded = _make_png(
+                tmp_path / "loaded.png",
+                size=(640, 480),
+                color=(20, 120, 220),
+                rect=(50, 50, 580, 400),
+                rect_color=(255, 255, 255),
+            )
+            env = FakeEnvironment([loading, loaded, loaded])
+            script = [
+                {
+                    "observation": "PDF loading...",
+                    "actions": [{"type": "wait", "seconds": 0.1}],
+                    "all_done": False,
+                },
+                {
+                    "observation": "PDF finished loading",
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                },
+            ]
+            gw = FakeGateway(script)
+            work_dir = tmp_path / "work"
+            result = await run_gui_stage(
+                env,
+                "Wait for PDF and read it",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                work_dir,
+            )
+
+            self.assertTrue(result.success)
+            # step_01_after.png MUST exist and reflect loaded.png (NOT stale loading.png)
+            after_1 = work_dir / "gui_steps" / "step_01_after.png"
+            self.assertTrue(after_1.exists())
+            self.assertGreater(pixel_diff_ratio(loading, after_1), 0.1)
+            self.assertAlmostEqual(pixel_diff_ratio(loaded, after_1), 0.0, places=5)
+            # Step 2 grid MUST differ substantially from step 1 grid
+            grid_1 = work_dir / "gui_steps" / "step_01_grid.png"
+            grid_2 = work_dir / "gui_steps" / "step_02_grid.png"
+            self.assertGreater(pixel_diff_ratio(grid_1, grid_2), 0.1)
+            # Diff > STUCK_DIFF_THRESHOLD resets waits=0 (no recovery warning on step 2)
+            self.assertNotIn("WAIT LOOP RECOVERY", _user_text(gw.calls[1]["messages"]))
+            self.assertIn("waits=0", _user_text(gw.calls[1]["messages"]))
+
+    async def test_wait_only_turn_capture_error_clears_last_raw_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            s1 = _make_png(tmp_path / "s1.png", size=(640, 480), color=(200, 200, 200))
+            s2 = _make_png(tmp_path / "s2.png", size=(640, 480), color=(20, 180, 90))
+
+            class FailSecondDownloadEnv(FakeEnvironment):
+                def __init__(self, screens: list[Path]) -> None:
+                    super().__init__(screens)
+                    self.dl_count = 0
+
+                async def download_file(self, source_path: str, target_path: Path | str) -> None:
+                    self.dl_count += 1
+                    if self.dl_count == 2:
+                        raise RuntimeError("transient screenshot error")
+                    await super().download_file(source_path, target_path)
+
+            env = FailSecondDownloadEnv([s1, s2, s2])
+            script = [
+                {"observation": "wait", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "recovered", "applied_mutation": True, "actions": [{"type": "done"}], "all_done": True},
+            ]
+            gw = FakeGateway(script)
+            work_dir = tmp_path / "work"
+            await run_gui_stage(
+                env,
+                "Wait with capture error",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                work_dir,
+            )
+            # Because last_raw_path was cleared on error, step 2 MUST take a fresh before screenshot!
+            self.assertTrue((work_dir / "gui_steps" / "step_02_before.png").exists())
+
+    async def test_consecutive_wait_cap_warns_reloads_f5_escalates_and_aborts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            frozen = _make_png(tmp_path / "frozen.png", size=(640, 480), color=(215, 215, 215))
+            env = FakeEnvironment([frozen])
+            # All turns stubbornly emit pure wait on an unchanging screen:
+            #  Step 1: pure wait -> waits=1, stuck=0
+            #  Step 2: pure wait -> waits=2, stuck=0
+            #  Step 3: sees WAIT LOOP RECOVERY -> still waits -> auto F5 #1 -> waits=3, stuck=1
+            #  Step 4: sees WAIT LOOP RECOVERY -> still waits -> auto F5 #2 -> waits=4, stuck=2
+            #  Step 5 (PRO stuck): sees WAIT LOOP RECOVERY -> still waits -> aborts cleanly!
+            script = [
+                {"observation": f"still loading {i}", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False}
+                for i in range(1, 6)
+            ]
+            gw = FakeGateway(script)
+            result = await run_gui_stage(
+                env,
+                "Read frozen PDF",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+
+            self.assertEqual(len(gw.calls), 5)
+            self.assertNotIn("WAIT LOOP RECOVERY", _user_text(gw.calls[0]["messages"]))
+            self.assertNotIn("WAIT LOOP RECOVERY", _user_text(gw.calls[1]["messages"]))
+            self.assertIn("WAIT LOOP RECOVERY", _user_text(gw.calls[2]["messages"]))
+            self.assertIn("WAIT LOOP RECOVERY", _user_text(gw.calls[3]["messages"]))
+            self.assertIn("WAIT LOOP RECOVERY", _user_text(gw.calls[4]["messages"]))
+            self.assertEqual(gw.calls[4]["stage"], "gui_pro_stuck")
+
+            f5_cmds = [c for c in env.commands if '"key": "F5"' in c]
+            self.assertEqual(len(f5_cmds), 2)
+            self.assertTrue(any("Wait loop aborted" in e for e in result.errors))
+
+    async def test_wait_recovery_resets_when_f5_changes_screen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            frozen = _make_png(tmp_path / "frozen.png", size=(640, 480), color=(215, 215, 215))
+            reloaded = _make_png(
+                tmp_path / "reloaded.png",
+                size=(640, 480),
+                color=(20, 140, 60),
+                rect=(80, 80, 560, 400),
+                rect_color=(255, 255, 255),
+            )
+            # step1 before=frozen, after=frozen (waits=1)
+            # step2 after=frozen (waits=2)
+            # step3 auto F5 -> after=reloaded (diff>0 -> waits=0, stuck=0!)
+            # confirm=reloaded
+            env = FakeEnvironment([frozen, frozen, frozen, reloaded, reloaded])
+            script = [
+                {"observation": "w1", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "w2", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "w3", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "loaded after F5", "applied_mutation": True, "actions": [{"type": "done"}], "all_done": True},
+            ]
+            gw = FakeGateway(script)
+            result = await run_gui_stage(
+                env,
+                "Reload stuck PDF",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(result.success)
+            self.assertEqual(len([c for c in env.commands if '"key": "F5"' in c]), 1)
+            self.assertNotIn("WAIT LOOP RECOVERY", _user_text(gw.calls[3]["messages"]))
+            self.assertIn("waits=0", _user_text(gw.calls[3]["messages"]))
+
+    async def test_wait_recovery_survives_driver_exception(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            frozen = _make_png(tmp_path / "frozen.png", size=(640, 480), color=(215, 215, 215))
+
+            class RaiseOnF5Env(FakeEnvironment):
+                async def exec(
+                    self,
+                    command: str,
+                    cwd: str | None = None,
+                    env: dict[str, str] | None = None,
+                    timeout_sec: int | None = None,
+                    user: str | int | None = None,
+                ) -> ExecResult:
+                    if '"key": "F5"' in command:
+                        raise RuntimeError("mock driver boom")
+                    return await super().exec(command, cwd=cwd, env=env, timeout_sec=timeout_sec, user=user)
+
+            env = RaiseOnF5Env([frozen])
+            script = [
+                {"observation": "w1", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "w2", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "w3", "actions": [{"type": "wait", "seconds": 0.1}], "all_done": False},
+                {"observation": "done", "applied_mutation": True, "actions": [{"type": "done"}], "all_done": True},
+            ]
+            gw = FakeGateway(script)
+            result = await run_gui_stage(
+                env,
+                "Mock failure safety",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+            self.assertTrue(result.success)
+            self.assertTrue(any("mock driver boom" in e for e in result.errors))
+
+    def test_policy_first_scope_prompts_and_timeout_constant(self) -> None:
+        self.assertEqual(SWIFT_TIMEOUT_SECONDS, 55.0)
+        for prompt in (_REACT_SYSTEM_PROMPT, _PRO_CHECKPOINT_SYSTEM_PROMPT):
+            self.assertIn("POLICY-FIRST", prompt)
+            self.assertIn("THIET_CON_DAU", prompt)
+            self.assertIn('notes["policies"]', prompt)
+            self.assertIn("STRICT SCOPE FILTERING", prompt)
+            self.assertIn("out-of-scope", prompt)
+
+    async def test_vision_resolution_downscaling_for_swift_vs_pro(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hi1 = _make_png(tmp_path / "hi1.png", size=(1600, 900), color=(230, 230, 230))
+            hi2 = _make_png(
+                tmp_path / "hi2.png",
+                size=(1600, 900),
+                color=(220, 220, 220),
+                rect=(100, 100, 400, 300),
+            )
+            env = FakeEnvironment([hi1, hi2, hi2])
+            script = [
+                {
+                    "observation": "step 1",
+                    "actions": [{"type": "click", "x": 100, "y": 100}],
+                    "all_done": False,
+                },
+                {
+                    "observation": "step 2 requesting pro check",
+                    "request_pro_check": True,
+                    "actions": [{"type": "click", "x": 200, "y": 200}],
+                    "all_done": False,
+                },
+                {
+                    "observation": "pro verified",
+                    "applied_mutation": True,
+                    "actions": [{"type": "done"}],
+                    "all_done": True,
+                },
+            ]
+            gw = FakeGateway(script)
+            await run_gui_stage(
+                env,
+                "Check screenshot scaling",
+                _make_probe(SurfaceMode.GUI_HTTP),
+                _make_dossier(),
+                _make_contract(),
+                gw,
+                tmp_path / "work",
+            )
+
+            # Call 0 (step 1 SWIFT): 1 image, max dim == 1024
+            s1_sizes = _user_image_sizes(gw.calls[0]["messages"])
+            self.assertEqual(len(s1_sizes), 1)
+            self.assertEqual(max(s1_sizes[0]), SWIFT_IMAGE_MAX_DIM)
+
+            # Call 1 (step 2 SWIFT): 2 images, older max dim == 768, latest max dim == 1024
+            s2_sizes = _user_image_sizes(gw.calls[1]["messages"])
+            self.assertEqual(len(s2_sizes), 2)
+            self.assertEqual(max(s2_sizes[0]), SWIFT_PREV_IMAGE_MAX_DIM)
+            self.assertEqual(max(s2_sizes[1]), SWIFT_IMAGE_MAX_DIM)
+
+            # Call 2 (step 2 PRO checkpoint): 2 images, both max dim == 1280
+            p_sizes = _user_image_sizes(gw.calls[2]["messages"])
+            self.assertEqual(len(p_sizes), 2)
+            self.assertEqual(max(p_sizes[0]), PRO_IMAGE_MAX_DIM)
+            self.assertEqual(max(p_sizes[1]), PRO_IMAGE_MAX_DIM)
 
 
 if __name__ == "__main__":

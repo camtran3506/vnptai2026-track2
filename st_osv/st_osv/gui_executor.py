@@ -10,7 +10,7 @@ CRITICAL: GUI tasks are solved exclusively through the visual screen (screenshot
 mouse/keyboard actions). No backend databases or backend API endpoints are ever queried.
 
 ST-OSV v2 Workflow (Unified Adaptive Visual-ReAct Loop):
-- Fast ``ModelTier.SWIFT`` (``thinking=False``, ``timeout_override=35.0``) drives
+- Fast ``ModelTier.SWIFT`` (``thinking=False``, ``timeout_override=55.0``) drives
   navigation, reading, and multi-action form batches (up to 4 primitive actions/turn).
 - Coordinate grid overlay marks the previous click with a bright red crosshair + ``(x,y)``
   label so click offsets are immediately visible.
@@ -69,10 +69,15 @@ MAX_ACTIONS_PER_TURN = 4
 MAX_SCREENSHOT_WINDOW = 2
 MIN_REMAINING_SECONDS = 75.0
 URGENCY_REMAINING_SECONDS = 210.0
-SWIFT_TIMEOUT_SECONDS = 35.0
+SWIFT_TIMEOUT_SECONDS = 55.0
+SWIFT_IMAGE_MAX_DIM = 1024
+SWIFT_PREV_IMAGE_MAX_DIM = 768
+PRO_IMAGE_MAX_DIM = 1280
 STUCK_DIFF_THRESHOLD = 0.002
 STUCK_TRIGGER_COUNT = 2
 MAX_STUCK_ESCALATIONS = 3
+WAIT_TRIGGER_COUNT = 2
+MAX_WAIT_RECOVERIES = 2
 MAX_PRO_CHECKPOINTS = 6
 MAX_NOTES_JSON_CHARS = 18_000
 MAX_HISTORY_LINES = 14
@@ -941,6 +946,35 @@ def enforce_image_window(
     return cleaned
 
 
+def _render_screen_window(
+    window_paths: list[tuple[str, Path]],
+    *,
+    latest_max_dim: int,
+    older_max_dim: int,
+) -> list[tuple[str, str]]:
+    """Encode screenshot window paths with smaller max_dim on older frames."""
+    trimmed = window_paths[-MAX_SCREENSHOT_WINDOW:]
+    rendered: list[tuple[str, str]] = []
+    last_idx = len(trimmed) - 1
+    for idx, (label, path) in enumerate(trimmed):
+        dim = latest_max_dim if idx == last_idx else older_max_dim
+        rendered.append((label, to_data_uri(path, max_dim=dim)))
+    return rendered
+
+
+def _is_pure_wait_batch(driver: ScreenDriver, batch: list[dict[str, Any]]) -> bool:
+    """Return True if ``batch`` is non-empty and every action normalizes to ``wait``."""
+    if not batch:
+        return False
+    for item in batch:
+        try:
+            if driver.normalize_action(item)["type"] != "wait":
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def _build_vision_messages(
     system_prompt: str,
     context_text: str,
@@ -1173,6 +1207,14 @@ _REACT_SYSTEM_PROMPT = (
     "You are an adaptive, strictly screen-only GUI agent.\n"
     "RULES:\n"
     "- Read the gridded screenshot carefully. A red crosshair marks your previous click (x,y).\n"
+    "- POLICY-FIRST (MANDATORY): NEVER click Approve/Reject/Save/Submit or invent/guess reason codes "
+    '(e.g. "THIET_CON_DAU") before reading the policy document and recording its exact rules and exact '
+    'reason codes in `notes["policies"]`.\n'
+    "- STRICT SCOPE FILTERING: Verify the exact target department/entity from `TASK INSTRUCTION` and "
+    "`Scope filter` on BOTH the list view AND the detail view before editing or deciding; immediately "
+    "skip/back out of any out-of-scope row without mutating it.\n"
+    "- NO WAIT LOOPS: Never repeat `wait` more than twice in a row on an unchanged screen; reload "
+    "via `F5` / `ctrl+r`, click reload, scroll, or go back and re-open the link/PDF.\n"
     "- Work adaptively: read pages/policies/items AND fill/save forms efficiently in parallel where visible.\n"
     "- Use `actions` (batch of up to 4 primitive actions, e.g. click input -> ctrl+a -> type value -> wait) "
     "to cut turns sharply!\n"
@@ -1203,6 +1245,12 @@ _PRO_CHECKPOINT_SYSTEM_PROMPT = (
     "You are the senior Decision Checkpoint verifier for a screen-only GUI agent.\n"
     "Verify the exact policy rules, calculations, target items, form field values, and click coordinates "
     "using the screenshot, verbatim task instruction, DecisionContract, CaseDossier, and working notes.\n"
+    "POLICY-FIRST (MANDATORY): NEVER approve, reject, save, submit, or invent/guess any reason code "
+    '(e.g. "THIET_CON_DAU") unless the policy document has been read and its exact rules and exact reason '
+    'codes are recorded in `notes["policies"]`. If policies are missing, direct reading the policy '
+    "document first.\n"
+    "STRICT SCOPE FILTERING: Verify the exact target department/entity from `TASK INSTRUCTION` and "
+    "`Scope filter` on BOTH list and detail views; skip/back out of any out-of-scope row without mutating it.\n"
     "If a red crosshair or 2x zoomed crop is shown, inspect the exact pixel offset and return corrected "
     "ORIGINAL screen coordinates.\n"
     "If ready to act, return up to 4 exact `actions` to execute immediately; otherwise explain exact values "
@@ -1300,7 +1348,7 @@ async def run_gui_stage(
 
     errors: list[str] = []
     history_lines: list[str] = []
-    screen_window: list[tuple[str, str]] = []
+    screen_window_paths: list[tuple[str, Path]] = []
     staged_outputs: list[str] = []
 
     steps_taken = 0
@@ -1309,6 +1357,8 @@ async def run_gui_stage(
     decision_checkpoints = 0
     pro_checked_before_commit = False
     consecutive_stuck = 0
+    consecutive_waits = 0
+    wait_recovery_count = 0
     last_click_xy: tuple[int, int] | None = None
     last_raw_path: Path | None = None
     gui_applied = False
@@ -1341,7 +1391,6 @@ async def run_gui_stage(
 
         grid_path = steps_dir / f"step_{step_idx:02d}_grid.png"
         draw_coordinate_grid(before_path, grid_path, last_click_xy=last_click_xy)
-        grid_uri = to_data_uri(grid_path, max_dim=1280)
 
         urgency_block = ""
         if rem < URGENCY_REMAINING_SECONDS and not gui_applied:
@@ -1351,11 +1400,22 @@ async def run_gui_stage(
                 "and apply/save your changes NOW!\n"
             )
 
+        wait_recovery_block = ""
+        if consecutive_waits >= WAIT_TRIGGER_COUNT:
+            wait_recovery_block = (
+                f"\nWAIT LOOP RECOVERY: {consecutive_waits} consecutive wait-only turns produced "
+                f"no visual change (pixel_diff_ratio < {STUCK_DIFF_THRESHOLD}). "
+                "DO NOT emit another `wait`! Take an active recovery action NOW: "
+                "press `F5` or `ctrl+r` to reload, click the reload button, scroll, "
+                "or go back and re-open the link/PDF.\n"
+            )
+
         base_context = (
             f"Step {step_idx}/{MAX_STEPS} | Surface: {probe.surface.value} "
             f"| Screen: {driver.width}x{driver.height} | Remaining: {rem:.0f}s\n"
             f"Last click crosshair: {last_click_xy} | Saved/applied yet: {gui_applied}\n"
             f"{urgency_block}"
+            f"{wait_recovery_block}"
             f"TASK INSTRUCTION:\n{instruction}\n\n"
             f"Scope filter: {contract.scope_filter}\n"
             f"Mutation policy: {contract.mutation_policy}\n"
@@ -1381,7 +1441,8 @@ async def run_gui_stage(
             box = _zoom_box_around(last_click_xy, driver.width, driver.height)
             zoom_path = steps_dir / f"step_{step_idx:02d}_zoom.png"
             crop_zoom(before_path, zoom_path, box, scale=2.0, annotate=True)
-            zoom_uri = to_data_uri(zoom_path, max_dim=1280)
+            pro_grid_uri = to_data_uri(grid_path, max_dim=PRO_IMAGE_MAX_DIM)
+            zoom_uri = to_data_uri(zoom_path, max_dim=PRO_IMAGE_MAX_DIM)
 
             esc_context = (
                 f"STUCK ESCALATION ({escalation_count}/{MAX_STUCK_ESCALATIONS}): "
@@ -1401,7 +1462,7 @@ async def run_gui_stage(
                 esc_context,
                 history_lines,
                 [
-                    (f"Step {step_idx} FULL GRID ({driver.width}x{driver.height})", grid_uri),
+                    (f"Step {step_idx} FULL GRID ({driver.width}x{driver.height})", pro_grid_uri),
                     (f"Step {step_idx} 2x ZOOM box={box}", zoom_uri),
                 ],
             )
@@ -1418,12 +1479,17 @@ async def run_gui_stage(
                 errors.append(f"PRO stuck escalation error at step {step_idx}: {exc}")
                 break
         else:
-            screen_window.append(
-                (f"Step {step_idx} ({driver.width}x{driver.height})", grid_uri)
+            screen_window_paths.append(
+                (f"Step {step_idx} ({driver.width}x{driver.height})", grid_path)
             )
-            screen_window = screen_window[-MAX_SCREENSHOT_WINDOW:]
+            screen_window_paths = screen_window_paths[-MAX_SCREENSHOT_WINDOW:]
+            swift_window = _render_screen_window(
+                screen_window_paths,
+                latest_max_dim=SWIFT_IMAGE_MAX_DIM,
+                older_max_dim=SWIFT_PREV_IMAGE_MAX_DIM,
+            )
             messages = _build_vision_messages(
-                _REACT_SYSTEM_PROMPT, base_context, history_lines, screen_window
+                _REACT_SYSTEM_PROMPT, base_context, history_lines, swift_window
             )
             try:
                 swift_payload, _ = await gateway.complete_json(
@@ -1471,11 +1537,16 @@ async def run_gui_stage(
                     + f"\nDECISION CONTRACT:\n{json.dumps(contract.to_dict(), ensure_ascii=False)}\n"
                     + f"CASE DOSSIER:\n{json.dumps(dossier.to_dict(), ensure_ascii=False)}\n"
                 )
+                pro_window = _render_screen_window(
+                    screen_window_paths,
+                    latest_max_dim=PRO_IMAGE_MAX_DIM,
+                    older_max_dim=PRO_IMAGE_MAX_DIM,
+                )
                 ckpt_messages = _build_vision_messages(
                     _PRO_CHECKPOINT_SYSTEM_PROMPT,
                     ckpt_context,
                     history_lines,
-                    screen_window,
+                    pro_window,
                 )
                 try:
                     pro_payload, _ = await gateway.complete_json(
@@ -1558,6 +1629,33 @@ async def run_gui_stage(
             )
             continue
 
+        triggered_wait_recovery = False
+        if consecutive_waits >= WAIT_TRIGGER_COUNT and _is_pure_wait_batch(driver, raw_batch):
+            if wait_recovery_count < MAX_WAIT_RECOVERIES:
+                wait_recovery_count += 1
+                triggered_wait_recovery = True
+                raw_batch = [{"type": "key", "key": "F5"}]
+                history_lines.append(
+                    f"Step {step_idx}: [WAIT_RECOVERY {wait_recovery_count}/{MAX_WAIT_RECOVERIES}] "
+                    "forced F5 reload after repeated pure wait"
+                )
+            elif not auto_stuck_esc and escalation_count < MAX_STUCK_ESCALATIONS:
+                consecutive_stuck = STUCK_TRIGGER_COUNT
+                history_lines.append(
+                    f"Step {step_idx}: [WAIT_CAP] repeated wait after {wait_recovery_count} reload "
+                    "recoveries -> escalating to PRO stuck check"
+                )
+                continue
+            else:
+                errors.append(
+                    f"Wait loop aborted at step {step_idx} after {consecutive_waits} consecutive "
+                    f"waits and {wait_recovery_count} reload recoveries"
+                )
+                history_lines.append(
+                    f"Step {step_idx}: [WAIT_CAP] aborted persistent wait loop"
+                )
+                break
+
         steps_taken += 1
         batch_results: list[str] = []
         had_non_wait = False
@@ -1576,7 +1674,12 @@ async def run_gui_stage(
                 batch_results.append("done")
                 break
 
-            act_res = await driver.act(norm_action)
+            try:
+                act_res = await driver.act(norm_action)
+            except Exception as exc:
+                errors.append(f"Action raised at step {step_idx}: {exc}")
+                batch_results.append(f"error({exc})")
+                break
             actions_executed += 1
             xy = _extract_xy(norm_action)
             if xy is not None:
@@ -1603,36 +1706,50 @@ async def run_gui_stage(
 
         obs = str(active_payload.get("observation") or "")[:120]
         prefix = "[PRO_ESC] " if auto_stuck_esc else ("[PRO_CKPT] " if used_pro else "")
+        if triggered_wait_recovery:
+            prefix = f"{prefix}[WAIT_RECOVERY_F5] "
 
-        if had_non_wait:
-            after_path = steps_dir / f"step_{step_idx:02d}_after.png"
-            try:
-                await driver.screenshot(after_path)
-                diff = pixel_diff_ratio(before_path, after_path)
-                last_raw_path = after_path
+        if had_non_wait and not triggered_wait_recovery:
+            consecutive_waits = 0
+
+        # ALWAYS capture a fresh screenshot after EVERY turn (including wait-only turns)
+        # so subsequent steps never re-send a stale frozen screenshot.
+        after_path = steps_dir / f"step_{step_idx:02d}_after.png"
+        try:
+            await driver.screenshot(after_path)
+            diff = pixel_diff_ratio(before_path, after_path)
+            last_raw_path = after_path
+            if diff >= STUCK_DIFF_THRESHOLD:
+                consecutive_waits = 0
+                consecutive_stuck = 0
+            elif triggered_wait_recovery:
+                consecutive_waits += 1
+                if not auto_stuck_esc:
+                    consecutive_stuck += 1
+            elif had_non_wait:
                 if auto_stuck_esc:
                     # Keep consecutive_stuck reset to 0 after gui_pro_stuck so it
                     # can never re-fire on alternating steps.
                     consecutive_stuck = 0
-                elif diff < STUCK_DIFF_THRESHOLD:
-                    consecutive_stuck += 1
                 else:
-                    consecutive_stuck = 0
-                history_lines.append(
-                    f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] "
-                    f"(diff={diff:.4f}, stuck={consecutive_stuck})"
-                )
-            except Exception as exc:
-                errors.append(f"Post-action screenshot failed at step {step_idx}: {exc}")
-                history_lines.append(
-                    f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] "
-                    "(after_capture_err)"
-                )
-                last_raw_path = None
-        else:
+                    consecutive_stuck += 1
+            else:
+                consecutive_waits += 1
+
+            wait_tag = "wait, " if not had_non_wait else ""
             history_lines.append(
-                f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] (wait)"
+                f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] "
+                f"({wait_tag}diff={diff:.4f}, stuck={consecutive_stuck}, waits={consecutive_waits})"
             )
+        except Exception as exc:
+            errors.append(f"Post-action screenshot failed at step {step_idx}: {exc}")
+            if not had_non_wait or triggered_wait_recovery:
+                consecutive_waits += 1
+            history_lines.append(
+                f"Step {step_idx}: {prefix}obs={obs!r} [{'; '.join(batch_results)}] "
+                f"(after_capture_err, waits={consecutive_waits})"
+            )
+            last_raw_path = None
 
     _persist_state_files(notes_path, harvest_path, decisions_path, notes, decisions_payload)
 
