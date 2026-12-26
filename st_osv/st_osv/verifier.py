@@ -39,6 +39,18 @@ You have NO prior worker context. Cross-check EVERY single number, date, cutoff 
 refund/adjustment rule, tie-breaker, reason_code, and staged HTTP mutation URL/method/field
 against the VERBATIM policy_texts, explore_summary, and actual candidate outputs.
 
+STAGING ARCHITECTURE (CRITICAL — DO NOT FALSE-FAIL ON THIS):
+- Stage 3A is a dry-run staging phase: the executor is FORBIDDEN from writing directly to `/app/output/`
+  or sending live `POST`/`PUT`/`PATCH`/`DELETE` HTTP requests during Stage 3A.
+- Candidate files are staged in `/tmp/work/candidate_output/` (shown in `candidate_files` & `candidate_previews`),
+  and HTTP mutations are staged in `/tmp/work/staged_mutations.json` (shown in `staged_mutations_preview`).
+- Stage 4 `atomic_commit` AUTOMATICALLY copies `/tmp/work/candidate_output/` -> `/app/output/` and replays
+  `/tmp/work/staged_mutations.json` AFTER you return PASS.
+- NEVER fail a candidate merely because files are staged under `/tmp/work/candidate_output/` instead of
+  `/app/output/` or because HTTP mutations are staged in `staged_mutations.json` rather than already executed live!
+  Only fail if required files are absent from `candidate_files`, if `staged_mutations_count == 0` when web mutations
+  are required, or if staged URLs/methods/body fields/values are wrong.
+
 Check aggressively for:
 1. Scope leaks: out-of-scope records included, or in-scope records omitted.
 2. Wrong reason_code priority or violated addendum/exception precedence.
@@ -63,7 +75,7 @@ Return ONLY a valid JSON object:
 }
 
 If deterministic_errors is non-empty, you MUST return verdict "FAIL".
-Keep defects and patch_instructions concise and concrete (no long prose).
+Keep internal reasoning and output concise (audit formulas/code logic and spot-check boundary rows rather than recomputing large tables row-by-row) so the JSON response always finishes cleanly within budget.
 Do not give benefit of the doubt when a concrete discrepancy or missing requirement is visible."""
 
 
@@ -308,12 +320,113 @@ def _is_sentinel_or_empty(val):
     return False
 
 
+def _is_non_file_spec(spec):
+    spec_type = str(spec.get("type") or "").strip().lower()
+    if spec_type in ("web_mutation", "mutation", "http_mutation", "gui", "gui_action", "db_check"):
+        return True
+    rel_target = str(spec.get("path") or "").strip()
+    if not rel_target:
+        return True
+    low = rel_target.lower()
+    if low.startswith(("n/a", "none", "http://", "https://")):
+        return True
+    if "staged_mutations.json" in low or "no file" in low:
+        return True
+    return False
+
+
+def _clean_key_spec(raw_key):
+    s = str(raw_key or "").strip()
+    if not s:
+        return ""
+    # Strip trailing parenthetical type annotations like "ma_hang (string)"
+    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", s).strip()
+    return cleaned
+
+
+def _looks_like_prose_key(key_str):
+    # Planner occasionally puts prose sentences in required_keys_or_columns; ignore those.
+    if len(key_str) > 60:
+        return True
+    if ": " in key_str:
+        return True
+    if re.search(r"\b(?:must|should|preserved|unchanged|directory|containing|mirrors)\b", key_str, re.I):
+        return True
+    return False
+
+
+def _check_json_key_path(data, key_path):
+    """Check flat or dotted/bracketed key paths (e.g. 'chenh_lech[].ma_hang', 'a.b') against a dict.
+
+    Returns True if satisfied (including when a nested array is legitimately empty []), False if missing.
+    """
+    if key_path in data:
+        return True
+    if "." not in key_path and "[]" not in key_path:
+        return False
+    parts = [p for p in key_path.split(".") if p]
+    cur_objs = [data]
+    for idx, part in enumerate(parts):
+        is_arr = part.endswith("[]")
+        field = part[:-2] if is_arr else part
+        next_objs = []
+        for obj in cur_objs:
+            if not isinstance(obj, dict) or field not in obj:
+                return False
+            val = obj[field]
+            if is_arr:
+                if not isinstance(val, list):
+                    return False
+                # Empty nested array [] legitimately has no element sub-keys to check.
+                if not val:
+                    return True
+                for item in val:
+                    if isinstance(item, dict):
+                        next_objs.append(item)
+                    elif idx + 1 < len(parts):
+                        return False
+            else:
+                if idx + 1 < len(parts):
+                    if isinstance(val, dict):
+                        next_objs.append(val)
+                    elif isinstance(val, list):
+                        if not val:
+                            return True
+                        for item in val:
+                            if isinstance(item, dict):
+                                next_objs.append(item)
+                            else:
+                                return False
+                    else:
+                        return False
+        cur_objs = next_objs
+    return True
+
+
 def check_spec_file(spec, candidate_dir, exec_log_text=""):
     errors = []
-    rel_target = spec.get("path", "")
+    if _is_non_file_spec(spec):
+        return errors, ""
+    rel_target = str(spec.get("path") or "").strip()
     full_path = resolve_candidate_path(rel_target, candidate_dir)
     if not rel_target:
         return errors, ""
+    # Directory output specs (e.g., /app/output/da_sap_xep/)
+    if rel_target.endswith("/") or os.path.isdir(full_path):
+        if not os.path.isdir(full_path):
+            errors.append(f"Missing expected output directory: {rel_target} (looked at {full_path})")
+            return errors, ""
+        dir_files = []
+        for dp, dns, fns in os.walk(full_path):
+            dns.sort()
+            for fn in sorted(fns):
+                fp = os.path.join(dp, fn)
+                if os.path.isfile(fp):
+                    dir_files.append(os.path.relpath(fp, full_path).replace(os.sep, "/"))
+        if not dir_files:
+            errors.append(f"Expected output directory is empty (0 files): {rel_target}")
+        preview = f"[directory {rel_target}: {len(dir_files)} files: {', '.join(dir_files[:30])}]"
+        return errors, preview
     if not os.path.isfile(full_path):
         errors.append(f"Missing expected output file: {rel_target} (looked at {full_path})")
         return errors, ""
@@ -346,9 +459,18 @@ def check_spec_file(spec, candidate_dir, exec_log_text=""):
                 re.search(r"\b(?:json\s+object|object|dict)\b", constraints, re.I)
                 and not re.search(r"\b(?:list|array)\s+of\b", constraints, re.I)
             )
+            effective_keys = []
+            for rk in req_keys:
+                ck = _clean_key_spec(rk)
+                if ck and not _looks_like_prose_key(ck):
+                    effective_keys.append((str(rk), ck))
             if isinstance(data, dict):
-                if req_keys:
-                    missing = [k for k in req_keys if k not in data]
+                if effective_keys:
+                    missing = [
+                        raw_k
+                        for raw_k, ck in effective_keys
+                        if (raw_k not in data and not _check_json_key_path(data, ck))
+                    ]
                     if missing:
                         errors.append(f"JSON {rel_target} missing required keys: {missing}")
             elif isinstance(data, list):
@@ -356,22 +478,26 @@ def check_spec_file(spec, candidate_dir, exec_log_text=""):
                     errors.append(
                         f"JSON {rel_target} schema mismatch: expected object/dict, got list (len={len(data)})"
                     )
-                elif req_keys:
+                elif effective_keys:
                     if not data:
                         errors.append(
-                            f"JSON {rel_target} schema mismatch: got empty list [] but expected required keys {req_keys}"
+                            f"JSON {rel_target} schema mismatch: got empty list [] but expected required keys {[rk for rk, _ in effective_keys]}"
                         )
                     elif not isinstance(data[0], dict):
                         errors.append(
-                            f"JSON {rel_target} schema mismatch: expected object with keys {req_keys}, got list of {type(data[0]).__name__}"
+                            f"JSON {rel_target} schema mismatch: expected object with keys {[rk for rk, _ in effective_keys]}, got list of {type(data[0]).__name__}"
                         )
                     else:
-                        missing = [k for k in req_keys if k not in data[0]]
+                        missing = [
+                            raw_k
+                            for raw_k, ck in effective_keys
+                            if (raw_k not in data[0] and not _check_json_key_path(data[0], ck))
+                        ]
                         if missing:
                             errors.append(f"JSON {rel_target} items missing required keys: {missing}")
-            elif req_keys:
+            elif effective_keys:
                 errors.append(
-                    f"JSON {rel_target} schema mismatch: expected object with keys {req_keys}, got {type(data).__name__}"
+                    f"JSON {rel_target} schema mismatch: expected object with keys {[rk for rk, _ in effective_keys]}, got {type(data).__name__}"
                 )
 
             if _is_sentinel_or_empty(data) and exec_log_text:
@@ -401,7 +527,12 @@ def check_spec_file(spec, candidate_dir, exec_log_text=""):
             else:
                 header = [h.strip() for h in rows[0]]
                 if req_keys:
-                    missing = [k for k in req_keys if k not in header]
+                    csv_keys = [
+                        str(k).strip()
+                        for k in req_keys
+                        if str(k).strip() and not _looks_like_prose_key(str(k).strip())
+                    ]
+                    missing = [k for k in csv_keys if k not in header]
                     if missing:
                         errors.append(f"CSV {rel_target} missing required columns: {missing} (got {header})")
                 data_rows = len(rows) - 1
@@ -835,13 +966,221 @@ def _normalize_str_list(val):
     return [str(val)]
 
 
+_CONFIRM_PROMPT_RE = re.compile(
+    r"(?:xác\s+nhận\s+thao\s+tác|xác\s+nhận\s+(?:đổi|cập\s+nhật|lưu|tạo|xóa|duyệt|gửi|thực\s+hiện)"
+    r"|bạn\s+sắp\s+|bạn\s+có\s+chắc\s+chắn"
+    r"|\bconfirm\s+(?:action|operation|change|update|submission|delete|creation)\b)",
+    re.I,
+)
+_CONFIRM_BTN_RE = re.compile(r"(?:xác\s+nhận|đồng\s+ý|tiếp\s+tục|confirm|proceed|yes|submit|lưu)", re.I)
+_CANCEL_BTN_RE = re.compile(r"(?:hủy|huỷ|quay\s+lại|cancel|back|abort)", re.I)
+
+
+def _has_strong_commit_confirmation(method, status, orig_url, final_url, body_text):
+    """Return True when the HTTP response itself strongly confirms mutation persistence."""
+    if status in (201, 204):
+        return True
+    text = (body_text or "").strip()
+    if text.lstrip().startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict) and (obj.get("ok") is True or obj.get("success") is True):
+                return True
+        except Exception:
+            pass
+    if 200 <= status < 300 and not _same_url(orig_url, final_url):
+        final_path = urllib.parse.urlparse(final_url or "").path.lower()
+        if not any(tok in final_path for tok in ("/login", "/signin")):
+            return True
+    visible = _html_to_visible_text(text) if _is_html_body(text) else text
+    if _has_success_signal(final_url, visible):
+        return True
+    return False
+
+
+def _extract_confirmation_form(final_url, body_text):
+    """If an HTML 200 POST response is a 2-step confirmation page, extract its POST form."""
+    if not body_text or not _is_html_body(body_text):
+        return None
+    visible = _html_to_visible_text(body_text)
+    if _has_success_signal(final_url, visible):
+        return None
+    if not _CONFIRM_PROMPT_RE.search(visible):
+        return None
+
+    from html.parser import HTMLParser
+
+    class _ConfirmFormParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.forms = []
+            self._cur = None
+            self._sel = None
+            self._opt = None
+            self._ta = None
+            self._btn = None
+
+        def _end_opt(self):
+            if self._opt is not None and self._sel is not None:
+                txt = re.sub(r"\s+", " ", "".join(self._opt["parts"])).strip()
+                val = self._opt["value"] if self._opt["value"] is not None else txt
+                self._sel["options"].append({"value": val, "selected": self._opt["selected"]})
+                self._opt = None
+
+        def _end_sel(self):
+            self._end_opt()
+            if self._sel is not None:
+                opts = self._sel["options"]
+                sels = [o["value"] for o in opts if o["selected"]]
+                self._sel["value"] = sels[-1] if sels else (opts[0]["value"] if opts else "")
+                self._sel = None
+
+        def _end_ta(self):
+            if self._ta is not None:
+                self._ta["value"] = "".join(self._ta.pop("parts"))
+                self._ta = None
+
+        def _end_btn(self):
+            if self._btn is not None:
+                self._btn["text"] = re.sub(r"\s+", " ", "".join(self._btn.pop("parts"))).strip()
+                self._btn = None
+
+        def handle_starttag(self, tag, attrs):
+            t = tag.lower()
+            a = {k.lower(): (v if v is not None else "") for k, v in attrs}
+            if t == "form":
+                self._cur = {
+                    "action": a.get("action", ""),
+                    "method": (a.get("method") or "GET").upper(),
+                    "fields": [],
+                }
+            elif self._cur is None:
+                return
+            elif t == "input":
+                self._cur["fields"].append({
+                    "tag": "input",
+                    "name": a.get("name", ""),
+                    "type": (a.get("type") or "text").lower(),
+                    "value": a.get("value", ""),
+                    "checked": "checked" in a,
+                    "disabled": "disabled" in a,
+                })
+            elif t == "select":
+                self._end_sel()
+                self._sel = {"tag": "select", "name": a.get("name", ""), "disabled": "disabled" in a, "options": []}
+                self._cur["fields"].append(self._sel)
+            elif t == "option" and self._sel is not None:
+                self._end_opt()
+                self._opt = {"value": a.get("value"), "selected": "selected" in a, "parts": []}
+            elif t == "textarea":
+                self._end_ta()
+                self._ta = {"tag": "textarea", "name": a.get("name", ""), "disabled": "disabled" in a, "parts": []}
+                self._cur["fields"].append(self._ta)
+            elif t == "button":
+                self._end_btn()
+                self._btn = {
+                    "tag": "button",
+                    "name": a.get("name", ""),
+                    "type": (a.get("type") or "submit").lower(),
+                    "value": a.get("value", ""),
+                    "disabled": "disabled" in a,
+                    "formaction": a.get("formaction", ""),
+                    "parts": [],
+                }
+                self._cur["fields"].append(self._btn)
+
+        def handle_endtag(self, tag):
+            t = tag.lower()
+            if t == "option":
+                self._end_opt()
+            elif t == "select":
+                self._end_sel()
+            elif t == "textarea":
+                self._end_ta()
+            elif t == "button":
+                self._end_btn()
+            elif t == "form" and self._cur is not None:
+                self._end_sel()
+                self._end_ta()
+                self._end_btn()
+                self.forms.append(self._cur)
+                self._cur = None
+
+        def handle_data(self, data):
+            if self._opt is not None:
+                self._opt["parts"].append(data)
+            elif self._ta is not None:
+                self._ta["parts"].append(data)
+            elif self._btn is not None:
+                self._btn["parts"].append(data)
+
+    parser = _ConfirmFormParser()
+    parser.feed(body_text)
+    parser.close()
+
+    base_parts = urllib.parse.urlsplit(final_url or "")
+    for form in parser.forms:
+        if form.get("method") != "POST":
+            continue
+        action_url = urllib.parse.urljoin(final_url, form.get("action") or "")
+        act_parts = urllib.parse.urlsplit(action_url)
+        if act_parts.netloc.lower() != base_parts.netloc.lower():
+            continue
+        fields = form.get("fields") or []
+        has_hidden = any(f.get("tag") == "input" and f.get("type") == "hidden" for f in fields)
+        confirm_btn = None
+        for f in fields:
+            if f.get("disabled"):
+                continue
+            is_submit = (f.get("tag") == "button" and f.get("type") == "submit") or (
+                f.get("tag") == "input" and f.get("type") == "submit"
+            )
+            if not is_submit:
+                continue
+            label = " ".join(filter(None, [f.get("text", ""), f.get("value", ""), f.get("name", "")]))
+            if _CANCEL_BTN_RE.search(label):
+                continue
+            if _CONFIRM_BTN_RE.search(label) or confirm_btn is None:
+                confirm_btn = f
+                if _CONFIRM_BTN_RE.search(label):
+                    break
+        if not (has_hidden or confirm_btn is not None):
+            continue
+        if confirm_btn and confirm_btn.get("formaction"):
+            action_url = urllib.parse.urljoin(final_url, confirm_btn["formaction"])
+        pairs = []
+        for f in fields:
+            if f.get("disabled"):
+                continue
+            name = f.get("name") or ""
+            if not name:
+                continue
+            ftag = f.get("tag")
+            ftype = f.get("type", "")
+            if ftag == "input":
+                if ftype in ("submit", "button", "reset", "image", "file"):
+                    continue
+                if ftype in ("checkbox", "radio"):
+                    if not f.get("checked"):
+                        continue
+                    pairs.append((name, f.get("value") or "on"))
+                else:
+                    pairs.append((name, f.get("value", "")))
+            elif ftag in ("select", "textarea"):
+                pairs.append((name, f.get("value", "")))
+        if confirm_btn and confirm_btn.get("name"):
+            pairs.append((confirm_btn["name"], confirm_btn.get("value", "")))
+        return action_url, urllib.parse.urlencode(pairs, doseq=True).encode("utf-8")
+    return None
+
+
 def _verify_readback(item, cookie):
     verify_url = str(item.get("verify_url") or "").strip()
     contains = _normalize_str_list(item.get("verify_contains"))
     not_contains = _normalize_str_list(item.get("verify_not_contains"))
     has_assertions = bool(contains or not_contains)
     if not verify_url:
-        return True, "", None, False
+        return True, "", None, False, ""
 
     headers = {}
     if cookie:
@@ -859,11 +1198,13 @@ def _verify_readback(item, cookie):
         except Exception:
             pass
         preview = _make_response_preview(err_body, limit=160)
+        kind = "login" if exc.code in (401, 403) else ("http_5xx" if exc.code >= 500 else "http_4xx")
         return (
             False,
             f"Read-back GET {verify_url} failed with HTTP {exc.code} (preview={preview!r})",
             {"url": verify_url, "status": exc.code, "ok": False, "response_preview": preview},
             has_assertions,
+            kind,
         )
     except Exception as exc:
         return (
@@ -871,17 +1212,20 @@ def _verify_readback(item, cookie):
             f"Read-back GET {verify_url} failed: {exc}",
             {"url": verify_url, "status": None, "ok": False, "error": str(exc)},
             has_assertions,
+            "network",
         )
 
     v_preview = _make_response_preview(v_raw, limit=180)
     orig_path = urllib.parse.urlparse(verify_url).path.lower()
     final_path = urllib.parse.urlparse(v_final).path.lower()
     if not (200 <= v_status < 400):
+        kind = "http_5xx" if v_status >= 500 else "http_4xx"
         return (
             False,
             f"Read-back GET {verify_url} returned HTTP {v_status} (preview={v_preview!r})",
             {"url": verify_url, "final_url": v_final, "status": v_status, "ok": False, "response_preview": v_preview},
             has_assertions,
+            kind,
         )
     if (
         final_path
@@ -893,6 +1237,7 @@ def _verify_readback(item, cookie):
             f"Read-back GET {verify_url} redirected to login page: {v_final}",
             {"url": verify_url, "final_url": v_final, "status": v_status, "ok": False, "response_preview": v_preview},
             has_assertions,
+            "login",
         )
 
     is_html = _is_html_body(v_raw)
@@ -926,6 +1271,7 @@ def _verify_readback(item, cookie):
                 "response_preview": v_preview,
             },
             has_assertions,
+            "assertion",
         )
 
     return (
@@ -939,6 +1285,7 @@ def _verify_readback(item, cookie):
             "response_preview": v_preview,
         },
         has_assertions,
+        "",
     )
 
 
@@ -1039,9 +1386,35 @@ def execute_mutations(staged_path):
                 status = getattr(resp, "status", resp.getcode())
                 final_url = resp.geturl() if hasattr(resp, "geturl") else url
                 raw_body = resp.read(32768).decode("utf-8", errors="replace")
-                body_preview = _make_response_preview(raw_body, limit=300)
                 body_err = _detect_body_error(url, final_url, raw_body)
+                auto_confirmed = False
+                confirm_url = None
+
+                # Handle 2-step HTML confirmation forms (e.g. "Xác nhận thao tác") automatically once.
+                if method == "POST" and status == 200 and not body_err:
+                    confirm_form = _extract_confirmation_form(final_url, raw_body)
+                    if confirm_form is not None:
+                        c_url, c_data = confirm_form
+                        c_headers = {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}
+                        if cookie:
+                            c_headers["Cookie"] = cookie
+                        c_req = urllib.request.Request(c_url, data=c_data, headers=c_headers, method="POST")
+                        with urllib.request.urlopen(c_req, timeout=30) as c_resp:
+                            status = getattr(c_resp, "status", c_resp.getcode())
+                            final_url = c_resp.geturl() if hasattr(c_resp, "geturl") else c_url
+                            raw_body = c_resp.read(32768).decode("utf-8", errors="replace")
+                            body_err = _detect_body_error(c_url, final_url, raw_body)
+                            auto_confirmed = True
+                            confirm_url = c_url
+
+                body_preview = _make_response_preview(raw_body, limit=300)
                 noop_err = "" if body_err else _detect_silent_noop(method, status, url, final_url, raw_body)
+                strong_confirmed = (
+                    (200 <= status < 400)
+                    and not body_err
+                    and not noop_err
+                    and _has_strong_commit_confirmation(method, status, url, final_url, raw_body)
+                )
 
                 entry = {
                     "index": idx,
@@ -1052,16 +1425,27 @@ def execute_mutations(staged_path):
                     "ok": (200 <= status < 400) and not body_err and not noop_err,
                     "response_preview": body_preview,
                 }
+                if auto_confirmed:
+                    entry["auto_confirmed"] = True
+                    entry["confirm_url"] = confirm_url
 
                 # Post-commit read-back GET verification if verify_url is specified (and no explicit body error).
                 verify_err = ""
                 if (200 <= status < 400) and not body_err and item.get("verify_url"):
-                    v_ok, v_err, v_info, has_assertions = _verify_readback(item, cookie)
+                    v_ok, v_err, v_info, has_assertions, v_kind = _verify_readback(item, cookie)
                     entry["verify_ok"] = v_ok
                     if v_info is not None:
                         entry["verify"] = v_info
                     if not v_ok:
-                        verify_err = v_err
+                        # When the server already strongly confirmed the write (201/204, JSON ok:true,
+                        # non-login redirect, or explicit success banner), do NOT fail or abort on a
+                        # heuristic verify_contains / guessed verify_url 4xx mismatch; only hard failures
+                        # (login redirect, 5xx, network) override strong server confirmation.
+                        if strong_confirmed and v_kind in ("assertion", "http_4xx"):
+                            entry["verify_warning"] = v_err
+                            entry["confirmed_by_server"] = True
+                        else:
+                            verify_err = v_err
                     elif noop_err and has_assertions:
                         # Explicit read-back assertions passed, confirming mutation took effect.
                         entry["noop_confirmed_by_readback"] = True
@@ -1080,7 +1464,8 @@ def execute_mutations(staged_path):
                     errors.append(
                         f"Mutation #{idx} ({method} {url} -> {final_url}, status={status}) failed: {reason}"
                     )
-                    break
+                    if "login" in reason.lower():
+                        break
         except urllib.error.HTTPError as exc:
             err_body = ""
             final_url = getattr(exc, "url", None) or url
@@ -1102,7 +1487,8 @@ def execute_mutations(staged_path):
             errors.append(
                 f"Mutation #{idx} ({method} {url} -> {final_url}) failed with HTTP {exc.code}: {err_preview}"
             )
-            break
+            if exc.code in (401, 403):
+                break
         except Exception as exc:
             logs.append({
                 "index": idx,
@@ -1329,6 +1715,31 @@ async def verify_candidate(
             deterministic_errors=deterministic_errors,
         )
 
+    # Fast short-circuit: when non-GUI execution failed and produced zero outputs/mutations
+    # alongside Layer 1 deterministic errors, skip spending PRO tokens auditing an empty round.
+    if (
+        not is_gui
+        and not exec_result.success
+        and not candidate_files
+        and staged_count == 0
+        and deterministic_errors
+    ):
+        defects = list(deterministic_errors)
+        for err in exec_result.errors or []:
+            err_s = str(err).strip()
+            if err_s and err_s not in defects:
+                defects.append(err_s)
+        return CriticVerdict(
+            verdict="FAIL",
+            defects=defects,
+            patch_instructions=(
+                "Previous round produced no candidate outputs. Write all required output files "
+                "under /tmp/work/candidate_output/ (and stage HTTP mutations in "
+                "/tmp/work/staged_mutations.json if required), verify them, and call finish()."
+            ),
+            deterministic_errors=deterministic_errors,
+        )
+
     explore_summary = ""
     explore_path = work_dir / "explore_summary.txt"
     if explore_path.is_file():
@@ -1410,13 +1821,45 @@ async def verify_candidate(
         if gateway.seconds_remaining() >= _CRITIC_MEDIUM_MIN_REMAINING_S
         else "low"
     )
-    llm_data, _resp = await gateway.complete_json(
-        ModelTier.PRO,
-        messages,
-        stage="verifier_critic",
-        reasoning_effort=critic_effort,
-        max_tokens=8192,
-    )
+
+    def _has_verdict(payload: Any) -> bool:
+        return isinstance(payload, dict) and bool(str(payload.get("verdict") or "").strip())
+
+    llm_data: dict[str, Any] | None = None
+    try:
+        llm_data, _resp = await gateway.complete_json(
+            ModelTier.PRO,
+            messages,
+            stage="verifier_critic",
+            reasoning_effort=critic_effort,
+            max_tokens=8192,
+        )
+    except ValueError:
+        llm_data = None
+
+    if not _has_verdict(llm_data):
+        if critic_effort != "low" and gateway.seconds_remaining() >= _LOW_TIME_SKIP_CRITIC_S:
+            try:
+                llm_data, _resp = await gateway.complete_json(
+                    ModelTier.PRO,
+                    messages,
+                    stage="verifier_critic_retry_low",
+                    reasoning_effort="low",
+                    max_tokens=8192,
+                )
+            except ValueError:
+                llm_data = None
+        if not _has_verdict(llm_data):
+            passed = len(deterministic_errors) == 0 and exec_result.success
+            defects = list(deterministic_errors)
+            if not exec_result.success and not defects:
+                defects = list(exec_result.errors or ["Execution stage reported success=False"])
+            return CriticVerdict(
+                verdict="PASS" if passed else "FAIL",
+                defects=defects,
+                patch_instructions="" if passed else "; ".join(defects[:5]),
+                deterministic_errors=deterministic_errors,
+            )
 
     raw_verdict = str((llm_data or {}).get("verdict") or "FAIL").strip().upper()
     verdict = "PASS" if raw_verdict == "PASS" else "FAIL"

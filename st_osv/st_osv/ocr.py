@@ -39,6 +39,15 @@ REQUIRED_MODEL_FILES: tuple[str, ...] = (
     "vocab.txt",
 )
 
+_CHECKBOX_SYMBOLS: tuple[str, ...] = (
+    "✓",
+    "✔",
+    "✗",
+    "✘",
+    "☑",
+    "☒",
+)
+
 _CHECKBOX_PHRASES: tuple[str, ...] = (
     "dấu tích",
     "dau tich",
@@ -52,12 +61,15 @@ _CHECKBOX_PHRASES: tuple[str, ...] = (
     "chi dung dong",
     "dấu kiểm soát",
     "dau kiem soat",
-    "✓",
-    "✔",
-    "✗",
-    "✘",
-    "☑",
-    "☒",
+) + _CHECKBOX_SYMBOLS
+
+_CHECKBOX_BOILERPLATE_MARKERS: tuple[str, ...] = (
+    "đọc đủ cả",
+    "doc du ca",
+    "nằm ở một trong các trang",
+    "nam o mot trong cac trang",
+    "xem ở trang",
+    "xem o trang",
 )
 
 _HANDWRITTEN_KEYWORDS: tuple[str, ...] = (
@@ -71,6 +83,15 @@ _HANDWRITTEN_KEYWORDS: tuple[str, ...] = (
     "viết bằng chữ",
     "mẫu số 01-tt",
 )
+
+
+@dataclass
+class CheckboxMark:
+    """Visually detected square checkbox icon classified locally via OpenCV."""
+
+    symbol: str  # "☑" or "☒"
+    bbox: tuple[int, int, int, int]  # (x0, y0, x1, y1)
+    center: tuple[int, int]  # (cx, cy)
 
 
 @dataclass
@@ -96,6 +117,8 @@ class OCRResult:
     has_checkbox_hint: bool
     is_handwritten_hint: bool
     image_size: tuple[int, int]  # (width, height)
+    checkbox_count: int = 0
+    has_red_stamp_hint: bool = False
 
     def format_grounded_index(self, max_chars: int = 2400) -> str:
         """Format OCR text with original-pixel center coordinates, grouped by row."""
@@ -332,15 +355,128 @@ def preprocess_vietocr_crop(crop_bgr: Any, *, max_width: int = 512) -> Any:
     return (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
 
 
-def detect_checkbox_hint(img_bgr: Any, full_text: str) -> bool:
-    """Return True when image/text likely contains checkbox icons (☑/☒) needing VLM check."""
-    text_norm = _normalize_match_text(full_text)
-    if any(phrase in text_norm for phrase in _CHECKBOX_PHRASES):
-        return True
+def detect_checkbox_marks(img_bgr: Any) -> list[CheckboxMark]:
+    """Detect drawn square checkbox icons and classify each as ☑ (checked) or ☒ (crossed).
 
+    Uses binary outer contours with strict 4-side frame darkness, light outer halo,
+    and interior symmetry/corner ink classification so single-checkbox tables are
+    captured reliably while inline font glyphs and prose text produce zero false positives.
+    """
     if img_bgr is None:
+        return []
+    try:
+        import cv2
+        import numpy as np
+
+        gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY) if img_bgr.ndim == 3 else img_bgr
+        h_img, w_img = gray.shape[:2]
+        if h_img < 20 or w_img < 20:
+            return []
+
+        bw = (gray < 170).astype(np.uint8) * 255
+        contours, hier = cv2.findContours(bw, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+        if hier is None:
+            return []
+
+        cands: list[tuple[int, int, int, int, str]] = []
+        for idx, cnt in enumerate(contours):
+            if hier[0][idx][3] != -1:  # outer contours only
+                continue
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (15 <= w <= 44 and 15 <= h <= 44):
+                continue
+            aspect = w / float(h)
+            if not (0.85 <= aspect <= 1.18):
+                continue
+            if cv2.contourArea(cnt) / float(w * h) < 0.75:
+                continue
+
+            patch = gray[y : y + h, x : x + w]
+            corner = max(2, int(round(min(w, h) * 0.16)))
+            if corner * 2 >= min(w, h):
+                continue
+            side_scores = (
+                float(np.mean(patch[:2, corner:-corner].min(axis=0) < 165)),
+                float(np.mean(patch[-2:, corner:-corner].min(axis=0) < 165)),
+                float(np.mean(patch[corner:-corner, :2].min(axis=1) < 165)),
+                float(np.mean(patch[corner:-corner, -2:].min(axis=1) < 165)),
+            )
+            if min(side_scores) < 0.85:
+                continue
+
+            # Surrounding 3px halo must be mostly light (excludes solid blocks / letters in words)
+            pad_out = 3
+            y0o, y1o = max(0, y - pad_out), min(h_img, y + h + pad_out)
+            x0o, x1o = max(0, x - pad_out), min(w_img, x + w + pad_out)
+            halo_mask = np.ones((y1o - y0o, x1o - x0o), dtype=bool)
+            halo_mask[y - y0o : y + h - y0o, x - x0o : x + w - x0o] = False
+            halo_vals = gray[y0o:y1o, x0o:x1o][halo_mask]
+            if halo_vals.size and float(np.mean(halo_vals > 170)) < 0.80:
+                continue
+
+            pad = max(3, int(round(min(w, h) * 0.18)))
+            inner = patch[pad : h - pad, pad : w - pad]
+            if inner.size < 25:
+                continue
+            if float(np.mean(inner > 170)) < 0.45:
+                continue
+            if float(np.mean(inner < 155)) < 0.06:
+                continue
+
+            mask = (cv2.resize(inner, (20, 20), interpolation=cv2.INTER_AREA) < 160).astype(np.float32)
+            total_ink = float(np.sum(mask))
+            flip_h = float(np.sum(mask * mask[:, ::-1]) / max(1e-5, total_ink))
+            tl = float(mask[:7, :7].mean())
+            br = float(mask[13:, 13:].mean())
+            sym = "☒" if (flip_h >= 0.60 and min(tl, br) >= 0.08) else "☑"
+            cands.append((x, y, w, h, sym))
+
+        dedup: list[tuple[int, int, int, int, str]] = []
+        for cand in sorted(cands, key=lambda t: -(t[2] * t[3])):
+            cx = cand[0] + cand[2] * 0.5
+            cy = cand[1] + cand[3] * 0.5
+            if all(
+                abs(cx - (d[0] + d[2] * 0.5)) > 10 or abs(cy - (d[1] + d[3] * 0.5)) > 10
+                for d in dedup
+            ):
+                dedup.append(cand)
+        dedup.sort(key=lambda t: (t[1], t[0]))
+        return [
+            CheckboxMark(
+                symbol=sym,
+                bbox=(x, y, x + w, y + h),
+                center=(x + w // 2, y + h // 2),
+            )
+            for x, y, w, h, sym in dedup
+        ]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def detect_red_stamp_hint(img_bgr: Any) -> bool:
+    """Return True when image contains saturated crimson/red ink (stamps/seals).
+
+    Requires G and B to stay close (|G - B| <= 45) so warm orange/sepia subpixel
+    anti-aliasing fringes on printed PDF text never trigger false positives.
+    """
+    if img_bgr is None or getattr(img_bgr, "ndim", 0) != 3 or img_bgr.shape[2] < 3:
+        return False
+    try:
+        import numpy as np
+
+        b = img_bgr[:, :, 0].astype(np.int16)
+        g = img_bgr[:, :, 1].astype(np.int16)
+        r = img_bgr[:, :, 2].astype(np.int16)
+        red_mask = (r >= 150) & ((r - g) >= 80) & ((r - b) >= 80) & (np.abs(g - b) <= 45)
+        return float(np.mean(red_mask)) >= 0.0003
+    except Exception:  # noqa: BLE001
         return False
 
+
+def _has_aligned_hollow_checkbox_column(img_bgr: Any) -> bool:
+    """Fallback visual check for >=2 vertically aligned empty/hollow square checkboxes."""
+    if img_bgr is None:
+        return False
     try:
         import cv2
         import numpy as np
@@ -357,7 +493,7 @@ def detect_checkbox_hint(img_bgr: Any, full_text: str) -> bool:
             if len(approx) != 4 or not cv2.isContourConvex(approx):
                 continue
             x, y, w, h = cv2.boundingRect(approx)
-            if not (13 <= w <= 38 and 13 <= h <= 38):
+            if not (15 <= w <= 38 and 15 <= h <= 38):
                 continue
             aspect = w / float(h)
             if not (0.85 <= aspect <= 1.18):
@@ -373,14 +509,12 @@ def detect_checkbox_hint(img_bgr: Any, full_text: str) -> bool:
             if edge_dark >= 0.45 and inner_light >= 0.40:
                 boxes.append((x, y, w, h))
 
-        # Deduplicate near-identical contours (inner & outer borders of the same checkbox)
         dedup: list[tuple[int, int, int, int]] = []
         for bx in boxes:
             cx, cy = bx[0] + bx[2] * 0.5, bx[1] + bx[3] * 0.5
             if all(abs(cx - (dx + dw * 0.5)) > 12 or abs(cy - (dy + dh * 0.5)) > 12 for dx, dy, dw, dh in dedup):
                 dedup.append(bx)
 
-        # Look for >=2 square checkbox-sized boxes aligned vertically in a column
         for i in range(len(dedup)):
             cx_i = dedup[i][0] + dedup[i][2] * 0.5
             aligned = 1
@@ -393,6 +527,36 @@ def detect_checkbox_hint(img_bgr: Any, full_text: str) -> bool:
     except Exception:  # noqa: BLE001
         return False
     return False
+
+
+def detect_checkbox_hint(
+    img_bgr: Any,
+    full_text: str,
+    *,
+    precomputed_marks: list[CheckboxMark] | None = None,
+) -> bool:
+    """Return True when image/text likely contains checkbox icons (☑/☒) needing VLM check."""
+    marks = precomputed_marks if precomputed_marks is not None else detect_checkbox_marks(img_bgr)
+    if marks:
+        return True
+    if _has_aligned_hollow_checkbox_column(img_bgr):
+        return True
+
+    if any(sym in (full_text or "") for sym in _CHECKBOX_SYMBOLS):
+        return True
+
+    text_norm = _normalize_match_text(full_text)
+    if not any(phrase in text_norm for phrase in _CHECKBOX_PHRASES):
+        return False
+
+    # Avoid false positives on prose policies or boilerplate instruction pages that merely
+    # reference "dấu tích" / "dấu chéo" while containing zero visual checkbox icons.
+    if img_bgr is not None:
+        if len(text_norm) >= 350:
+            return False
+        if any(marker in text_norm for marker in _CHECKBOX_BOILERPLATE_MARKERS):
+            return False
+    return True
 
 
 def detect_handwritten_hint(img_bgr: Any, source_label: str, full_text: str) -> bool:
@@ -495,69 +659,131 @@ class LocalOCREngine:
         source_label: str = "",
         max_boxes: int | None = None,
     ) -> OCRResult:
-        """Run detection + recognition on an OpenCV BGR image."""
+        """Run detection + recognition on an OpenCV BGR image (thread-safe, lock-free)."""
         import numpy as np
 
         h, w = img_bgr.shape[:2]
-        with self._lock:
-            t_det0 = time.perf_counter()
-            dt_boxes, _ = self._det(img_bgr)
-            det_s = time.perf_counter() - t_det0
+        cb_marks = detect_checkbox_marks(img_bgr)
+        used_cb: set[int] = set()
 
-            grouped_rows = sort_and_group_boxes(dt_boxes)
-            lines: list[OCRLine] = []
-            row_texts: list[str] = []
+        t_det0 = time.perf_counter()
+        dt_boxes, _ = self._det(img_bgr)
+        det_s = time.perf_counter() - t_det0
 
-            t_rec0 = time.perf_counter()
-            processed = 0
-            stop = False
-            for row in grouped_rows:
-                parts: list[str] = []
-                for quad in row:
-                    if max_boxes is not None and processed >= max_boxes:
-                        stop = True
-                        break
-                    crop = get_rotate_crop_image(img_bgr, quad)
-                    txt = self._decode_crop(crop)
-                    processed += 1
-                    if not txt:
+        grouped_rows = sort_and_group_boxes(dt_boxes)
+        lines: list[OCRLine] = []
+
+        t_rec0 = time.perf_counter()
+        processed = 0
+        stop = False
+        for row in grouped_rows:
+            for quad in row:
+                if max_boxes is not None and processed >= max_boxes:
+                    stop = True
+                    break
+                xs = quad[:, 0]
+                ys = quad[:, 1]
+                x0 = max(0, int(round(float(np.min(xs)))))
+                y0 = max(0, int(round(float(np.min(ys)))))
+                x1 = min(w, int(round(float(np.max(xs)))))
+                y1 = min(h, int(round(float(np.max(ys)))))
+                cx = (x0 + x1) // 2
+                cy = (y0 + y1) // 2
+                qw = max(1, x1 - x0)
+                qh = max(1, y1 - y0)
+
+                matched_cb_idx: int | None = None
+                for cb_idx, cb in enumerate(cb_marks):
+                    if cb_idx in used_cb:
                         continue
-                    xs = quad[:, 0]
-                    ys = quad[:, 1]
-                    x0 = max(0, int(round(float(np.min(xs)))))
-                    y0 = max(0, int(round(float(np.min(ys)))))
-                    x1 = min(w, int(round(float(np.max(xs)))))
-                    y1 = min(h, int(round(float(np.max(ys)))))
-                    cx = (x0 + x1) // 2
-                    cy = (y0 + y1) // 2
+                    cb_x0, cb_y0, cb_x1, cb_y1 = cb.bbox
+                    cb_w = max(1, cb_x1 - cb_x0)
+                    cb_h = max(1, cb_y1 - cb_y0)
+                    if qw > max(48, int(cb_w * 2.5)) or qh > max(48, int(cb_h * 2.5)):
+                        continue
+                    in_quad = (x0 - 6 <= cb.center[0] <= x1 + 6) and (y0 - 6 <= cb.center[1] <= y1 + 6)
+                    in_cb = (cb_x0 - 6 <= cx <= cb_x1 + 6) and (cb_y0 - 6 <= cy <= cb_y1 + 6)
+                    if in_quad or in_cb:
+                        matched_cb_idx = cb_idx
+                        break
+
+                if matched_cb_idx is not None:
+                    used_cb.add(matched_cb_idx)
+                    cb = cb_marks[matched_cb_idx]
                     lines.append(
                         OCRLine(
-                            text=txt,
-                            bbox=(x0, y0, x1, y1),
-                            center=(cx, cy),
+                            text=cb.symbol,
+                            bbox=cb.bbox,
+                            center=cb.center,
                             quad=[[float(px), float(py)] for px, py in quad.tolist()],
                         )
                     )
-                    parts.append(txt)
-                if parts:
-                    row_texts.append(" | ".join(parts))
-                if stop:
+                    processed += 1
+                    continue
+
+                crop = get_rotate_crop_image(img_bgr, quad)
+                txt = self._decode_crop(crop)
+                processed += 1
+                if not txt:
+                    continue
+                lines.append(
+                    OCRLine(
+                        text=txt,
+                        bbox=(x0, y0, x1, y1),
+                        center=(cx, cy),
+                        quad=[[float(px), float(py)] for px, py in quad.tolist()],
+                    )
+                )
+            if stop:
+                break
+        rec_s = time.perf_counter() - t_rec0
+
+        # Inject any visually detected checkboxes missed by the text detector
+        for cb_idx, cb in enumerate(cb_marks):
+            if cb_idx not in used_cb:
+                lines.append(OCRLine(text=cb.symbol, bbox=cb.bbox, center=cb.center))
+
+        # Group lines into horizontal rows sorted top-to-bottom, left-to-right
+        lines_sorted = sorted(lines, key=lambda ln: (ln.center[1], ln.bbox[0]))
+        grouped_lines: list[list[OCRLine]] = []
+        for ln in lines_sorted:
+            lh = max(1, ln.bbox[3] - ln.bbox[1])
+            placed = False
+            for grow in grouped_lines:
+                ry = sum(x.center[1] for x in grow) / len(grow)
+                rh = sum(max(1, x.bbox[3] - x.bbox[1]) for x in grow) / len(grow)
+                if abs(ln.center[1] - ry) < 0.5 * max(lh, rh, 10.0):
+                    grow.append(ln)
+                    placed = True
                     break
-            rec_s = time.perf_counter() - t_rec0
+            if not placed:
+                grouped_lines.append([ln])
+
+        ordered_lines: list[OCRLine] = []
+        row_texts: list[str] = []
+        for grow in grouped_lines:
+            grow.sort(key=lambda ln: ln.bbox[0])
+            ordered_lines.extend(grow)
+            parts = [ln.text for ln in grow if ln.text.strip()]
+            if parts:
+                row_texts.append(" | ".join(parts))
 
         full_text = "\n".join(row_texts)
-        has_cb = detect_checkbox_hint(img_bgr, full_text)
+        has_cb = detect_checkbox_hint(img_bgr, full_text, precomputed_marks=cb_marks)
         is_hw = detect_handwritten_hint(img_bgr, source_label, full_text)
+        has_red = detect_red_stamp_hint(img_bgr)
         return OCRResult(
-            lines=lines,
+            lines=ordered_lines,
             rows=row_texts,
             full_text=full_text,
-            box_count=len(lines),
+            box_count=len(ordered_lines),
             det_s=round(det_s, 3),
             rec_s=round(rec_s, 3),
             has_checkbox_hint=has_cb,
             is_handwritten_hint=is_hw,
             image_size=(w, h),
+            checkbox_count=len(cb_marks),
+            has_red_stamp_hint=has_red,
         )
 
     def ocr_image(
@@ -717,6 +943,7 @@ async def render_pdf_pages_async(
 
 __all__ = [
     "REQUIRED_MODEL_FILES",
+    "CheckboxMark",
     "OCRLine",
     "OCRResult",
     "LocalOCREngine",
@@ -725,6 +952,8 @@ __all__ = [
     "sort_and_group_boxes",
     "split_wide_crop",
     "preprocess_vietocr_crop",
+    "detect_checkbox_marks",
+    "detect_red_stamp_hint",
     "detect_checkbox_hint",
     "detect_handwritten_hint",
     "get_ocr_engine",
