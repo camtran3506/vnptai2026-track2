@@ -329,13 +329,12 @@ class STOSVAgent(BaseAgent):
                     ok, summary = await commit_fn(environment, probe, best_exec)
                     committed = ok
                     logger.info("Atomic commit ok=%s summary=%s", ok, summary)
-                    if last_verdict is not None:
-                        context.metadata = {
-                            **(context.metadata or {}),
-                            "critic_verdict": last_verdict.verdict,
-                            "commit_ok": ok,
-                            "commit_summary": summary,
-                        }
+                    context.metadata = {
+                        **(context.metadata or {}),
+                        "critic_verdict": last_verdict.verdict if last_verdict is not None else "SKIPPED",
+                        "commit_ok": ok,
+                        "commit_summary": summary,
+                    }
         except _INFRA_ERRORS:
             # Let unrecovered infrastructure errors propagate so Harbor/track2 can retry.
             if best_exec is not None and probe is not None and not committed:

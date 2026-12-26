@@ -835,6 +835,52 @@ class TestAtomicCommit(unittest.IsolatedAsyncioTestCase):
         self.assertIn("application/x-www-form-urlencoded", script)
         self.assertIn("application/json", script)
 
+    async def test_atomic_commit_logs_sanitized_response_preview_when_ok(self) -> None:
+        env = MagicMock()
+        long_preview = "Đã cập nhật giá\n   cho sản phẩm SP123456 " + ("x" * 160)
+        payload = {
+            "ok": True,
+            "copied": [],
+            "mutations": [
+                {
+                    "index": 0,
+                    "method": "POST",
+                    "url": "http://shop.local/doi-gia",
+                    "final_url": "http://shop.local/doi-gia?da_luu=1",
+                    "status": 200,
+                    "ok": True,
+                    "verify_ok": True,
+                    "response_preview": long_preview,
+                }
+            ],
+            "errors": [],
+        }
+        env.exec = AsyncMock(
+            return_value=SimpleNamespace(
+                stdout=_COMMIT_MARKER + json.dumps(payload, ensure_ascii=False),
+                stderr="",
+                return_code=0,
+            )
+        )
+        probe = _make_probe(surface=SurfaceMode.HTTP_WEB)
+        exec_res = ExecutionResult(
+            success=True,
+            candidate_output_dir="/tmp/work/candidate_output",
+            staged_mutations_path="/tmp/work/staged_mutations.json",
+            gui_applied=False,
+            stdout_summary="ok",
+            errors=[],
+            artifacts_notes={},
+        )
+        ok, summary = await atomic_commit(env, probe, exec_res)
+        self.assertTrue(ok)
+        self.assertIn("verify_ok=True", summary)
+        self.assertIn("preview='Đã cập nhật giá cho sản phẩm SP123456 ", summary)
+        self.assertNotIn("\n", summary)
+        # Verify truncated at 120 chars inside preview='...'
+        preview_val = summary.split("preview='", 1)[1].rsplit("'", 1)[0]
+        self.assertLessEqual(len(preview_val), 120)
+
     async def test_atomic_commit_gui_surface_never_runs_mutations(self) -> None:
         env = MagicMock()
         captured_cmds: list[str] = []
@@ -1027,6 +1073,365 @@ class TestAtomicCommit(unittest.IsolatedAsyncioTestCase):
             server.shutdown()
             server.server_close()
 
+    async def test_detect_body_error_html_vietnamese_and_banner_guards(self) -> None:
+        from st_osv.verifier import _COMMIT_SCRIPT
+
+        script = _COMMIT_SCRIPT.replace(
+            "__CONFIG_B64__",
+            base64.b64encode(json.dumps({"candidate_output_dir": "/nonexistent", "run_mutations": False}).encode("utf-8")).decode("ascii"),
+        ).replace("__MARKER__", _COMMIT_MARKER)
+        ns: dict = {}
+        exec(script, ns)
+        detect = ns["_detect_body_error"]
+
+        # Banner classes that MUST fail
+        for html_body in (
+            '<html><body><div class="alert alert-danger">Yêu cầu không hợp lệ</div></body></html>',
+            '<html><body><div class="alert-warning">Chưa có thay đổi nào</div></body></html>',
+            '<html><body><div class="flash">Thiếu mã hàng hóa</div></body></html>',
+            '<html><body><div class="notice msg-err">Không tìm thấy sản phẩm</div></body></html>',
+            '<html><body><span class="loi">Giá bán không hợp lệ</span></body></html>',
+            '<html><body><p class="fail">Cập nhật thất bại</p></body></html>',
+            '<html><body><div class="invalid">Dữ liệu sai</div></body></html>',
+            '<html><body><div role="alert">Có lỗi khi lưu</div></body></html>',
+            '<html><body><div class="danger">Bị chặn</div></body></html>',
+            '<html><body><div class="warning">Vui lòng kiểm tra lại</div></body></html>',
+        ):
+            self.assertTrue(detect("http://x/a", "http://x/a", html_body), f"Expected error for {html_body}")
+
+        # Visible text error phrases WITHOUT banner classes that MUST fail
+        for html_body in (
+            "<html><body><p>Có lỗi xảy ra khi cập nhật giá</p></body></html>",
+            "<html><body><p>Lỗi: Giá bán phải lớn hơn 0</p></body></html>",
+            "<html><body><p>Không tìm thấy sản phẩm SP999999</p></body></html>",
+            "<html><body><p>Thiếu trường bắt buộc: gia_ban</p></body></html>",
+            "<html><body><p>Cập nhật thất bại!</p></body></html>",
+            "<html><body><p>Từ chối truy cập</p></body></html>",
+            "<html><body><p>Invalid CSRF token</p></body></html>",
+            "<html><body><p>Bad Request</p></body></html>",
+            "<html><body><p>403 Forbidden</p></body></html>",
+            "<html><body><p>Unauthorized</p></body></html>",
+        ):
+            self.assertTrue(detect("http://x/a", "http://x/a", html_body), f"Expected error for {html_body}")
+
+        # Benign HTML / CSS / JS / success banners that MUST NOT false-positive
+        for html_body in (
+            '<html><head><style>.alert-danger { color: red; } .error { display: block; }</style></head>'
+            '<body><script>const err = "không hợp lệ"; const msg = "Invalid CSRF";</script>'
+            '<div class="alert alert-success">Đã lưu thành công</div></body></html>',
+            '<html><body><div class="flash flash-success">Đã cập nhật thành công</div>'
+            '<button type="submit">Từ chối</button>'
+            '<table><tr><td>Hàng lỗi nhẹ</td><td>Đang xử lý</td></tr></table></body></html>',
+            '<html><body><span class="text-danger">*</span><div class="alert-info">Lưu ý: đơn vị VND</div></body></html>',
+            '<html><body><div class="alert alert-danger" style="display:none">Ẩn</div><p>Đã lưu</p></body></html>',
+            '<html><body><div class="notice">Hoàn tất cập nhật 4 mặt hàng thành công</div></body></html>',
+        ):
+            self.assertEqual(detect("http://x/a", "http://x/a", html_body), "", f"Unexpected false positive for {html_body}")
+
+    async def test_silent_noop_and_readback_get_verification(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import urllib.parse
+
+        from st_osv.verifier import _COMMIT_SCRIPT
+
+        state = {"SP773139": 524000}
+        seen_cookies: list[str | None] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                form = urllib.parse.parse_qs(raw)
+                if self.path == "/quan-ly/hang-hoa/doi-gia-noop":
+                    # Silent HTTP 200 on same URL with form and NO success message, NO DB write
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        '<html><body><script>const x="saved";</script>'
+                        '<form method="POST" action="/quan-ly/hang-hoa/doi-gia-noop">'
+                        '<input name="ma" value="SP773139"><input name="gia_ban" value="524000">'
+                        '</form></body></html>'.encode("utf-8")
+                    )
+                elif self.path == "/quan-ly/hang-hoa/doi-gia-saved-no-redir":
+                    # HTTP 200 same URL with form, actually writes DB (no success text!)
+                    if "gia_ban" in form:
+                        state["SP773139"] = int(form["gia_ban"][0])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        '<html><body><form method="POST">'
+                        f'<input name="ma" value="SP773139"><input name="gia_ban" value="{state["SP773139"]}">'
+                        '</form></body></html>'.encode("utf-8")
+                    )
+                elif self.path == "/quan-ly/hang-hoa/doi-gia-with-msg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        '<html><body><div class="alert alert-success">Đã lưu thành công</div>'
+                        '<form method="POST"><input name="ma" value="SP773139"></form></body></html>'.encode("utf-8")
+                    )
+                elif self.path == "/quan-ly/hang-hoa/doi-gia-redir":
+                    if "gia_ban" in form:
+                        state["SP773139"] = int(form["gia_ban"][0])
+                    self.send_response(302)
+                    self.send_header("Location", "/erp?m=hang-hoa&id=SP773139&da_luu=1")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_GET(self):
+                seen_cookies.append(self.headers.get("Cookie"))
+                if self.path.startswith("/erp?m=hang-hoa"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        f"<html><body><h1>SP773139</h1><p>Giá bán: {state['SP773139']}</p></body></html>".encode("utf-8")
+                    )
+                elif self.path == "/login":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"<html>login</html>")
+                elif self.path == "/need-auth":
+                    self.send_response(302)
+                    self.send_header("Location", "/login")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    self.wfile.write(b"not found")
+
+        class FastHTTPServer(http.server.ThreadingHTTPServer):
+            def server_bind(self):
+                socketserver.TCPServer.server_bind(self)
+                host, port = self.server_address[:2]
+                self.server_name = str(host)
+                self.server_port = int(port)
+
+        server = FastHTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sess = root / "session"
+                sess.write_text("sid=secret_cookie\n", encoding="utf-8")
+                script = (
+                    _COMMIT_SCRIPT.replace(
+                        "__CONFIG_B64__",
+                        base64.b64encode(json.dumps({"candidate_output_dir": str(root / "none"), "run_mutations": False}).encode("utf-8")).decode("ascii"),
+                    )
+                    .replace("__MARKER__", _COMMIT_MARKER)
+                    .replace('session_path = "/app/.session"', f'session_path = "{sess}"')
+                )
+                ns: dict = {}
+                exec(script, ns)
+                run_mut = ns["execute_mutations"]
+
+                def _run(items):
+                    p = root / "m.json"
+                    p.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+                    return run_mut(str(p))
+
+                # 1. Silent 200 form no-op without read-back -> FAIL
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-noop",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "576000"},
+                    }
+                ])
+                self.assertFalse(logs[0]["ok"])
+                self.assertTrue(any("Silent no-op" in e for e in errs))
+
+                # 2. Silent 200 form WITH success banner -> PASS
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-with-msg",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "576000"},
+                    }
+                ])
+                self.assertEqual(errs, [])
+                self.assertTrue(logs[0]["ok"])
+                self.assertIn("Đã lưu thành công", logs[0]["response_preview"])
+
+                # 3. Silent 200 form WITH failing read-back GET -> FAIL with preview
+                state["SP773139"] = 524000
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-noop",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "576000"},
+                        "verify_url": f"http://127.0.0.1:{port}/erp?m=hang-hoa&id=SP773139",
+                        "verify_contains": ["576000"],
+                        "verify_not_contains": "524000",
+                    }
+                ])
+                self.assertFalse(logs[0]["ok"])
+                self.assertFalse(logs[0]["verify_ok"])
+                self.assertTrue(any("Read-back GET" in e and "576000" in e and "524000" in e for e in errs))
+                self.assertIn("SP773139", logs[0]["verify"]["response_preview"])
+
+                # 4. Silent 200 form WITH verify_url but NO assertions -> STILL FAIL
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-noop",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "576000"},
+                        "verify_url": f"http://127.0.0.1:{port}/erp?m=hang-hoa&id=SP773139",
+                    }
+                ])
+                self.assertFalse(logs[0]["ok"])
+                self.assertTrue(any("Silent no-op" in e for e in errs))
+
+                # 5. Silent 200 form WITH passing read-back GET assertions -> PASS (confirmed)
+                state["SP773139"] = 524000
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-saved-no-redir",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "576000"},
+                        "verify_url": f"http://127.0.0.1:{port}/erp?m=hang-hoa&id=SP773139",
+                        "verify_contains": ["SP773139", "576000"],
+                        "verify_not_contains": ["524000"],
+                    }
+                ])
+                self.assertEqual(errs, [])
+                self.assertTrue(logs[0]["ok"])
+                self.assertTrue(logs[0]["verify_ok"])
+                self.assertTrue(logs[0]["noop_confirmed_by_readback"])
+                self.assertIn("sid=secret_cookie", seen_cookies)
+
+                # 6. Redirected mutation WITH failing verify_url (redirect to /login) -> FAIL
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-redir",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "600000"},
+                        "verify_url": f"http://127.0.0.1:{port}/need-auth",
+                        "verify_contains": "600000",
+                    }
+                ])
+                self.assertFalse(logs[0]["ok"])
+                self.assertFalse(logs[0]["verify_ok"])
+                self.assertTrue(any("login" in e.lower() for e in errs))
+
+                # 7. Redirected mutation WITH passing read-back GET -> PASS
+                logs, errs = _run([
+                    {
+                        "url": f"http://127.0.0.1:{port}/quan-ly/hang-hoa/doi-gia-redir",
+                        "method": "POST",
+                        "content_type": "application/x-www-form-urlencoded",
+                        "body": {"ma": "SP773139", "gia_ban": "612000"},
+                        "verify_url": f"http://127.0.0.1:{port}/erp?m=hang-hoa&id=SP773139",
+                        "verify_contains": "612000",
+                        "verify_not_contains": "524000",
+                    }
+                ])
+                self.assertEqual(errs, [])
+                self.assertTrue(logs[0]["ok"])
+                self.assertTrue(logs[0]["verify_ok"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestHelpersParseHtmlForms(unittest.TestCase):
+    def test_parse_html_extracts_all_form_controls(self) -> None:
+        from st_osv.helpers_bundle import KIT_HELPERS_SOURCE
+
+        ns: dict = {}
+        exec(KIT_HELPERS_SOURCE, ns)
+        parse_html = ns["parse_html"]
+
+        html_doc = """
+        <html><body>
+          <form action="/quan-ly/hang-hoa/doi-gia" method="post" enctype="multipart/form-data">
+            <input type="hidden" name="_csrf" value="tok_123">
+            <input type="text" name="ma" value="SP773139">
+            <input type="checkbox" name="ap_dung" value="1" checked>
+            <input type="radio" name="loai" value="le">
+            <input type="radio" name="loai" value="si" checked>
+            <select name="ly_do">
+              <option value="R1">Giảm giá</option>
+              <option value="R2" selected>Điều chỉnh NCC</option>
+            </select>
+            <select name="nhan" multiple>
+              <option value="a" selected>A</option>
+              <option value="b">B</option>
+              <option value="c" selected>C</option>
+            </select>
+            <select name="mac_dinh">
+              <option value="first">Đầu tiên</option>
+              <option value="second">Thứ hai</option>
+            </select>
+            <textarea name="ghi_chu">Cập nhật theo bảng giá mới</textarea>
+            <input type="submit" name="submit_btn" value="Lưu giá">
+            <button name="action" value="approve" formaction="/duyet" formmethod="post">Phê duyệt</button>
+          </form>
+        </body></html>
+        """
+        parsed = parse_html(html_doc, base_url="http://shop.local:8080")
+        self.assertEqual(len(parsed["forms"]), 1)
+        form = parsed["forms"][0]
+        self.assertEqual(form["action"], "/quan-ly/hang-hoa/doi-gia")
+        self.assertEqual(form["resolved_action"], "http://shop.local:8080/quan-ly/hang-hoa/doi-gia")
+        self.assertEqual(form["method"], "POST")
+        self.assertEqual(form["enctype"], "multipart/form-data")
+
+        by_name = {f["name"]: f for f in form["fields"]}
+        self.assertEqual(by_name["_csrf"]["type"], "hidden")
+        self.assertEqual(by_name["_csrf"]["value"], "tok_123")
+        self.assertEqual(by_name["ap_dung"]["type"], "checkbox")
+        self.assertTrue(by_name["ap_dung"]["checked"])
+        self.assertEqual(by_name["submit_btn"]["type"], "submit")
+        self.assertEqual(by_name["submit_btn"]["value"], "Lưu giá")
+
+        radios = [f for f in form["fields"] if f["name"] == "loai"]
+        self.assertEqual(len(radios), 2)
+        self.assertFalse(radios[0]["checked"])
+        self.assertTrue(radios[1]["checked"])
+
+        sel = by_name["ly_do"]
+        self.assertEqual(sel["selected_value"], "R2")
+        self.assertEqual(sel["value"], "R2")
+        self.assertEqual(sel["selected_values"], ["R2"])
+        self.assertEqual(len(sel["options"]), 2)
+
+        msel = by_name["nhan"]
+        self.assertTrue(msel["multiple"])
+        self.assertEqual(msel["selected_values"], ["a", "c"])
+
+        dsel = by_name["mac_dinh"]
+        self.assertEqual(dsel["selected_value"], "first")
+
+        self.assertEqual(by_name["ghi_chu"]["value"], "Cập nhật theo bảng giá mới")
+
+        btn = by_name["action"]
+        self.assertEqual(btn["tag"], "button")
+        self.assertEqual(btn["type"], "submit")
+        self.assertEqual(btn["value"], "approve")
+        self.assertEqual(btn["text"], "Phê duyệt")
+        self.assertEqual(btn["formaction"], "http://shop.local:8080/duyet")
+        self.assertEqual(btn["formmethod"], "POST")
+
 
 class TestSTOSVAgentEndToEnd(unittest.IsolatedAsyncioTestCase):
     async def test_agent_cli_patch_retry_then_commit(self) -> None:
@@ -1119,6 +1524,50 @@ class TestSTOSVAgentEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(mock_code.call_count, 0)
             self.assertEqual(mock_verify.call_count, 1)
             self.assertEqual(mock_commit.call_count, 1)
+            self.assertEqual(context.metadata["critic_verdict"], "PASS")
+            self.assertTrue(context.metadata["commit_ok"])
+            self.assertEqual(context.metadata["commit_summary"], "gui committed")
+
+    async def test_agent_records_commit_metadata_when_critic_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            agent = STOSVAgent(logs_dir=logs_dir)
+            agent.TASK_BUDGET_SECONDS = 50.0  # <= HARD_COMMIT_SECONDS (90.0), so Critic is skipped
+            conn = SimpleNamespace(
+                resolved_base_url="https://example.invalid/llm/v1",
+                api_key="test-key-secret",
+                model_id="vnptai-hackathon-2026/v-flash",
+            )
+            env = MagicMock()
+            context = MagicMock()
+            context.metadata = {}
+
+            probe = _make_probe(SurfaceMode.HTTP_WEB)
+            dossier = _make_dossier()
+            contract = _make_contract()
+            exec_res = ExecutionResult(True, "/tmp/work/candidate_output", "/tmp/work/staged_mutations.json", False, "done", [], {})
+
+            mock_verify = AsyncMock()
+            mock_commit = AsyncMock(return_value=(False, "Atomic commit: mutation #0 failed"))
+
+            with (
+                patch.object(STOSVAgent, "model_connection", new_callable=PropertyMock, return_value=conn),
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro"}),
+                patch("st_osv.agent.run_probe", AsyncMock(return_value=probe)),
+                patch("st_osv.agent.run_ingestion", AsyncMock(return_value=dossier)),
+                patch("st_osv.agent.build_contract", AsyncMock(return_value=contract)),
+                patch("st_osv.agent.run_code_stage", AsyncMock(return_value=exec_res)),
+                patch("st_osv.agent.run_gui_stage", AsyncMock()),
+                patch("st_osv.agent.verify_candidate", mock_verify),
+                patch("st_osv.agent.atomic_commit", mock_commit),
+            ):
+                await agent.run("Update prices", env, context)
+
+            mock_verify.assert_not_called()
+            mock_commit.assert_called_once()
+            self.assertEqual(context.metadata["critic_verdict"], "SKIPPED")
+            self.assertFalse(context.metadata["commit_ok"])
+            self.assertEqual(context.metadata["commit_summary"], "Atomic commit: mutation #0 failed")
 
 
 if __name__ == "__main__":

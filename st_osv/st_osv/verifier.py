@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -528,6 +529,7 @@ main()
 _COMMIT_SCRIPT = r'''
 import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -609,6 +611,89 @@ def load_session_cookie():
         return ""
 
 
+def _html_to_visible_text(text):
+    if not text:
+        return ""
+    s = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+    s = re.sub(
+        r"<(script|style|noscript|svg|head)\b[^>]*>.*?</\1>",
+        " ",
+        s,
+        flags=re.I | re.S,
+    )
+    s = re.sub(r"<[^>]+>", " ", s)
+    s = html.unescape(s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _is_html_body(text):
+    if not text:
+        return False
+    return bool(
+        re.search(
+            r"<(?:!doctype\s+html|html|head|body|div|p|span|form|table|section|main|h[1-6])\b",
+            text,
+            re.I,
+        )
+    )
+
+
+def _make_response_preview(raw_body, limit=180):
+    text = (raw_body or "").strip()
+    if not text:
+        return ""
+    if _is_html_body(text):
+        visible = _html_to_visible_text(text)
+        return re.sub(r"\s+", " ", visible).strip()[:limit]
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+_STRONG_ERROR_CLASS_RE = re.compile(
+    r"(?:alert-danger|alert-warning|alert-error|error-msg|error-message|msg-err"
+    r"|flash-error|flash-danger|flash-warning|notice-error|notice-warning"
+    r"|invalid-feedback|text-danger|bg-danger"
+    r"|\bdanger\b|\bwarning\b|\berror\b|\bloi\b|\bfail(?:ed|ure)?\b|\binvalid\b)",
+    re.I,
+)
+_GENERIC_BANNER_CLASS_RE = re.compile(r"(?:\balert\b|\bflash\b|\bnotice\b)", re.I)
+_SUCCESS_CLASS_RE = re.compile(r"(?:\bsuccess\b|\bvalid\b|alert-info|notice-info|flash-info|is-valid)", re.I)
+_SUCCESS_SIGNAL_RE = re.compile(
+    r"(?:thành\s+công|đã\s+lưu|đã\s+cập\s+nhật|hoàn\s+tất|\bsuccess(?:ful(?:ly)?)?\b|\bsaved\b|\bupdated\b|da_luu=1)",
+    re.I,
+)
+_STRICT_VISIBLE_ERROR_RE = re.compile(
+    r"(?:invalid\s+csrf|csrf\s+(?:token\s+)?(?:invalid|missing|mismatch|failed|error)"
+    r"|sai\s+mã\s+csrf|thiếu\s+mã\s+csrf"
+    r"|\binternal\s+server\s+error\b|\bbad\s+request\b|\bunauthorized\b|\bforbidden\b"
+    r"|\bmethod\s+not\s+allowed\b|\bfailed\s+to\s+save\b|\btraceback\s*\(most\s+recent\s+call\s+last\)"
+    r"|lỗi\s+hệ\s+thống|có\s+lỗi\s+xảy\s+ra|đã\s+xảy\s+ra\s+lỗi|gặp\s+lỗi|xảy\s+ra\s+lỗi"
+    r"|lỗi\s+xử\s+lý|lỗi\s+lưu|lỗi\s+cập\s+nhật|lỗi\s+xác\s+thực|lỗi\s+máy\s+chủ|lỗi\s*:"
+    r"|không\s+hợp\s+lệ"
+    r"|chưa\s+đăng\s+nhập|hết\s+hạn\s+đăng\s+nhập|phiên\s+đăng\s+nhập\s+hết\s+hạn"
+    r"|từ\s+chối\s+truy\s+cập|yêu\s+cầu\s+bị\s+từ\s+chối|bị\s+từ\s+chối|không\s+có\s+quyền"
+    r"|không\s+thể\s+thực\s+hiện|không\s+thể\s+lưu|không\s+thể\s+cập\s+nhật"
+    r"|(?:lưu|cập\s+nhật|xử\s+lý|thao\s+tác|yêu\s+cầu|gửi|đăng\s+nhập|xác\s+thực)\s+thất\s+bại"
+    r"|thất\s+bại\s*[!.:])",
+    re.I,
+)
+_CONTEXTUAL_VISIBLE_ERROR_RE = re.compile(
+    r"(?:không\s+tìm\s+thấy\s+(?:sản\s+phẩm|hàng\s+hóa|mã|bản\s+ghi|đơn\s+hàng|phiếu|dữ\s+liệu|tài\s+khoản|người\s+dùng|trang|yêu\s+cầu|mục|nhân\s+viên|khách\s+hàng)"
+    r"|thiếu\s+(?:mã|trường|thông\s+tin|dữ\s+liệu|tham\s+số|giá|số\s+lượng|lý\s+do|token|csrf|file|tệp|bắt\s+buộc)"
+    r"|bắt\s+buộc\s+nhập|vui\s+lòng\s+nhập|vui\s+lòng\s+chọn"
+    r"|\blỗi\s+(?:nhập|dữ\s+liệu|kết\s+nối|định\s+dạng|tham\s+số)\b"
+    r"|\bthất\s+bại\b)",
+    re.I,
+)
+
+
+def _has_success_signal(final_url, visible_text):
+    if re.search(r"(?:[?&](?:da_luu|saved|success|updated)=1\b)", final_url or "", re.I):
+        return True
+    if visible_text and _SUCCESS_SIGNAL_RE.search(visible_text):
+        return True
+    return False
+
+
 def _detect_body_error(orig_url, final_url, body_text):
     text = (body_text or "").strip()
     orig_path = urllib.parse.urlparse(orig_url).path.lower()
@@ -635,18 +720,55 @@ def _detect_body_error(orig_url, final_url, body_text):
         except Exception:
             pass
 
-    lower = text.lower()
-    is_html = "<html" in lower or "<body" in lower or "<div" in lower or "<p" in lower
-    if is_html:
+    if _is_html_body(text):
+        # Strip scripts/styles/comments before banner scan so JS/CSS never false-positives.
+        cleaned_html = re.sub(r"<!--.*?-->", " ", text, flags=re.S)
+        cleaned_html = re.sub(
+            r"<(script|style|noscript|svg|head)\b[^>]*>.*?</\1>",
+            " ",
+            cleaned_html,
+            flags=re.I | re.S,
+        )
         for m in re.finditer(
-            r"<(?:div|p|span|li)[^>]*class=[\"'][^\"']*(?:alert-danger|error-msg|error-message|\berror\b|invalid-feedback)[^\"']*[\"'][^>]*>(.*?)</(?:div|p|span|li)>",
-            text,
+            r"<(?P<tag>div|p|span|li|section|aside|small|strong|em|b|label)(?P<attrs>\b[^>]*)>(?P<inner>.*?)</(?P=tag)>",
+            cleaned_html,
             re.I | re.S,
         ):
-            inner = re.sub(r"<[^>]+>", " ", m.group(1))
-            inner = re.sub(r"\s+", " ", inner).strip()
-            if inner:
+            attrs = m.group("attrs") or ""
+            if re.search(r"\bhidden\b|display\s*:\s*none", attrs, re.I):
+                continue
+            m_cls = re.search(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs, re.I)
+            cls = (m_cls.group(1) if m_cls and m_cls.group(1) is not None else (m_cls.group(2) if m_cls else "")) or ""
+            has_role_alert = bool(re.search(r'\brole\s*=\s*(?:"alert"|\'alert\')', attrs, re.I))
+            is_strong = bool(_STRONG_ERROR_CLASS_RE.search(cls))
+            is_generic = bool(_GENERIC_BANNER_CLASS_RE.search(cls)) or has_role_alert
+            if not (is_strong or is_generic):
+                continue
+
+            inner = _html_to_visible_text(m.group("inner"))
+            if not inner or not re.search(r"[A-Za-zÀ-ỹ0-9]", inner):
+                continue
+
+            is_success_cls = bool(_SUCCESS_CLASS_RE.search(cls)) and not is_strong
+            if is_success_cls:
+                continue
+
+            if is_strong:
                 return f"HTML error banner: {inner[:200]}"
+            # Generic alert/flash/notice/role=alert: skip clear success messages.
+            if _STRICT_VISIBLE_ERROR_RE.search(inner) or _CONTEXTUAL_VISIBLE_ERROR_RE.search(inner):
+                return f"HTML error banner: {inner[:200]}"
+            if not _SUCCESS_SIGNAL_RE.search(inner):
+                return f"HTML error banner: {inner[:200]}"
+
+        visible = _html_to_visible_text(cleaned_html)
+        m_strict = _STRICT_VISIBLE_ERROR_RE.search(visible)
+        if m_strict:
+            return f"HTML response indicates error: {m_strict.group(0)}"
+        if not _has_success_signal(final_url, visible):
+            m_ctx = _CONTEXTUAL_VISIBLE_ERROR_RE.search(visible)
+            if m_ctx:
+                return f"HTML response indicates error: {m_ctx.group(0)}"
         return ""
 
     m_plain = re.search(
@@ -659,6 +781,152 @@ def _detect_body_error(orig_url, final_url, body_text):
     if m_plain:
         return f"Response body indicates error: {m_plain.group(0)}"
     return ""
+
+
+def _same_url(url_a, url_b):
+    a = urllib.parse.urlsplit(url_a or "")
+    b = urllib.parse.urlsplit(url_b or "")
+    return (a.scheme.lower(), a.netloc.lower(), a.path, a.query) == (
+        b.scheme.lower(),
+        b.netloc.lower(),
+        b.path,
+        b.query,
+    )
+
+
+def _detect_silent_noop(method, status, orig_url, final_url, body_text):
+    if (method or "").upper() not in ("POST", "PUT", "PATCH"):
+        return ""
+    if status != 200:
+        return ""
+    if not _same_url(orig_url, final_url):
+        return ""
+    if not body_text or not re.search(r"<form\b", body_text, re.I):
+        return ""
+    visible = _html_to_visible_text(body_text)
+    if _has_success_signal(final_url, visible):
+        return ""
+    return (
+        f"Silent no-op suspected: {method.upper()} returned HTTP 200 on same URL "
+        f"with <form> and no success signal"
+    )
+
+
+def _normalize_str_list(val):
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [val] if val else []
+    if isinstance(val, (list, tuple)):
+        return [str(x) for x in val if x is not None and str(x) != ""]
+    return [str(val)]
+
+
+def _verify_readback(item, cookie):
+    verify_url = str(item.get("verify_url") or "").strip()
+    contains = _normalize_str_list(item.get("verify_contains"))
+    not_contains = _normalize_str_list(item.get("verify_not_contains"))
+    has_assertions = bool(contains or not_contains)
+    if not verify_url:
+        return True, "", None, False
+
+    headers = {}
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(verify_url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            v_status = getattr(resp, "status", resp.getcode())
+            v_final = resp.geturl() if hasattr(resp, "geturl") else verify_url
+            v_raw = resp.read(65536).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read(300).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        preview = _make_response_preview(err_body, limit=160)
+        return (
+            False,
+            f"Read-back GET {verify_url} failed with HTTP {exc.code} (preview={preview!r})",
+            {"url": verify_url, "status": exc.code, "ok": False, "response_preview": preview},
+            has_assertions,
+        )
+    except Exception as exc:
+        return (
+            False,
+            f"Read-back GET {verify_url} failed: {exc}",
+            {"url": verify_url, "status": None, "ok": False, "error": str(exc)},
+            has_assertions,
+        )
+
+    v_preview = _make_response_preview(v_raw, limit=180)
+    orig_path = urllib.parse.urlparse(verify_url).path.lower()
+    final_path = urllib.parse.urlparse(v_final).path.lower()
+    if not (200 <= v_status < 400):
+        return (
+            False,
+            f"Read-back GET {verify_url} returned HTTP {v_status} (preview={v_preview!r})",
+            {"url": verify_url, "final_url": v_final, "status": v_status, "ok": False, "response_preview": v_preview},
+            has_assertions,
+        )
+    if (
+        final_path
+        and any(tok in final_path for tok in ("/login", "/signin"))
+        and not any(tok in orig_path for tok in ("/login", "/signin"))
+    ):
+        return (
+            False,
+            f"Read-back GET {verify_url} redirected to login page: {v_final}",
+            {"url": verify_url, "final_url": v_final, "status": v_status, "ok": False, "response_preview": v_preview},
+            has_assertions,
+        )
+
+    is_html = _is_html_body(v_raw)
+    v_visible = _html_to_visible_text(v_raw) if is_html else v_raw
+    missing = [n for n in contains if (n not in v_raw and n not in v_visible)]
+    forbidden = []
+    for n in not_contains:
+        if is_html and not ("<" in n or "=" in n):
+            if n in v_visible:
+                forbidden.append(n)
+        else:
+            if n in v_raw or n in v_visible:
+                forbidden.append(n)
+
+    if missing or forbidden:
+        details = []
+        if missing:
+            details.append(f"missing={missing}")
+        if forbidden:
+            details.append(f"unexpected={forbidden}")
+        return (
+            False,
+            f"Read-back GET {verify_url} verification failed ({', '.join(details)}; preview={v_preview!r})",
+            {
+                "url": verify_url,
+                "final_url": v_final,
+                "status": v_status,
+                "ok": False,
+                "missing": missing,
+                "unexpected": forbidden,
+                "response_preview": v_preview,
+            },
+            has_assertions,
+        )
+
+    return (
+        True,
+        "",
+        {
+            "url": verify_url,
+            "final_url": v_final,
+            "status": v_status,
+            "ok": True,
+            "response_preview": v_preview,
+        },
+        has_assertions,
+    )
 
 
 def _normalize_form_body(body):
@@ -757,24 +1025,45 @@ def execute_mutations(staged_path):
             with urllib.request.urlopen(req, timeout=30) as resp:
                 status = getattr(resp, "status", resp.getcode())
                 final_url = resp.geturl() if hasattr(resp, "geturl") else url
-                raw_body = resp.read(16384).decode("utf-8", errors="replace")
-                body_preview = raw_body[:300]
+                raw_body = resp.read(32768).decode("utf-8", errors="replace")
+                body_preview = _make_response_preview(raw_body, limit=300)
                 body_err = _detect_body_error(url, final_url, raw_body)
-                ok = (200 <= status < 400) and not body_err
+                noop_err = "" if body_err else _detect_silent_noop(method, status, url, final_url, raw_body)
+
                 entry = {
                     "index": idx,
                     "method": method,
                     "url": url,
                     "final_url": final_url,
                     "status": status,
-                    "ok": ok,
+                    "ok": (200 <= status < 400) and not body_err and not noop_err,
                     "response_preview": body_preview,
                 }
-                if body_err:
-                    entry["error"] = body_err
+
+                # Post-commit read-back GET verification if verify_url is specified (and no explicit body error).
+                verify_err = ""
+                if (200 <= status < 400) and not body_err and item.get("verify_url"):
+                    v_ok, v_err, v_info, has_assertions = _verify_readback(item, cookie)
+                    entry["verify_ok"] = v_ok
+                    if v_info is not None:
+                        entry["verify"] = v_info
+                    if not v_ok:
+                        verify_err = v_err
+                    elif noop_err and has_assertions:
+                        # Explicit read-back assertions passed, confirming mutation took effect.
+                        entry["noop_confirmed_by_readback"] = True
+                        noop_err = ""
+
+                final_err = body_err or verify_err or noop_err
+                ok = (200 <= status < 400) and not final_err
+                entry["ok"] = ok
+                if final_err:
+                    entry["error"] = (
+                        f"{noop_err}; {verify_err}" if (noop_err and verify_err) else final_err
+                    )
                 logs.append(entry)
                 if not ok:
-                    reason = body_err if body_err else f"HTTP {status}"
+                    reason = entry.get("error") or f"HTTP {status}"
                     errors.append(
                         f"Mutation #{idx} ({method} {url} -> {final_url}, status={status}) failed: {reason}"
                     )
@@ -783,9 +1072,10 @@ def execute_mutations(staged_path):
             err_body = ""
             final_url = getattr(exc, "url", None) or url
             try:
-                err_body = exc.read(300).decode("utf-8", errors="replace")
+                err_body = exc.read(4096).decode("utf-8", errors="replace")
             except Exception:
                 pass
+            err_preview = _make_response_preview(err_body, limit=300)
             logs.append({
                 "index": idx,
                 "method": method,
@@ -794,10 +1084,10 @@ def execute_mutations(staged_path):
                 "status": exc.code,
                 "ok": False,
                 "error": str(exc),
-                "response_preview": err_body,
+                "response_preview": err_preview,
             })
             errors.append(
-                f"Mutation #{idx} ({method} {url} -> {final_url}) failed with HTTP {exc.code}: {err_body}"
+                f"Mutation #{idx} ({method} {url} -> {final_url}) failed with HTTP {exc.code}: {err_preview}"
             )
             break
         except Exception as exc:
@@ -1180,8 +1470,15 @@ async def atomic_commit(
         final_u = m.get("final_url") or m.get("url")
         url_part = m.get("url") if final_u == m.get("url") else f"{m.get('url')}->{final_u}"
         err_part = f" err={m.get('error')}" if m.get("error") else ""
+        verify_part = f" verify_ok={m.get('verify_ok')}" if m.get("verify_ok") is not None else ""
+        raw_prev = m.get("response_preview")
+        prev_part = ""
+        if raw_prev is not None:
+            sanitized = re.sub(r"\s+", " ", str(raw_prev)).strip()[:120]
+            if sanitized:
+                prev_part = f" preview={sanitized!r}"
         mut_summary.append(
-            f"#{m.get('index')} {m.get('method')} {url_part} -> {m.get('status')} (ok={m.get('ok')}){err_part}"
+            f"#{m.get('index')} {m.get('method')} {url_part} -> {m.get('status')} (ok={m.get('ok')}){verify_part}{err_part}{prev_part}"
         )
     parts = [f"copied_files={len(copied)}"]
     if mutations:

@@ -626,6 +626,44 @@ class _StructuredHTMLParser(HTMLParser):
         self._cur_select: dict[str, Any] | None = None
         self._cur_option: dict[str, Any] | None = None
         self._cur_textarea: dict[str, Any] | None = None
+        self._cur_button: dict[str, Any] | None = None
+
+    def _finalize_option(self) -> None:
+        if self._cur_option is not None and self._cur_select is not None:
+            text = re.sub(r"\s+", " ", "".join(self._cur_option["text_parts"])).strip()
+            val = self._cur_option["value"] if self._cur_option["value"] is not None else text
+            self._cur_select["options"].append(
+                {"value": val, "text": text, "selected": self._cur_option["selected"]}
+            )
+            self._cur_option = None
+
+    def _finalize_select(self) -> None:
+        self._finalize_option()
+        if self._cur_select is not None:
+            sel = self._cur_select
+            options = sel["options"]
+            selected_opts = [o["value"] for o in options if o["selected"]]
+            if sel["multiple"]:
+                sel["selected_values"] = selected_opts
+                sel["selected_value"] = selected_opts[0] if selected_opts else ""
+                sel["value"] = sel["selected_value"]
+            else:
+                val = selected_opts[-1] if selected_opts else (options[0]["value"] if options else "")
+                sel["selected_values"] = [val] if (val != "" or selected_opts) else []
+                sel["selected_value"] = val
+                sel["value"] = val
+            self._cur_select = None
+
+    def _finalize_textarea(self) -> None:
+        if self._cur_textarea is not None:
+            self._cur_textarea["value"] = "".join(self._cur_textarea.pop("value_parts"))
+            self._cur_textarea = None
+
+    def _finalize_button(self) -> None:
+        if self._cur_button is not None:
+            text = re.sub(r"\s+", " ", "".join(self._cur_button.pop("text_parts"))).strip()
+            self._cur_button["text"] = text
+            self._cur_button = None
 
     def _resolve(self, href: str) -> str:
         # Preserve exact URL case (M-302 != m-302)
@@ -662,7 +700,7 @@ class _StructuredHTMLParser(HTMLParser):
                 "action": action,
                 "resolved_action": self._resolve(action),
                 "method": (attr.get("method") or "GET").upper(),
-                "enctype": attr.get("enctype", "application/x-www-form-urlencoded"),
+                "enctype": attr.get("enctype") or "application/x-www-form-urlencoded",
                 "fields": [],
             }
         elif t == "input" and self._cur_form is not None:
@@ -675,6 +713,7 @@ class _StructuredHTMLParser(HTMLParser):
             }
             self._cur_form["fields"].append(field)
         elif t == "select" and self._cur_form is not None:
+            self._finalize_select()
             self._cur_select = {
                 "tag": "select",
                 "name": attr.get("name", ""),
@@ -684,12 +723,14 @@ class _StructuredHTMLParser(HTMLParser):
             }
             self._cur_form["fields"].append(self._cur_select)
         elif t == "option" and self._cur_select is not None:
+            self._finalize_option()
             self._cur_option = {
                 "value": attr.get("value"),
                 "selected": "selected" in attr,
                 "text_parts": [],
             }
         elif t == "textarea" and self._cur_form is not None:
+            self._finalize_textarea()
             self._cur_textarea = {
                 "tag": "textarea",
                 "name": attr.get("name", ""),
@@ -697,6 +738,20 @@ class _StructuredHTMLParser(HTMLParser):
                 "value_parts": [],
             }
             self._cur_form["fields"].append(self._cur_textarea)
+        elif t == "button" and self._cur_form is not None:
+            self._finalize_button()
+            self._cur_button = {
+                "tag": "button",
+                "name": attr.get("name", ""),
+                "type": (attr.get("type") or "submit").lower(),
+                "value": attr.get("value", ""),
+                "text_parts": [],
+            }
+            if "formaction" in attr:
+                self._cur_button["formaction"] = self._resolve(attr.get("formaction", ""))
+            if "formmethod" in attr:
+                self._cur_button["formmethod"] = (attr.get("formmethod") or "").upper()
+            self._cur_form["fields"].append(self._cur_button)
 
         if t in ("br", "p", "div", "li", "tr", "h1", "h2", "h3", "h4"):
             self.text_parts.append("\n")
@@ -740,19 +795,18 @@ class _StructuredHTMLParser(HTMLParser):
                     headers = rows[0]["cells"]
                     body_rows = [r["cells"] for r in rows[1:]]
                 self.tables.append({"headers": headers, "rows": body_rows})
-        elif t == "option" and self._cur_option is not None and self._cur_select is not None:
-            text = re.sub(r"\s+", " ", "".join(self._cur_option["text_parts"])).strip()
-            val = self._cur_option["value"] if self._cur_option["value"] is not None else text
-            self._cur_select["options"].append(
-                {"value": val, "text": text, "selected": self._cur_option["selected"]}
-            )
-            self._cur_option = None
+        elif t == "option":
+            self._finalize_option()
         elif t == "select":
-            self._cur_select = None
-        elif t == "textarea" and self._cur_textarea is not None:
-            self._cur_textarea["value"] = "".join(self._cur_textarea.pop("value_parts"))
-            self._cur_textarea = None
+            self._finalize_select()
+        elif t == "textarea":
+            self._finalize_textarea()
+        elif t == "button":
+            self._finalize_button()
         elif t == "form" and self._cur_form is not None:
+            self._finalize_select()
+            self._finalize_textarea()
+            self._finalize_button()
             self.forms.append(self._cur_form)
             self._cur_form = None
 
@@ -768,6 +822,8 @@ class _StructuredHTMLParser(HTMLParser):
             self._cur_option["text_parts"].append(data)
         if self._cur_textarea is not None:
             self._cur_textarea["value_parts"].append(data)
+        if self._cur_button is not None:
+            self._cur_button["text_parts"].append(data)
 
 
 def parse_html(html_text: str, base_url: str = "") -> dict[str, Any]:
