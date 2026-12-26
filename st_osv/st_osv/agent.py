@@ -184,11 +184,13 @@ def _build_passthrough_dossier(instruction: str, probe: ProbeReport) -> CaseDoss
     )
 
 
-def _build_fallback_contract(probe: ProbeReport, dossier: CaseDossier) -> DecisionContract:
+def _build_fallback_contract(
+    probe: ProbeReport, dossier: CaseDossier, instruction: str = ""
+) -> DecisionContract:
     """Construct a safe deterministic DecisionContract if Stage 2 times out."""
     from st_osv.planner import _normalize_contract
 
-    return _normalize_contract({}, probe, dossier)
+    return _normalize_contract({}, probe, dossier, instruction=instruction)
 
 
 class STOSVAgent(BaseAgent):
@@ -328,7 +330,7 @@ class STOSVAgent(BaseAgent):
                         "Stage 2 planner timed out (%s); falling back to deterministic contract.",
                         exc,
                     )
-                    contract = _build_fallback_contract(probe, dossier)
+                    contract = _build_fallback_contract(probe, dossier, instruction)
 
                 # Stage 3 + Stage 4 loop (1 initial + up to MAX_PATCH_ROUNDS targeted patch rounds)
                 is_gui = probe.surface in (SurfaceMode.GUI_HTTP, SurfaceMode.GUI_X11)

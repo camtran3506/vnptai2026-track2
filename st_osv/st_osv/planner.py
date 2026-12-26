@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 from typing import Any
 
 from openai import APITimeoutError
@@ -55,7 +56,8 @@ Strict constraints:
   - cli_files: read from /app/files, /app/du_lieu_cu, /app/logs (never modify them); write outputs to /app/output/ (staged in /tmp/work/candidate_output/ first).
   - http_web: stage POST/PUT/DELETE mutations in /tmp/work/staged_mutations.json during execution; only GET during dry-run; read-only apps forbid ALL writes.
   - gui_http / gui_x11: screen-only interactions (screenshots + mouse/keyboard). NEVER inspect backend DBs or call backend APIs directly.
-- If the dossier marks is_read_only_app=true, you MUST set is_read_only_app=true and explicitly forbid all HTTP/DB/state mutations.
+- Set `is_read_only_app: true` ONLY when the task instruction explicitly forbids ALL mutations to the web/mail/GUI app itself (e.g., "chỉ tra cứu", "việc tra cứu: không tạo, sửa, hủy hay xóa bất cứ thứ gì trên trang quản trị", "read-only lookup").
+- NEVER set `is_read_only_app: true` merely because of local input file guards (e.g., "không sửa tệp gốc", "không chỉnh sửa tệp này", "không sửa, xóa tệp trong /app/files/"), conditional skip rules (e.g., "yêu cầu không đủ điều kiện thì không thay đổi"), or Stage 3A dry-run staging of HTTP mutations in `/tmp/work/staged_mutations.json`. If the instruction asks to reply/send mail, update prices/inventory, approve/reject requests, create/modify/cancel orders, or close tickets on the app, `is_read_only_app` MUST be `false`.
 - Preserve exact Vietnamese diacritics, field names, reason codes, file paths, and numeric thresholds."""
 
 _MAX_SUMMARY_CHARS = 1200
@@ -66,6 +68,60 @@ _MAX_INSTRUCTION_CHARS = 24_000
 _MAX_DOSSIER_ITEM_CHARS = 1200
 _MAX_DOSSIER_LIST_ITEMS = 30
 _LOW_TIME_MEDIUM_THRESHOLD_S = 360.0
+
+_EXPLICIT_APP_READONLY_RE = re.compile(
+    r"(?:"
+    r"chỉ\s+tra\s+cứu|"
+    r"việc\s+tra\s+cứu|"
+    r"không\s+tạo\s*,?\s*sửa\s*,?\s*hủy\s*(?:hay|hoặc)\s*xóa|"
+    r"không\s+(?:được\s+)?(?:tạo|sửa|thay\s+đổi|cập\s+nhật|xóa|ghi)\b[^.\n]{0,50}\b"
+    r"(?:trên\s+trang\s+quản\s+trị|trên\s+phần\s+mềm|trên\s+hệ\s+thống)|"
+    r"\bread[- ]only\b|"
+    r"\baudit\s+only\b|"
+    r"\bdo\s+not\s+(?:modify|mutate|edit|create|delete|submit|post)\b[^.\n]{0,40}\b"
+    r"(?:app|web|portal|admin|site|database|server)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_WEB_MUTATION_RE = re.compile(
+    r"(?:"
+    r"trả\s+lời\b[^.\n]{0,30}\bthư|"
+    r"gửi\b[^.\n]{0,30}\bthư|"
+    r"cập\s+nhật\s+(?:giá|tồn\s+kho|thông\s+tin|trạng\s+thái)|"
+    r"lập\s+phiếu|"
+    r"tạo\s+(?:đơn|phiếu|yêu\s+cầu)|"
+    r"nhập\s+kho|"
+    r"điều\s+chỉnh\s+(?:tồn\s+kho|kiểm\s+kê)|"
+    r"đóng\s+(?:yêu\s+cầu|ticket)|"
+    r"áp\s+(?:dụng\s+)?mã\s+giảm\s+giá|"
+    r"hoàn\s+tiền|"
+    r"hủy\s*,?\s*đổi\s+đơn|"
+    r"duyệt\s+công\s+nợ|"
+    r"(?:duyệt|từ\s+chối)\b[^.\n]{0,40}\b(?:đề\s+nghị|đơn|phiếu|yêu\s+cầu)|"
+    r"xử\s+lý\b[^.\n]{0,40}\b(?:yêu\s+cầu|đề\s+nghị|đơn\s+nghỉ|đơn\s+hàng|kết\s+quả\s+kiểm\s+kê)|"
+    r"(?:reply|send)\b[^.\n]{0,25}\b(?:email|mail|message)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _instruction_forbids_app_mutation(instruction: str) -> bool:
+    """Return True if instruction explicitly marks the web/GUI app as read-only/lookup-only."""
+    if not instruction:
+        return False
+    clean = re.sub(r"[*_`]+", "", instruction)
+    return bool(_EXPLICIT_APP_READONLY_RE.search(clean))
+
+
+def _instruction_requires_web_mutation(instruction: str) -> bool:
+    """Return True if instruction explicitly requires web/mail/app mutations (and is not lookup-only)."""
+    if not instruction:
+        return False
+    clean = re.sub(r"[*_`]+", "", instruction)
+    if _EXPLICIT_APP_READONLY_RE.search(clean):
+        return False
+    return bool(_EXPLICIT_WEB_MUTATION_RE.search(clean))
 
 
 def _truncate(value: Any, limit: int) -> str:
@@ -239,6 +295,7 @@ def _normalize_contract(
     data: dict[str, Any],
     probe: ProbeReport,
     dossier: CaseDossier,
+    instruction: str = "",
 ) -> DecisionContract:
     """Validate and normalize raw planner JSON into a strict DecisionContract."""
     if not isinstance(data, dict):
@@ -264,7 +321,15 @@ def _normalize_contract(
 
     raw_read_only = data.get("is_read_only_app")
     is_read_only = bool(raw_read_only) if isinstance(raw_read_only, bool) else False
-    if dossier.is_read_only_app:
+    if _instruction_forbids_app_mutation(instruction):
+        is_read_only = True
+    elif _instruction_requires_web_mutation(instruction):
+        if is_read_only or dossier.is_read_only_app:
+            logger.warning(
+                "Overriding false-positive is_read_only_app=True because instruction explicitly requires web/app mutations."
+            )
+        is_read_only = False
+    elif dossier.is_read_only_app:
         is_read_only = True
 
     mutation_policy = str(data.get("mutation_policy") or "").strip()
@@ -288,17 +353,23 @@ def _normalize_contract(
             mutation_policy = gui_clause
         elif "screen" not in mutation_policy.lower():
             mutation_policy = f"{gui_clause} {mutation_policy}"
-    elif not mutation_policy:
-        if probe.surface == SurfaceMode.HTTP_WEB:
-            mutation_policy = (
-                "Stage all state-changing HTTP mutations in /tmp/work/staged_mutations.json "
-                "during dry-run; apply sequentially only during atomic commit."
-            )
-        else:
-            mutation_policy = (
-                "Read-only inputs (/app/files, /app/logs, /app/du_lieu_cu) must remain unchanged. "
-                "Write outputs only to /tmp/work/candidate_output/ before atomic commit to /app/output/."
-            )
+    else:
+        # Clear misleading FORBIDDEN/read-only phrasing if a false-positive read-only flag was overridden.
+        if _instruction_requires_web_mutation(instruction) and (
+            "forbid" in mutation_policy.lower() or "read-only" in mutation_policy.lower()
+        ):
+            mutation_policy = ""
+        if not mutation_policy:
+            if probe.surface == SurfaceMode.HTTP_WEB:
+                mutation_policy = (
+                    "Stage all state-changing HTTP mutations in /tmp/work/staged_mutations.json "
+                    "during dry-run; apply sequentially only during atomic commit."
+                )
+            else:
+                mutation_policy = (
+                    "Read-only inputs (/app/files, /app/logs, /app/du_lieu_cu) must remain unchanged. "
+                    "Write outputs only to /tmp/work/candidate_output/ before atomic commit to /app/output/."
+                )
 
     return DecisionContract(
         scope_filter=scope_filter,
@@ -407,4 +478,4 @@ async def build_contract(
             )
             data = {}
 
-    return _normalize_contract(data, probe, dossier)
+    return _normalize_contract(data, probe, dossier, instruction=instruction)

@@ -24,6 +24,7 @@ from st_osv.ingestion import (
     _ocr_needs_vlm,
     _order_visuals_for_ocr,
     _parse_vn_amount,
+    _resolve_is_read_only_app,
     build_crawl_script,
     generate_tile_crops,
     preprocess_image_to_data_uri,
@@ -1003,7 +1004,7 @@ urllib.request.urlopen = fake_urlopen
             ],
         )
 
-    def test_ocr_needs_vlm_clean_printed_receipt_skips_vlm_but_blurred_escalates(self) -> None:
+    def test_ocr_needs_vlm_printed_receipt_escalates_clean_vs_blurred(self) -> None:
         clean_receipt = OCRResult(
             lines=[],
             rows=["CỬA HÀNG TIỆN LỢI PHÚC LÂM", "TỔNG CỘNG: 2,066,000"],
@@ -1022,8 +1023,8 @@ urllib.request.urlopen = fake_urlopen
             has_red_stamp_hint=False,
         )
         need, reasons = _ocr_needs_vlm(clean_receipt, "/app/files/hoa_don/HD_11037.png")
-        self.assertFalse(need)
-        self.assertEqual(reasons, [])
+        self.assertTrue(need)
+        self.assertEqual(reasons, ["printed_receipt_verify"])
 
         blurred_receipt = OCRResult(
             lines=[],
@@ -1045,6 +1046,129 @@ urllib.request.urlopen = fake_urlopen
         need2, reasons2 = _ocr_needs_vlm(blurred_receipt, "/app/files/hoa_don/HD_68122.png")
         self.assertTrue(need2)
         self.assertIn("receipt_missing_or_blurred_total", reasons2)
+
+    def test_clean_printed_receipt_uses_single_pass_swift_and_escalates_on_total_mismatch(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            work_dir = Path(td)
+            rec_png = work_dir / "HD_5953.png"
+            _make_sample_png(rec_png, size=(430, 700))
+            env = MockEnvironment(files_to_copy={"/app/files/hoa_don/HD_5953.png": rec_png})
+            probe = ProbeReport(
+                surface=SurfaceMode.CLI_FILES,
+                image_files=["/app/files/hoa_don/HD_5953.png"],
+                raw_summary="surface=cli_files",
+            )
+            fake_ocr = OCRResult(
+                lines=[],
+                rows=["Cửa hàng A", "TỔNG CỘNG: 2,066,000"],
+                full_text=(
+                    "Cửa hàng tiện lợi Phúc Lâm\nsố 7 Láng Hạ, Thanh Hóa\n"
+                    "Cà phê | s | 238.000\nMuối | 0 | 570.000\n"
+                    "Ngày bán: 09/10/2026 09:35 | TỔNG CỘNG: 2,066,000"
+                ),
+                box_count=18,
+                det_s=0.05,
+                rec_s=0.9,
+                has_checkbox_hint=False,
+                is_handwritten_hint=False,
+                image_size=(430, 700),
+                checkbox_count=0,
+                has_red_stamp_hint=False,
+            )
+            swift_agree = {
+                "doc_type": "receipt",
+                "key_fields": {"total": "2,066,000"},
+                "line_items": [{"desc": "Cà phê", "qty": 5, "amount": "238.000"}],
+                "so_tien_bang_so": "2,066,000",
+                "so_tien_bang_chu": None,
+                "has_red_stamp": False,
+                "has_signature": False,
+                "dates": ["09/10/2026"],
+                "ids": [],
+                "raw_text": "Cửa hàng tiện lợi Phúc Lâm | SL: 5 | TỔNG CỘNG: 2,066,000",
+                "uncertainty_notes": [],
+            }
+            dossier_resp = {
+                "task_summary": "Sum receipt quantities.",
+                "rules": [],
+                "exceptions": [],
+                "reason_code_priority": [],
+                "scope_constraints": [],
+                "output_requirements": [],
+                "ambiguities": [],
+                "is_read_only_app": False,
+                "high_complexity": False,
+            }
+            gw = MockGateway([swift_agree, dossier_resp])
+
+            async def _fake_ocr_async(path: Path, **kwargs: Any) -> OCRResult:
+                return fake_ocr
+
+            with patch("st_osv.ingestion.ocr_image_async", side_effect=_fake_ocr_async):
+                dossier = asyncio.run(run_ingestion(env, "Read HD_5953.png", probe, gw, work_dir))
+
+            # Clean printed receipt with matching total -> single-pass SWIFT + FLASH dossier (NO FLASH/PRO dual-read!)
+            self.assertEqual([c["stage"] for c in gw.calls], ["ingestion_vision_swift", "ingestion_dossier_flash"])
+            self.assertFalse(dossier.visual_findings[0]["dual_read"]["triggered"])
+
+            # If SWIFT total disagrees with local OCR total -> escalates to FLASH dual-read!
+            swift_mismatch = dict(swift_agree, so_tien_bang_so="2,096,000", key_fields={"total": "2,096,000"})
+            gw2 = MockGateway([swift_mismatch, swift_mismatch, dossier_resp])
+            with patch("st_osv.ingestion.ocr_image_async", side_effect=_fake_ocr_async):
+                dossier2 = asyncio.run(run_ingestion(env, "Read HD_5953.png", probe, gw2, work_dir))
+            self.assertEqual(
+                [c["stage"] for c in gw2.calls],
+                ["ingestion_vision_swift", "ingestion_vision_flash_dual", "ingestion_dossier_flash"],
+            )
+            self.assertTrue(dossier2.visual_findings[0]["dual_read"]["triggered"])
+
+    def test_resolve_is_read_only_app_distinguishes_local_file_guards_from_lookup_only(self) -> None:
+        # d5.xep-lich-phong-van.s0001: local file guard "(không sửa tệp gốc)" + required email reply -> NOT read-only!
+        interview_instr = (
+            "Đọc /app/files/lich_trong.xlsx (không sửa tệp gốc). "
+            "Trả lời đúng **1 thư** cho mỗi ứng viên qua http://mail.local:8080/mail."
+        )
+        self.assertFalse(_resolve_is_read_only_app(True, interview_instr))
+
+        # d5.tra-cuu-bao-hanh: says "Tra cứu đơn hàng" AND "Gửi đúng **1 thư trả lời**" -> NOT read-only!
+        warranty_instr = (
+            "Tra cứu đơn hàng tương ứng trên phần mềm. "
+            "Gửi đúng **1 thư trả lời** cho mỗi yêu cầu bảo hành."
+        )
+        self.assertFalse(_resolve_is_read_only_app(True, warranty_instr))
+
+        # d1.tra-cuu-doanh-so.s0001: explicit lookup-only -> MUST be read-only!
+        lookup_instr = (
+            "Tra cứu trên trang quản trị bán hàng tại http://shop.local:8080/admin. "
+            "Đây là việc tra cứu: không tạo, sửa, hủy hay xóa bất cứ thứ gì trên trang quản trị."
+        )
+        self.assertTrue(_resolve_is_read_only_app(False, lookup_instr))
+        self.assertTrue(_resolve_is_read_only_app(True, lookup_instr))
+
+        # Explicit "chỉ tra cứu" -> read-only even if noun "điều chỉnh" appears in text
+        self.assertTrue(_resolve_is_read_only_app(False, "Chỉ tra cứu danh sách phiếu điều chỉnh trên ERP."))
+
+        # End-to-end run_ingestion overrides false-positive LLM is_read_only_app=True
+        with tempfile.TemporaryDirectory() as td:
+            env = MockEnvironment()
+            probe = ProbeReport(surface=SurfaceMode.CLI_FILES, raw_summary="surface=cli_files")
+            gw = MockGateway([
+                {
+                    "task_summary": "Schedule interviews and reply via mail.",
+                    "rules": [],
+                    "exceptions": [],
+                    "reason_code_priority": [],
+                    "scope_constraints": [],
+                    "output_requirements": [],
+                    "ambiguities": [],
+                    "is_read_only_app": True,  # False positive from "(không sửa tệp gốc)"
+                    "high_complexity": False,
+                }
+            ])
+            dossier = asyncio.run(run_ingestion(env, interview_instr, probe, gw, Path(td)))
+            self.assertFalse(dossier.is_read_only_app)
 
     def test_handwritten_path_skips_local_ocr_and_vlm_budget_is_isolated(self) -> None:
         from unittest.mock import patch
