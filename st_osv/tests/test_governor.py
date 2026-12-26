@@ -20,8 +20,12 @@ from st_osv.agent import STOSVAgent, _is_better_candidate, _should_skip_ingestio
 from st_osv.helpers_bundle import KIT_HELPERS_SOURCE
 from st_osv.governor import (
     DEFAULT_RPM_LIMIT,
+    DEFAULT_TIER_TPM_LIMITS,
+    DEFAULT_TOTAL_TPM_LIMIT,
     LLMGateway,
+    _GovernorBucket,
     _get_bucket_and_lock,
+    estimate_messages_tokens,
     parse_models_env,
     reset_governor_state,
     resolve_model_id,
@@ -465,6 +469,218 @@ class TestGatewayAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(step["tool_calls"][0]["id"], "call_abc123")
         # Request preview preserves tool_call_id on tool role message
         self.assertEqual(step["request_meta"]["messages_preview"][-1]["tool_call_id"], "call_prev")
+        self.assertEqual(step["request_meta"]["governor_wait_s"], 0.0)
+
+    async def test_governor_wait_s_accumulates_in_req_meta_and_context(self) -> None:
+        bucket, _ = _get_bucket_and_lock(self.secret_key)
+        clock = [1000.0]
+
+        def fake_monotonic() -> float:
+            return clock[0]
+
+        async def fake_sleep(seconds: float) -> None:
+            clock[0] += seconds
+
+        # Saturate FLASH tier so the first call must wait ~2.0s (+ jitter).
+        bucket.reserve(clock[0] - 58.0, ModelTier.FLASH, 76_000)
+
+        create = AsyncMock(
+            side_effect=[
+                _fake_completion("paced", model="p/v-flash"),
+                _fake_completion("unpaced", model="p/v-swift"),
+            ]
+        )
+        gw = self._make_gateway(create, deadline=clock[0] + 300.0)
+        with (
+            patch("st_osv.governor.time.monotonic", side_effect=fake_monotonic),
+            patch("st_osv.governor.asyncio.sleep", side_effect=fake_sleep) as mock_sleep,
+        ):
+            await gw.complete(
+                ModelTier.FLASH,
+                [{"role": "user", "content": "x" * 4000}],
+                stage="paced_stage",
+            )
+            await gw.complete(
+                ModelTier.SWIFT,
+                [{"role": "user", "content": "short"}],
+                stage="unpaced_stage",
+            )
+
+        self.assertGreaterEqual(mock_sleep.await_count, 1)
+        total_slept = sum(call.args[0] for call in mock_sleep.await_args_list)
+        self.assertGreater(total_slept, 2.0)
+        self.assertAlmostEqual(gw.governor_wait_s, total_slept, places=6)
+
+        traj = json.loads((self.logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(
+            traj["steps"][0]["request_meta"]["governor_wait_s"], round(total_slept, 3), places=3
+        )
+        self.assertEqual(traj["steps"][1]["request_meta"]["governor_wait_s"], 0.0)
+
+        ctx = AgentContext()
+        gw.update_context(ctx)
+        self.assertAlmostEqual(ctx.metadata["governor_wait_s"], round(total_slept, 3), places=3)
+
+
+class TestGovernorTuningAndRouting(unittest.TestCase):
+    def setUp(self) -> None:
+        reset_governor_state()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.logs_dir = Path(self.tmpdir.name)
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+        reset_governor_state()
+
+    def _make_sync_gateway(self, models_env: str = "p/v-flash,p/v-swift,p/v-pro") -> LLMGateway:
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock())))
+        return LLMGateway(
+            base_url="https://example.test/v1",
+            api_key="sk-routing-test-key",
+            logs_dir=self.logs_dir,
+            models_env=models_env,
+            client=client,
+        )
+
+    def test_tuned_defaults_within_btc_ceilings(self) -> None:
+        self.assertEqual(DEFAULT_RPM_LIMIT, 19)
+        self.assertLessEqual(DEFAULT_RPM_LIMIT, 20)
+        self.assertEqual(DEFAULT_TOTAL_TPM_LIMIT, 192_000)
+        self.assertLessEqual(DEFAULT_TOTAL_TPM_LIMIT, 200_000)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.FLASH], 77_000)
+        self.assertLessEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.FLASH], 80_000)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.SWIFT], 64_000)
+        self.assertLessEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.SWIFT], 66_700)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.PRO], 51_000)
+        self.assertLessEqual(DEFAULT_TIER_TPM_LIMITS[ModelTier.PRO], 53_300)
+
+    def test_env_overrides_valid_and_invalid(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {
+                "ST_OSV_RPM_LIMIT": "12",
+                "ST_OSV_TOTAL_TPM_LIMIT": "150000",
+                "ST_OSV_FLASH_TPM_LIMIT": "60000",
+                "ST_OSV_SWIFT_TPM_LIMIT": "50000",
+                "ST_OSV_PRO_TPM_LIMIT": "40000",
+            },
+            clear=False,
+        ):
+            bucket = _GovernorBucket()
+            self.assertEqual(bucket.rpm_limit, 12)
+            self.assertEqual(bucket.total_tpm_limit, 150_000)
+            self.assertEqual(bucket.tier_tpm_limits[ModelTier.FLASH], 60_000)
+            self.assertEqual(bucket.tier_tpm_limits[ModelTier.SWIFT], 50_000)
+            self.assertEqual(bucket.tier_tpm_limits[ModelTier.PRO], 40_000)
+
+            # Explicit constructor arg takes precedence over env override
+            custom = _GovernorBucket(rpm_limit=7)
+            self.assertEqual(custom.rpm_limit, 7)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "ST_OSV_RPM_LIMIT": "not-an-int",
+                    "ST_OSV_TOTAL_TPM_LIMIT": "0",
+                    "ST_OSV_FLASH_TPM_LIMIT": "-100",
+                    "ST_OSV_SWIFT_TPM_LIMIT": "12.5",
+                    "ST_OSV_PRO_TPM_LIMIT": "",
+                },
+                clear=False,
+            ),
+            self.assertLogs("st_osv.governor", level="WARNING") as logs,
+        ):
+            bucket = _GovernorBucket()
+            self.assertEqual(bucket.rpm_limit, DEFAULT_RPM_LIMIT)
+            self.assertEqual(bucket.total_tpm_limit, DEFAULT_TOTAL_TPM_LIMIT)
+            self.assertEqual(bucket.tier_tpm_limits, DEFAULT_TIER_TPM_LIMITS)
+        self.assertEqual(len(logs.output), 4)
+
+    def test_estimate_messages_tokens_formula(self) -> None:
+        self.assertEqual(estimate_messages_tokens([{"role": "user", "content": "hi"}], None), 64 + 1024)
+        self.assertEqual(
+            estimate_messages_tokens([{"role": "user", "content": "a" * 4000}], 8192),
+            1000 + 1536,
+        )
+        img_msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "b" * 400},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                ],
+            }
+        ]
+        self.assertEqual(estimate_messages_tokens(img_msgs, 500), (100 + 1024) + 500)
+
+    def test_estimated_wait_is_non_blocking_and_non_mutating(self) -> None:
+        gw = self._make_sync_gateway()
+        from st_osv.governor import _get_bucket
+
+        bucket = _get_bucket(gw.api_key)
+        now = 2000.0
+        # Insert one expired entry and one recent entry saturating FLASH
+        bucket.reserve(now - 65.0, ModelTier.FLASH, 50_000)
+        bucket.reserve(now - 50.0, ModelTier.FLASH, 76_000)
+
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            w_flash = gw.estimated_wait(ModelTier.FLASH, [{"role": "user", "content": "a" * 4000}])
+            w_swift = gw.estimated_wait(ModelTier.SWIFT, [{"role": "user", "content": "a" * 4000}])
+
+        self.assertAlmostEqual(w_flash, 10.0, places=3)
+        self.assertEqual(w_swift, 0.0)
+        # Non-mutating: both original entries remain untouched (no prune, no reserve)
+        self.assertEqual(len(bucket.entries), 2)
+
+    def test_pick_available_tier_behavior(self) -> None:
+        gw = self._make_sync_gateway()
+        from st_osv.governor import _get_bucket
+
+        bucket = _get_bucket(gw.api_key)
+        now = 3000.0
+        msgs = [{"role": "user", "content": "a" * 4000}]
+
+        with self.assertRaises(ValueError):
+            gw.pick_available_tier([], msgs)
+
+        # FLASH waits ~10s, SWIFT waits 0s -> picks SWIFT
+        bucket.reserve(now - 50.0, ModelTier.FLASH, 76_000)
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            picked = gw.pick_available_tier([ModelTier.FLASH, ModelTier.SWIFT], msgs)
+        self.assertEqual(picked, ModelTier.SWIFT)
+
+        # FLASH waits ~2s (<= max_acceptable_wait=3.0), SWIFT waits 0s -> picks FIRST acceptable (FLASH)
+        reset_governor_state()
+        bucket = _get_bucket(gw.api_key)
+        bucket.reserve(now - 58.0, ModelTier.FLASH, 76_000)
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            picked = gw.pick_available_tier(
+                [ModelTier.FLASH, ModelTier.SWIFT], msgs, max_acceptable_wait=3.0
+            )
+        self.assertEqual(picked, ModelTier.FLASH)
+
+        # Both exceed max_acceptable_wait: FLASH waits 15s, SWIFT waits 5s -> picks smallest wait (SWIFT)
+        reset_governor_state()
+        bucket = _get_bucket(gw.api_key)
+        bucket.reserve(now - 45.0, ModelTier.FLASH, 76_000)
+        bucket.reserve(now - 55.0, ModelTier.SWIFT, 63_000)
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            picked = gw.pick_available_tier(
+                [ModelTier.FLASH, ModelTier.SWIFT], msgs, max_acceptable_wait=3.0
+            )
+        self.assertEqual(picked, ModelTier.SWIFT)
+
+        # Skips tiers absent from model_map unless fallback is needed
+        gw_swift_only = self._make_sync_gateway(models_env="p/v-swift")
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            picked = gw_swift_only.pick_available_tier([ModelTier.FLASH, ModelTier.SWIFT], msgs)
+        self.assertEqual(picked, ModelTier.SWIFT)
+
+        gw_pro_only = self._make_sync_gateway(models_env="p/v-pro")
+        with patch("st_osv.governor.time.monotonic", return_value=now):
+            picked = gw_pro_only.pick_available_tier([ModelTier.FLASH, ModelTier.SWIFT], msgs)
+        self.assertIn(picked, (ModelTier.FLASH, ModelTier.SWIFT))
 
 
 class TestKitHelpersBundle(unittest.TestCase):

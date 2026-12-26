@@ -38,13 +38,53 @@ WINDOW_SECONDS = 60.0
 
 # Phase 1 limits: 20 RPM, 200k TPM split 6:5:4 (80k / 66.7k / 53.3k).
 # Target safe headroom below hard ceilings to avoid 429 bursts under -n 4.
-DEFAULT_RPM_LIMIT = 18
-DEFAULT_TOTAL_TPM_LIMIT = 184_000
+DEFAULT_RPM_LIMIT = 19
+DEFAULT_TOTAL_TPM_LIMIT = 192_000
 DEFAULT_TIER_TPM_LIMITS: dict[ModelTier, int] = {
-    ModelTier.FLASH: 74_000,
-    ModelTier.SWIFT: 61_000,
-    ModelTier.PRO: 49_000,
+    ModelTier.FLASH: 77_000,
+    ModelTier.SWIFT: 64_000,
+    ModelTier.PRO: 51_000,
 }
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    """Parse a positive integer override from env, ignoring invalid values with a warning."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid integer env var %s=%r; using default %d",
+            name,
+            raw,
+            default,
+        )
+        return default
+    if val <= 0:
+        logger.warning(
+            "Ignoring non-positive env var %s=%d; using default %d",
+            name,
+            val,
+            default,
+        )
+        return default
+    return val
+
+
+def _build_default_tier_tpm_limits() -> dict[ModelTier, int]:
+    return {
+        ModelTier.FLASH: _parse_positive_int_env(
+            "ST_OSV_FLASH_TPM_LIMIT", DEFAULT_TIER_TPM_LIMITS[ModelTier.FLASH]
+        ),
+        ModelTier.SWIFT: _parse_positive_int_env(
+            "ST_OSV_SWIFT_TPM_LIMIT", DEFAULT_TIER_TPM_LIMITS[ModelTier.SWIFT]
+        ),
+        ModelTier.PRO: _parse_positive_int_env(
+            "ST_OSV_PRO_TPM_LIMIT", DEFAULT_TIER_TPM_LIMITS[ModelTier.PRO]
+        ),
+    }
 
 _DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -190,8 +230,8 @@ def estimate_messages_tokens(messages: list[dict[str, Any]], max_tokens: int | N
             char_count += len(str(content or ""))
         if msg.get("tool_calls"):
             char_count += len(json.dumps(msg["tool_calls"], ensure_ascii=False))
-    prompt_est = max(64, char_count // 3 + image_tokens)
-    output_est = min(max_tokens or 1024, 2048)
+    prompt_est = max(64, char_count // 4 + image_tokens)
+    output_est = min(max_tokens or 1024, 1536)
     return prompt_est + output_est
 
 
@@ -333,11 +373,15 @@ class _WindowEntry:
 
 @dataclass
 class _GovernorBucket:
-    rpm_limit: int = DEFAULT_RPM_LIMIT
-    total_tpm_limit: int = DEFAULT_TOTAL_TPM_LIMIT
-    tier_tpm_limits: dict[ModelTier, int] = field(
-        default_factory=lambda: dict(DEFAULT_TIER_TPM_LIMITS)
+    rpm_limit: int = field(
+        default_factory=lambda: _parse_positive_int_env("ST_OSV_RPM_LIMIT", DEFAULT_RPM_LIMIT)
     )
+    total_tpm_limit: int = field(
+        default_factory=lambda: _parse_positive_int_env(
+            "ST_OSV_TOTAL_TPM_LIMIT", DEFAULT_TOTAL_TPM_LIMIT
+        )
+    )
+    tier_tpm_limits: dict[ModelTier, int] = field(default_factory=_build_default_tier_tpm_limits)
     entries: deque[_WindowEntry] = field(default_factory=deque)
 
     def prune(self, now: float) -> None:
@@ -345,29 +389,33 @@ class _GovernorBucket:
         while self.entries and self.entries[0].timestamp <= cutoff:
             self.entries.popleft()
 
-    def required_wait(self, now: float, tier: ModelTier, est_tokens: int) -> float:
-        """Compute minimum seconds to wait before admitting (tier, est_tokens)."""
-        self.prune(now)
+    def _compute_wait(
+        self,
+        entries: list[_WindowEntry],
+        now: float,
+        tier: ModelTier,
+        est_tokens: int,
+    ) -> float:
         wait = 0.0
 
         # 1. Global RPM check
-        if len(self.entries) >= self.rpm_limit:
-            oldest = self.entries[0].timestamp
+        if len(entries) >= self.rpm_limit:
+            oldest = entries[0].timestamp
             wait = max(wait, (oldest + WINDOW_SECONDS) - now)
 
         # 2. Global TPM check (allow single oversized request if window empty)
-        total_used = sum(e.tokens for e in self.entries)
-        if self.entries and total_used + est_tokens > self.total_tpm_limit:
+        total_used = sum(e.tokens for e in entries)
+        if entries and total_used + est_tokens > self.total_tpm_limit:
             deficit = (total_used + est_tokens) - self.total_tpm_limit
             freed = 0
-            for entry in self.entries:
+            for entry in entries:
                 freed += entry.tokens
                 if freed >= deficit:
                     wait = max(wait, (entry.timestamp + WINDOW_SECONDS) - now)
                     break
 
         # 3. Per-tier TPM check (allow single oversized request if tier empty)
-        tier_entries = [e for e in self.entries if e.tier == tier]
+        tier_entries = [e for e in entries if e.tier == tier]
         tier_limit = self.tier_tpm_limits.get(tier, self.total_tpm_limit)
         tier_used = sum(e.tokens for e in tier_entries)
         if tier_entries and tier_used + est_tokens > tier_limit:
@@ -380,6 +428,35 @@ class _GovernorBucket:
                     break
 
         return max(0.0, wait)
+
+    def required_wait(self, now: float, tier: ModelTier, est_tokens: int) -> float:
+        """Compute minimum seconds to wait before admitting (tier, est_tokens)."""
+        self.prune(now)
+        return self._compute_wait(list(self.entries), now, tier, est_tokens)
+
+    def estimated_wait(self, now: float, tier: ModelTier, est_tokens: int) -> float:
+        """Non-blocking estimate of seconds before admitting (tier, est_tokens)."""
+        cutoff = now - WINDOW_SECONDS
+        active = [e for e in list(self.entries) if e.timestamp > cutoff]
+        return self._compute_wait(active, now, tier, est_tokens)
+
+    def pick_available_tier(
+        self,
+        now: float,
+        candidates: list[ModelTier],
+        est_tokens: int,
+        max_acceptable_wait: float = 3.0,
+    ) -> ModelTier:
+        """Return first candidate with wait <= max_acceptable_wait, else smallest wait."""
+        if not candidates:
+            raise ValueError("candidates must be non-empty")
+        waits: list[tuple[ModelTier, float]] = []
+        for tier in candidates:
+            wait = self.estimated_wait(now, tier, est_tokens)
+            if wait <= max_acceptable_wait:
+                return tier
+            waits.append((tier, wait))
+        return min(waits, key=lambda pair: pair[1])[0]
 
     def reserve(self, now: float, tier: ModelTier, est_tokens: int) -> _WindowEntry:
         self.prune(now)
@@ -407,12 +484,18 @@ _BUCKETS: dict[str, _GovernorBucket] = {}
 _LOOP_LOCKS: dict[tuple[str, int], asyncio.Lock] = {}
 
 
-def _get_bucket_and_lock(api_key: str) -> tuple[_GovernorBucket, asyncio.Lock]:
+def _get_bucket(api_key: str) -> _GovernorBucket:
     key_hash = hashlib.sha256((api_key or "default").encode("utf-8")).hexdigest()[:16]
     bucket = _BUCKETS.get(key_hash)
     if bucket is None:
         bucket = _GovernorBucket()
         _BUCKETS[key_hash] = bucket
+    return bucket
+
+
+def _get_bucket_and_lock(api_key: str) -> tuple[_GovernorBucket, asyncio.Lock]:
+    key_hash = hashlib.sha256((api_key or "default").encode("utf-8")).hexdigest()[:16]
+    bucket = _get_bucket(api_key)
     loop_id = id(asyncio.get_running_loop())
     lock_key = (key_hash, loop_id)
     lock = _LOOP_LOCKS.get(lock_key)
@@ -482,6 +565,41 @@ class LLMGateway:
         self._total_output_tokens = 0
         self._started_at = datetime.now(timezone.utc).isoformat()
         self._error_count = 0
+        self._governor_wait_s = 0.0
+
+    @property
+    def governor_wait_s(self) -> float:
+        """Cumulative seconds spent sleeping in the governor pacer."""
+        return self._governor_wait_s
+
+    def estimated_wait(
+        self,
+        tier: ModelTier,
+        messages: list[dict[str, Any]],
+        max_tokens: int | None = None,
+    ) -> float:
+        """Non-blocking estimate of governor wait seconds for (tier, messages)."""
+        bucket = _get_bucket(self.api_key)
+        est_tokens = estimate_messages_tokens(messages, max_tokens)
+        return bucket.estimated_wait(time.monotonic(), tier, est_tokens)
+
+    def pick_available_tier(
+        self,
+        candidates: list[ModelTier],
+        messages: list[dict[str, Any]],
+        max_tokens: int | None = None,
+        max_acceptable_wait: float = 3.0,
+    ) -> ModelTier:
+        """Pick the first configured candidate within max_acceptable_wait, else smallest wait."""
+        if not candidates:
+            raise ValueError("candidates must be non-empty")
+        configured = [tier for tier in candidates if tier.value in self.model_map]
+        pool = configured if configured else list(candidates)
+        bucket = _get_bucket(self.api_key)
+        est_tokens = estimate_messages_tokens(messages, max_tokens)
+        return bucket.pick_available_tier(
+            time.monotonic(), pool, est_tokens, max_acceptable_wait=max_acceptable_wait
+        )
 
     def seconds_remaining(self) -> float:
         if self.deadline_monotonic is None:
@@ -572,15 +690,18 @@ class LLMGateway:
         self._steps.append(entry)
         self._write_trajectory()
 
-    async def _pace_and_reserve(self, tier: ModelTier, est_tokens: int) -> tuple[_GovernorBucket, _WindowEntry]:
+    async def _pace_and_reserve(
+        self, tier: ModelTier, est_tokens: int
+    ) -> tuple[_GovernorBucket, _WindowEntry, float]:
         bucket, lock = _get_bucket_and_lock(self.api_key)
+        waited = 0.0
         while True:
             async with lock:
                 now = time.monotonic()
                 wait_sec = bucket.required_wait(now, tier, est_tokens)
                 if wait_sec <= 0.0:
                     entry = bucket.reserve(now, tier, est_tokens)
-                    return bucket, entry
+                    return bucket, entry, waited
             jitter = random.uniform(0.05, 0.35)
             sleep_for = wait_sec + jitter
             remaining = self.seconds_remaining()
@@ -589,9 +710,11 @@ class LLMGateway:
                 if remaining <= 2.0:
                     async with lock:
                         entry = bucket.reserve(time.monotonic(), tier, est_tokens)
-                        return bucket, entry
+                        return bucket, entry, waited
                 sleep_for = max(0.05, remaining - 5.0)
             await asyncio.sleep(sleep_for)
+            waited += sleep_for
+            self._governor_wait_s += sleep_for
 
     def _parse_sdk_response(self, model: str, raw: Any) -> LLMResponse:
         resp_id = str(getattr(raw, "id", "") or "")
@@ -709,12 +832,13 @@ class LLMGateway:
 
         while True:
             est_tokens = estimate_messages_tokens(cur_messages, cur_max_tokens)
-            bucket, entry = await self._pace_and_reserve(tier, est_tokens)
+            bucket, entry, step_wait_s = await self._pace_and_reserve(tier, est_tokens)
             req_meta = _strip_images_and_redact(
                 {
                     "n_messages": len(cur_messages),
                     "reasoning_effort": cur_reasoning_effort,
                     "timeout_override": timeout_override,
+                    "governor_wait_s": round(step_wait_s, 3),
                     "messages_preview": [
                         {
                             k: m.get(k)
@@ -980,6 +1104,7 @@ class LLMGateway:
             "model_calls": {
                 model: stats["calls"] for model, stats in self._usage_by_model.items()
             },
+            "governor_wait_s": round(self._governor_wait_s, 3),
         }
 
 
