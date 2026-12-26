@@ -26,6 +26,7 @@ from st_osv.governor import (
     _GovernorBucket,
     _get_bucket_and_lock,
     estimate_messages_tokens,
+    extract_json_object,
     parse_models_env,
     reset_governor_state,
     resolve_model_id,
@@ -520,6 +521,252 @@ class TestGatewayAsync(unittest.IsolatedAsyncioTestCase):
         ctx = AgentContext()
         gw.update_context(ctx)
         self.assertAlmostEqual(ctx.metadata["governor_wait_s"], round(total_slept, 3), places=3)
+
+    def test_extract_json_object_repairs_truncated_and_unterminated_strings(self) -> None:
+        # 1. Truncated string inside array (like d6.cong-tac-phi.s0100)
+        truncated_dossier = (
+            '{\n  "task_summary": "Process pending requests",\n'
+            '  "rules": ["Rule 1", "Rule 2"],\n'
+            '  "exceptions": ["Rambling text that got cut off mid-sentence'
+        )
+        repaired = extract_json_object(truncated_dossier)
+        self.assertEqual(repaired["task_summary"], "Process pending requests")
+        self.assertEqual(repaired["rules"], ["Rule 1", "Rule 2"])
+        self.assertEqual(len(repaired["exceptions"]), 1)
+        self.assertTrue(repaired["exceptions"][0].startswith("Rambling text"))
+
+        # 2. Truncated mid-escape (lone backslash and incomplete \uXXXX)
+        self.assertEqual(
+            extract_json_object('{"a": 1, "b": "hello\\'),
+            {"a": 1, "b": "hello"},
+        )
+        self.assertEqual(
+            extract_json_object('{"a": 1, "b": "hello\\u00'),
+            {"a": 1, "b": "hello"},
+        )
+
+        # 3. Truncated mid-key rewinds to last comma
+        self.assertEqual(
+            extract_json_object('{"a": 1, "dangling_ke'),
+            {"a": 1},
+        )
+
+        # 4. Truncated after colon or mid-literal
+        self.assertEqual(
+            extract_json_object('{"a": 1, "b":'),
+            {"a": 1, "b": None},
+        )
+        self.assertEqual(
+            extract_json_object('{"a": 1, "b": tru'),
+            {"a": 1, "b": None},
+        )
+
+        # 5. Unclosed markdown fence + trailing comma + literal newline in string
+        fenced = '```json\n{"a": "line1\nline2", "items": [1, 2,], "cut": "val'
+        repaired_fenced = extract_json_object(fenced)
+        self.assertEqual(repaired_fenced["items"], [1, 2])
+        self.assertEqual(repaired_fenced["cut"], "val")
+
+        # 6. Completely invalid non-JSON still raises ValueError
+        for bad in ("", "   ", "{not valid json", "just prose without json"):
+            with self.assertRaises(ValueError):
+                extract_json_object(bad)
+
+    async def test_complete_json_truncated_degeneration_switches_fast_tier_and_salvages(self) -> None:
+        long_truncated = (
+            '{"task_summary": "Reimburse travel", "rules": ["R1"], "exceptions": ["'
+            + ("repeat " * 700)
+        )
+        # Case A: FLASH hits length degeneration -> repair switches to SWIFT with short preview & succeeds
+        create_a = AsyncMock(
+            side_effect=[
+                _fake_completion(long_truncated, model="p/v-flash", finish_reason="length"),
+                _fake_completion(
+                    '{"task_summary": "Reimburse travel", "rules": ["R1"], "exceptions": []}',
+                    model="p/v-swift",
+                    finish_reason="stop",
+                ),
+            ]
+        )
+        gw_a = self._make_gateway(create_a, deadline=time.monotonic() + 300)
+        obj_a, _ = await gw_a.complete_json(
+            ModelTier.FLASH,
+            [{"role": "user", "content": "summarize"}],
+            stage="ingestion_dossier_flash",
+            max_tokens=4096,
+        )
+        self.assertEqual(obj_a["task_summary"], "Reimburse travel")
+        self.assertEqual(create_a.await_count, 2)
+        repair_kwargs = create_a.await_args_list[1].kwargs
+        self.assertEqual(repair_kwargs["model"], "p/v-swift")
+        self.assertNotIn("reasoning_effort", repair_kwargs)
+        # Ensure we did NOT echo the entire 5000+ char loop back to the repair call
+        repair_assistant_msg = repair_kwargs["messages"][-2]["content"]
+        self.assertLess(len(repair_assistant_msg), 1400)
+
+        # Case B: Both initial AND repair truncate -> salvages richest JSON without raising ValueError
+        create_b = AsyncMock(
+            side_effect=[
+                _fake_completion(long_truncated, model="p/v-flash", finish_reason="length"),
+                _fake_completion(
+                    '{"task_summary": "Reimburse travel", "rules": ["R1", "R2"], "notes": "cut off',
+                    model="p/v-swift",
+                    finish_reason="length",
+                ),
+            ]
+        )
+        gw_b = self._make_gateway(create_b, deadline=time.monotonic() + 300)
+        obj_b, _ = await gw_b.complete_json(
+            ModelTier.FLASH,
+            [{"role": "user", "content": "summarize"}],
+            stage="ingestion_dossier_flash",
+            max_tokens=4096,
+        )
+        self.assertEqual(obj_b["task_summary"], "Reimburse travel")
+        self.assertEqual(obj_b["rules"], ["R1", "R2"])
+
+        # Case C: Low time budget (<= 30s) skips LLM repair retry and salvages directly
+        create_c = AsyncMock(
+            return_value=_fake_completion(
+                '{"verdict": "PASS", "defects": ["cut off',
+                model="p/v-pro",
+                finish_reason="length",
+            )
+        )
+        gw_c = self._make_gateway(create_c, deadline=time.monotonic() + 25.0)
+        obj_c, _ = await gw_c.complete_json(
+            ModelTier.PRO,
+            [{"role": "user", "content": "verify"}],
+            stage="verifier_critic",
+            reasoning_effort="low",
+            max_tokens=8192,
+        )
+        self.assertEqual(create_c.await_count, 1)
+        self.assertEqual(obj_c["verdict"], "PASS")
+
+    async def test_pro_empty_length_steps_down_effort_and_repair_disables_reasoning(self) -> None:
+        # 1. PRO with reasoning_effort="low" hits length with empty content -> steps down to None
+        create = AsyncMock(
+            side_effect=[
+                _fake_completion("", model="p/v-pro", finish_reason="length", reasoning_content="think..."),
+                _fake_completion('{"verdict": "PASS", "defects": []}', model="p/v-pro", finish_reason="stop"),
+            ]
+        )
+        gw = self._make_gateway(create, deadline=time.monotonic() + 200.0)
+        obj, _ = await gw.complete_json(
+            ModelTier.PRO,
+            [{"role": "user", "content": "audit"}],
+            stage="verifier_critic",
+            reasoning_effort="low",
+            max_tokens=8192,
+        )
+        self.assertEqual(obj["verdict"], "PASS")
+        self.assertEqual(create.await_count, 2)
+        self.assertEqual(create.await_args_list[0].kwargs.get("reasoning_effort"), "low")
+        self.assertNotIn("reasoning_effort", create.await_args_list[1].kwargs)
+
+        # 2. If PRO returns malformed JSON, complete_json repair call NEVER sets reasoning_effort
+        create2 = AsyncMock(
+            side_effect=[
+                _fake_completion("not json at all", model="p/v-pro", finish_reason="stop"),
+                _fake_completion('{"verdict": "FAIL"}', model="p/v-pro", finish_reason="stop"),
+            ]
+        )
+        gw2 = self._make_gateway(create2, deadline=time.monotonic() + 200.0)
+        obj2, _ = await gw2.complete_json(
+            ModelTier.PRO,
+            [{"role": "user", "content": "audit"}],
+            stage="verifier_critic",
+            reasoning_effort="medium",
+            max_tokens=8192,
+        )
+        self.assertEqual(obj2, {"verdict": "FAIL"})
+        self.assertNotIn("reasoning_effort", create2.await_args_list[1].kwargs)
+
+    async def test_timeout_tier_fallback_clamping_and_complete_json_recovery(self) -> None:
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        timeout_err = APITimeoutError(request=req)
+
+        # 1. SWIFT times out with 60s left (<95s) -> falls back to FLASH with clamped timeout
+        create_fb = AsyncMock(
+            side_effect=[
+                timeout_err,
+                _fake_completion("flash saved the day", model="p/v-flash"),
+            ]
+        )
+        gw_fb = self._make_gateway(create_fb, deadline=time.monotonic() + 60.0)
+        with patch("st_osv.governor.asyncio.sleep", new_callable=AsyncMock):
+            resp = await gw_fb.complete(
+                ModelTier.SWIFT,
+                [{"role": "user", "content": "go"}],
+                stage="code_turn",
+            )
+        self.assertEqual(resp.content, "flash saved the day")
+        self.assertEqual(create_fb.await_count, 2)
+        self.assertEqual(create_fb.await_args_list[0].kwargs["model"], "p/v-swift")
+        # Initial call clamped timeout below 90s when only 60s left
+        self.assertLessEqual(create_fb.await_args_list[0].kwargs["timeout"], 41.0)
+        self.assertEqual(create_fb.await_args_list[1].kwargs["model"], "p/v-flash")
+
+        # 2. PRO low -> steps down to None -> times out -> falls back to SWIFT
+        create_pro = AsyncMock(
+            side_effect=[
+                timeout_err,
+                timeout_err,
+                _fake_completion('{"ok": true}', model="p/v-swift"),
+            ]
+        )
+        gw_pro = self._make_gateway(create_pro, deadline=time.monotonic() + 200.0)
+        with patch("st_osv.governor.asyncio.sleep", new_callable=AsyncMock):
+            obj, _ = await gw_pro.complete_json(
+                ModelTier.PRO,
+                [{"role": "user", "content": "plan"}],
+                stage="planner",
+                reasoning_effort="low",
+                max_tokens=8192,
+            )
+        self.assertEqual(obj, {"ok": True})
+        self.assertEqual(create_pro.await_args_list[0].kwargs["model"], "p/v-pro")
+        self.assertEqual(create_pro.await_args_list[0].kwargs.get("reasoning_effort"), "low")
+        self.assertEqual(create_pro.await_args_list[1].kwargs["model"], "p/v-pro")
+        self.assertNotIn("reasoning_effort", create_pro.await_args_list[1].kwargs)
+        self.assertEqual(create_pro.await_args_list[2].kwargs["model"], "p/v-swift")
+
+        # 3. Unrecoverable APITimeoutError in complete_json returns recoverable ({}, timeout resp)
+        create_dead = AsyncMock(side_effect=timeout_err)
+        gw_dead = self._make_gateway(create_dead, deadline=time.monotonic() + 15.0)
+        obj_dead, resp_dead = await gw_dead.complete_json(
+            ModelTier.PRO,
+            [{"role": "user", "content": "verify"}],
+            stage="verifier_critic",
+            reasoning_effort="low",
+            max_tokens=8192,
+        )
+        self.assertEqual(obj_dead, {})
+        self.assertEqual(resp_dead.finish_reason, "timeout")
+
+    async def test_rate_limit_429_releases_reserved_tokens_and_caps_rollover_sleep(self) -> None:
+        bucket, _ = _get_bucket_and_lock(self.secret_key)
+        # Seed bucket with a very recent entry so full rollover would be ~59s.
+        bucket.reserve(time.monotonic() - 1.0, ModelTier.FLASH, 10_000)
+
+        rl_err = _make_api_error(RateLimitError, 429, "rate limit exceeded")
+        create = AsyncMock(side_effect=[rl_err, _fake_completion("ok", prompt_tokens=10, completion_tokens=5)])
+        gw = self._make_gateway(create, deadline=time.monotonic() + 300.0)
+
+        with patch("st_osv.governor.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            resp = await gw.complete(
+                ModelTier.FLASH,
+                [{"role": "user", "content": "hi"}],
+                stage="rl_cap_test",
+            )
+        self.assertEqual(resp.content, "ok")
+        # First 429 rollover sleep without Retry-After must be capped at ~15s + jitter (< 17s), not ~59s!
+        slept = mock_sleep.await_args_list[0].args[0]
+        self.assertLessEqual(slept, 16.5)
+        # The rejected 429 reservation entry must have had its tokens zeroed out.
+        zero_entries = [e for e in bucket.entries if e.tokens == 0]
+        self.assertGreaterEqual(len(zero_entries), 1)
 
 
 class TestGovernorTuningAndRouting(unittest.TestCase):

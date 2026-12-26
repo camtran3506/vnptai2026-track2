@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
+import httpx
+from openai import APIConnectionError, APITimeoutError
 from PIL import Image
 
 from st_osv.agent import STOSVAgent
@@ -235,6 +238,54 @@ class TestPlanner(unittest.IsolatedAsyncioTestCase):
         # Fallback seeded from dossier.output_requirements and reason_code_priority
         self.assertEqual(contract.output_specs[0]["path"], "/app/output/result.json")
         self.assertEqual(contract.reason_code_priority, ["ERR_FRAUD", "ERR_MISSING", "OK"])
+
+    async def test_build_contract_fallback_on_pro_timeout_or_length_and_compacts_rambling_dossier(self) -> None:
+        # 1. PRO returns empty dict with finish_reason='length' -> falls back to SWIFT
+        gateway = MagicMock()
+        gateway.seconds_remaining.return_value = 300.0
+        length_resp = LLMResponse("p/v-pro", "r1", "", "think", [], "length", 100, 8192, 8292)
+        swift_resp = _fake_llm_resp("p/v-swift")
+        gateway.complete_json = AsyncMock(
+            side_effect=[
+                ({}, length_resp),
+                (
+                    {
+                        "scope_filter": "Accounting pending only",
+                        "rules_ordered": ["Check policy PDF"],
+                        "output_specs": [{"path": "/app/output/answer.json", "format": "json"}],
+                    },
+                    swift_resp,
+                ),
+            ]
+        )
+        rambling_dossier = _make_dossier(is_read_only_app=True)
+        rambling_dossier.exceptions = ["rambling " * 500]
+
+        contract = await build_contract(
+            "Process accounting requests", _make_probe(SurfaceMode.HTTP_WEB), rambling_dossier, gateway
+        )
+        self.assertEqual(gateway.complete_json.await_count, 2)
+        self.assertEqual(gateway.complete_json.call_args_list[0].args[0], ModelTier.PRO)
+        self.assertEqual(gateway.complete_json.call_args_list[1].args[0], ModelTier.SWIFT)
+        self.assertEqual(gateway.complete_json.call_args_list[1].kwargs["stage"], "planner_fallback_swift")
+        self.assertEqual(contract.scope_filter, "Accounting pending only")
+        self.assertTrue(contract.is_read_only_app)
+        # Ensure rambling exception was truncated in prompt
+        prompt_text = gateway.complete_json.call_args_list[0].args[1][1]["content"]
+        self.assertNotIn("rambling " * 300, prompt_text)
+
+        # 2. Both PRO and SWIFT raise APITimeoutError -> deterministic fallback contract from dossier
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        gateway2 = MagicMock()
+        gateway2.seconds_remaining.return_value = 200.0
+        gateway2.complete_json = AsyncMock(side_effect=APITimeoutError(request=req))
+        contract2 = await build_contract(
+            "Audit orders", _make_probe(SurfaceMode.CLI_FILES), _make_dossier(is_read_only_app=True), gateway2
+        )
+        self.assertTrue(contract2.is_read_only_app)
+        self.assertIn("FORBIDDEN", contract2.mutation_policy)
+        self.assertEqual(contract2.output_specs[0]["path"], "/app/output/result.json")
+        self.assertEqual(contract2.rules_ordered, ["Rule 1: only approved orders", "Rule 2: round VND to integer"])
 
 
 class TestVerifier(unittest.IsolatedAsyncioTestCase):
@@ -1577,6 +1628,168 @@ class TestSTOSVAgentEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(context.metadata["critic_verdict"], "SKIPPED")
             self.assertFalse(context.metadata["commit_ok"])
             self.assertEqual(context.metadata["commit_summary"], "Atomic commit: mutation #0 failed")
+
+    async def test_agent_commits_best_exec_when_critic_raises_api_timeout_without_propagating(self) -> None:
+        """Reproduces d2.bang-cong-luong.s0101: APITimeoutError must NOT escape to Harbor."""
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            agent = STOSVAgent(logs_dir=logs_dir)
+            conn = SimpleNamespace(
+                resolved_base_url="https://example.invalid/llm/v1",
+                api_key="test-key-secret",
+                model_id="vnptai-hackathon-2026/v-flash",
+            )
+            env = MagicMock()
+            context = MagicMock()
+            context.metadata = {}
+
+            probe = _make_probe(SurfaceMode.CLI_FILES)
+            dossier = _make_dossier()
+            contract = _make_contract()
+            exec_res = ExecutionResult(True, "/tmp/work/candidate_output", None, False, "done", [], {})
+            mock_commit = AsyncMock(return_value=(True, "committed after timeout"))
+
+            with (
+                patch.object(STOSVAgent, "model_connection", new_callable=PropertyMock, return_value=conn),
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro"}),
+                patch("st_osv.agent.run_probe", AsyncMock(return_value=probe)),
+                patch("st_osv.agent.run_ingestion", AsyncMock(return_value=dossier)),
+                patch("st_osv.agent.build_contract", AsyncMock(return_value=contract)),
+                patch("st_osv.agent.run_code_stage", AsyncMock(return_value=exec_res)),
+                patch("st_osv.agent.verify_candidate", AsyncMock(side_effect=APITimeoutError(request=req))),
+                patch("st_osv.agent.atomic_commit", mock_commit),
+            ):
+                # Must NOT raise APITimeoutError!
+                await agent.run("Compute payroll", env, context)
+
+            mock_commit.assert_called_once()
+            self.assertTrue(context.metadata["commit_ok"])
+            self.assertEqual(context.metadata["critic_verdict"], "TIMEOUT")
+            self.assertEqual(context.metadata["commit_summary"], "committed after timeout")
+
+    async def test_agent_commits_best_exec_when_critic_hangs_past_stage_timeout(self) -> None:
+        """Reproduces d2.bang-cong-luong.s0100 / d2.max-theo-nhom.s0101: hung Critic must not prevent commit."""
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            agent = STOSVAgent(logs_dir=logs_dir)
+            # Tight budget so verify_timeout triggers quickly if mocked wait_for is bounded
+            agent.TASK_BUDGET_SECONDS = 200.0
+            agent.HARD_COMMIT_SECONDS = 50.0
+            agent.COMMIT_RESERVE_SECONDS = 199.8  # forces verify_timeout = max(15.0, ...) -> override via patch below
+            conn = SimpleNamespace(
+                resolved_base_url="https://example.invalid/llm/v1",
+                api_key="test-key-secret",
+                model_id="vnptai-hackathon-2026/v-flash",
+            )
+            env = MagicMock()
+            context = MagicMock()
+            context.metadata = {}
+
+            probe = _make_probe(SurfaceMode.CLI_FILES)
+            dossier = _make_dossier()
+            contract = _make_contract()
+            exec_res = ExecutionResult(True, "/tmp/work/candidate_output", None, False, "done", [], {})
+            mock_commit = AsyncMock(return_value=(True, "committed before 600s"))
+
+            async def _hang_verify(*args, **kwargs):
+                await asyncio.sleep(30.0)
+                return CriticVerdict("PASS", [], "", [])
+
+            real_wait_for = asyncio.wait_for
+
+            async def _short_wait_for(aw, timeout=None):
+                # Shorten only verify timeout for fast deterministic test execution
+                return await real_wait_for(aw, timeout=min(float(timeout or 1.0), 0.1))
+
+            with (
+                patch.object(STOSVAgent, "model_connection", new_callable=PropertyMock, return_value=conn),
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro"}),
+                patch("st_osv.agent.asyncio.wait_for", side_effect=_short_wait_for),
+                patch("st_osv.agent.run_probe", AsyncMock(return_value=probe)),
+                patch("st_osv.agent.run_ingestion", AsyncMock(return_value=dossier)),
+                patch("st_osv.agent.build_contract", AsyncMock(return_value=contract)),
+                patch("st_osv.agent.run_code_stage", AsyncMock(return_value=exec_res)),
+                patch("st_osv.agent.verify_candidate", side_effect=_hang_verify),
+                patch("st_osv.agent.atomic_commit", mock_commit),
+            ):
+                await agent.run("Compute max by group", env, context)
+
+            mock_commit.assert_called_once()
+            self.assertTrue(context.metadata["commit_ok"])
+            self.assertEqual(context.metadata["critic_verdict"], "TIMEOUT")
+
+    async def test_agent_still_propagates_non_timeout_connection_error(self) -> None:
+        """Genuine APIConnectionError (not APITimeoutError) must still propagate for Harbor retry."""
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            agent = STOSVAgent(logs_dir=logs_dir)
+            conn = SimpleNamespace(
+                resolved_base_url="https://example.invalid/llm/v1",
+                api_key="test-key-secret",
+                model_id="vnptai-hackathon-2026/v-flash",
+            )
+            env = MagicMock()
+            context = MagicMock()
+            context.metadata = {}
+
+            probe = _make_probe(SurfaceMode.CLI_FILES)
+            dossier = _make_dossier()
+            contract = _make_contract()
+            exec_res = ExecutionResult(True, "/tmp/work/candidate_output", None, False, "done", [], {})
+            mock_commit = AsyncMock(return_value=(True, "fallback commit"))
+
+            with (
+                patch.object(STOSVAgent, "model_connection", new_callable=PropertyMock, return_value=conn),
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro"}),
+                patch("st_osv.agent.run_probe", AsyncMock(return_value=probe)),
+                patch("st_osv.agent.run_ingestion", AsyncMock(return_value=dossier)),
+                patch("st_osv.agent.build_contract", AsyncMock(return_value=contract)),
+                patch("st_osv.agent.run_code_stage", AsyncMock(return_value=exec_res)),
+                patch("st_osv.agent.verify_candidate", AsyncMock(side_effect=APIConnectionError(request=req))),
+                patch("st_osv.agent.atomic_commit", mock_commit),
+            ):
+                with self.assertRaises(APIConnectionError):
+                    await agent.run("Compute payroll", env, context)
+
+            mock_commit.assert_called_once()
+            self.assertTrue(context.metadata["commit_ok"])
+
+    async def test_agent_stage1_and_stage2_timeout_fallbacks_still_execute_and_commit(self) -> None:
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        with tempfile.TemporaryDirectory() as td:
+            logs_dir = Path(td)
+            agent = STOSVAgent(logs_dir=logs_dir)
+            conn = SimpleNamespace(
+                resolved_base_url="https://example.invalid/llm/v1",
+                api_key="test-key-secret",
+                model_id="vnptai-hackathon-2026/v-flash",
+            )
+            env = MagicMock()
+            context = MagicMock()
+            context.metadata = {}
+
+            probe = _make_probe(SurfaceMode.HTTP_WEB)
+            exec_res = ExecutionResult(True, "/tmp/work/candidate_output", None, False, "done", [], {})
+            mock_code = AsyncMock(return_value=exec_res)
+            mock_commit = AsyncMock(return_value=(True, "committed"))
+
+            with (
+                patch.object(STOSVAgent, "model_connection", new_callable=PropertyMock, return_value=conn),
+                patch.dict(os.environ, {"VNPTAI_MODELS": "vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-pro"}),
+                patch("st_osv.agent.run_probe", AsyncMock(return_value=probe)),
+                patch("st_osv.agent.run_ingestion", AsyncMock(side_effect=APITimeoutError(request=req))),
+                patch("st_osv.agent.build_contract", AsyncMock(side_effect=APITimeoutError(request=req))),
+                patch("st_osv.agent.run_code_stage", mock_code),
+                patch("st_osv.agent.verify_candidate", AsyncMock(return_value=CriticVerdict("PASS", [], "", []))),
+                patch("st_osv.agent.atomic_commit", mock_commit),
+            ):
+                await agent.run("HTTP task", env, context)
+
+            mock_code.assert_called_once()
+            mock_commit.assert_called_once()
+            self.assertTrue(context.metadata["commit_ok"])
 
 
 if __name__ == "__main__":

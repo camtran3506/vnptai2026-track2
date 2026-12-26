@@ -88,10 +88,21 @@ def _build_default_tier_tpm_limits() -> dict[ModelTier, int]:
 
 _DATA_URI_RE = re.compile(r"^data:([^;,]+);base64,(.+)$", re.DOTALL)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_OPEN_FENCE_RE = re.compile(r"^```(?:json)?\s*\n?", re.IGNORECASE)
+_INCOMPLETE_UNICODE_ESC_RE = re.compile(r"\\u[0-9a-fA-F]{0,3}$")
 _PRO_EFFORT_STEPDOWN: dict[str, str | None] = {
     "xhigh": "medium",
     "medium": "low",
     "low": None,
+}
+_TIMEOUT_TIER_FALLBACKS: dict[ModelTier, tuple[ModelTier, ...]] = {
+    ModelTier.PRO: (ModelTier.SWIFT, ModelTier.FLASH),
+    ModelTier.SWIFT: (ModelTier.FLASH,),
+    ModelTier.FLASH: (ModelTier.SWIFT,),
+}
+_REPAIR_ALT_FAST_TIER: dict[ModelTier, ModelTier] = {
+    ModelTier.FLASH: ModelTier.SWIFT,
+    ModelTier.SWIFT: ModelTier.FLASH,
 }
 _CONTEXT_OVERFLOW_HINTS = (
     "context length",
@@ -287,8 +298,155 @@ def _strip_images_and_redact(value: Any, secret: str) -> Any:
     return value
 
 
-def extract_json_object(text: str) -> dict[str, Any]:
-    """Strip markdown fences and parse a JSON object from model output."""
+def _strip_trailing_commas(text: str) -> str:
+    """Remove trailing commas before '}' or ']' outside JSON string literals."""
+    out: list[str] = []
+    in_string = False
+    escape = False
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            continue
+        if ch == ",":
+            j = idx + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _try_parse_json_dict(candidate: str) -> dict[str, Any] | None:
+    """Try strict, control-char-tolerant, and trailing-comma-tolerant JSON object parsing."""
+    for raw in (candidate, _strip_trailing_commas(candidate)):
+        for strict_mode in (True, False):
+            try:
+                parsed = json.loads(raw, strict=strict_mode)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:  # noqa: BLE001
+                continue
+    return None
+
+
+def _close_truncated_fragment(
+    frag: str,
+    open_stack: list[str],
+    in_string: bool,
+) -> dict[str, Any] | None:
+    """Close an unterminated JSON object fragment and parse it if non-empty."""
+    buf = frag
+    if in_string:
+        # Remove incomplete \uXXXX escape only if the leading backslash itself is unescaped.
+        u_match = _INCOMPLETE_UNICODE_ESC_RE.search(buf)
+        if u_match:
+            prefix = buf[: u_match.start()]
+            bs_count = len(prefix) - len(prefix.rstrip("\\"))
+            if bs_count % 2 == 0:
+                buf = prefix
+        # Remove a lone trailing unescaped backslash so closing quote isn't escaped.
+        bs_tail = len(buf) - len(buf.rstrip("\\"))
+        if bs_tail % 2 == 1:
+            buf = buf[:-1]
+        buf += '"'
+
+    buf = buf.rstrip()
+    while buf.endswith(","):
+        buf = buf[:-1].rstrip()
+    if buf.endswith(":"):
+        buf += " null"
+
+    closers = "".join("}" if opener == "{" else "]" for opener in reversed(open_stack))
+    parsed = _try_parse_json_dict(buf + closers)
+    if isinstance(parsed, dict) and len(parsed) > 0:
+        return parsed
+    return None
+
+
+def _repair_truncated_json(text: str) -> dict[str, Any] | None:
+    """Structurally repair a truncated JSON object (unterminated string / unclosed braces).
+
+    Returns a non-empty dict if salvageable, or None if the input is not a salvageable JSON object.
+    """
+    cleaned = _OPEN_FENCE_RE.sub("", text.strip())
+    start = cleaned.find("{")
+    if start == -1:
+        return None
+    s = cleaned[start:]
+
+    in_string = False
+    escape = False
+    stack: list[str] = []
+    checkpoints: list[tuple[int, str, list[str]]] = []
+
+    for idx, ch in enumerate(s):
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch == "}":
+            if stack and stack[-1] == "{":
+                stack.pop()
+                if not stack:
+                    parsed = _try_parse_json_dict(s[: idx + 1])
+                    if parsed is not None:
+                        return parsed
+                    break
+        elif ch == "]":
+            if stack and stack[-1] == "[":
+                stack.pop()
+        elif ch in ",:":
+            checkpoints.append((idx, ch, list(stack)))
+
+    if not stack:
+        return None
+
+    # 1. Try direct close-out (preserves truncated string values too).
+    direct = _close_truncated_fragment(s, stack, in_string)
+    if direct is not None:
+        return direct
+
+    # 2. Rewind to the latest safe structural boundary (colon or comma) and close cleanly.
+    for c_idx, ch, c_stack in reversed(checkpoints[-64:]):
+        if not c_stack:
+            continue
+        if ch == ":":
+            repaired = _close_truncated_fragment(s[: c_idx + 1], c_stack, False)
+        else:
+            repaired = _close_truncated_fragment(s[:c_idx], c_stack, False)
+        if repaired is not None:
+            return repaired
+
+    return None
+
+
+def extract_json_object(text: str, *, allow_repair: bool = True) -> dict[str, Any]:
+    """Strip markdown fences and parse a JSON object from model output.
+
+    When allow_repair=True (default), also structurally repairs truncated JSON objects
+    with unterminated strings or unclosed braces/brackets so long outputs never crash trials.
+    """
     stripped = text.strip()
     if not stripped:
         raise ValueError("Empty JSON response text")
@@ -296,6 +454,12 @@ def extract_json_object(text: str) -> dict[str, Any]:
     candidates: list[str] = [stripped]
     for match in _FENCE_RE.finditer(stripped):
         candidates.insert(0, match.group(1).strip())
+
+    # Handle unclosed opening markdown fence (common when finish_reason='length').
+    if stripped.startswith("```"):
+        unclosed = _OPEN_FENCE_RE.sub("", stripped).strip()
+        if unclosed and unclosed not in candidates:
+            candidates.insert(0, unclosed)
 
     # Also try outermost balanced {...} slice if prose surrounds JSON
     first_brace = stripped.find("{")
@@ -311,6 +475,20 @@ def extract_json_object(text: str) -> dict[str, Any]:
                 return parsed
         except Exception as exc:  # noqa: BLE001
             last_err = exc
+        tolerant = _try_parse_json_dict(cand)
+        if tolerant is not None:
+            return tolerant
+
+    if allow_repair:
+        for cand in candidates:
+            repaired = _repair_truncated_json(cand)
+            if repaired is not None:
+                logger.warning(
+                    "Repaired truncated JSON object (%d top-level keys salvaged).",
+                    len(repaired),
+                )
+                return repaired
+
     raise ValueError(f"Failed to parse JSON object from model output: {last_err}")
 
 
@@ -792,26 +970,40 @@ class LLMGateway:
 
         # Recommend explicit tool_choice="required" for v-flash only when caller passed tools
         # and omitted tool_choice? Respect caller's explicit value; keep optional override off.
+        cur_tier = tier
+        cur_model = model
+        cur_extra_body = extra_body
         cur_messages = safe_messages
         cur_max_tokens = eff_max_tokens
         cur_reasoning_effort = eff_reasoning
+        cur_timeout_override = timeout_override
         compacted_once = False
         expanded_once = False
+        fell_back_tier = False
         rl_attempts = 0
         infra_attempts = 0
 
+        def _pick_timeout_fallback_tier(failed_tier: ModelTier) -> ModelTier | None:
+            for cand in _TIMEOUT_TIER_FALLBACKS.get(failed_tier, ()):
+                if cand != failed_tier and cand.value in self.model_map:
+                    return cand
+            return None
+
         def _build_kwargs(
+            mdl: str,
             msgs: list[dict[str, Any]],
+            cur_eb: dict[str, Any] | None,
             cur_mt: int | None,
             cur_effort: str | None,
+            cur_to: float | None,
         ) -> dict[str, Any]:
             kwargs: dict[str, Any] = {
-                "model": model,
+                "model": mdl,
                 "messages": msgs,
                 "stream": False,
             }
-            if extra_body is not None:
-                kwargs["extra_body"] = extra_body
+            if cur_eb is not None:
+                kwargs["extra_body"] = cur_eb
             if cur_effort is not None:
                 kwargs["reasoning_effort"] = cur_effort
             if cur_mt is not None:
@@ -826,18 +1018,24 @@ class LLMGateway:
                 kwargs["tool_choice"] = tool_choice
             if parallel_tool_calls is not None:
                 kwargs["parallel_tool_calls"] = parallel_tool_calls
-            if timeout_override is not None:
-                kwargs["timeout"] = float(timeout_override)
+            if self.deadline_monotonic is not None:
+                base_to = float(cur_to) if cur_to is not None else 90.0
+                reserve = 10.0 if cur_to is not None else 20.0
+                clamped = min(base_to, max(10.0, self.seconds_remaining() - reserve))
+                if cur_to is not None or clamped < 90.0:
+                    kwargs["timeout"] = clamped
+            elif cur_to is not None:
+                kwargs["timeout"] = float(cur_to)
             return kwargs
 
         while True:
             est_tokens = estimate_messages_tokens(cur_messages, cur_max_tokens)
-            bucket, entry, step_wait_s = await self._pace_and_reserve(tier, est_tokens)
+            bucket, entry, step_wait_s = await self._pace_and_reserve(cur_tier, est_tokens)
             req_meta = _strip_images_and_redact(
                 {
                     "n_messages": len(cur_messages),
                     "reasoning_effort": cur_reasoning_effort,
-                    "timeout_override": timeout_override,
+                    "timeout_override": cur_timeout_override,
                     "governor_wait_s": round(step_wait_s, 3),
                     "messages_preview": [
                         {
@@ -852,13 +1050,22 @@ class LLMGateway:
             )
             try:
                 raw = await self._client.chat.completions.create(
-                    **_build_kwargs(cur_messages, cur_max_tokens, cur_reasoning_effort)
+                    **_build_kwargs(
+                        cur_model,
+                        cur_messages,
+                        cur_extra_body,
+                        cur_max_tokens,
+                        cur_reasoning_effort,
+                        cur_timeout_override,
+                    )
                 )
             except RateLimitError as exc:
+                # Rejected 429 did not consume server TPM; release reserved tokens.
+                entry.tokens = 0
                 self._record_step(
                     stage=stage,
-                    tier=tier,
-                    model=model,
+                    tier=cur_tier,
+                    model=cur_model,
                     messages_summary=req_meta,
                     error=f"RateLimitError: {exc}",
                 )
@@ -867,13 +1074,16 @@ class LLMGateway:
                     raise
                 retry_after = _extract_retry_after(exc)
                 if retry_after is None:
-                    retry_after = bucket.rollover_wait(time.monotonic(), tier)
+                    retry_after = min(
+                        bucket.rollover_wait(time.monotonic(), cur_tier),
+                        15.0 * rl_attempts,
+                    )
                 sleep_for = retry_after + random.uniform(0.25, 1.0)
                 if self.seconds_remaining() < sleep_for + 5.0:
                     raise
                 logger.warning(
                     "RateLimitError on %s (%s); sleeping %.2fs (retry %d/%d)",
-                    model,
+                    cur_model,
                     stage,
                     sleep_for,
                     rl_attempts,
@@ -885,8 +1095,8 @@ class LLMGateway:
                 overflow = is_context_overflow_error(exc)
                 self._record_step(
                     stage=stage,
-                    tier=tier,
-                    model=model,
+                    tier=cur_tier,
+                    model=cur_model,
                     messages_summary=req_meta,
                     error=f"BadRequestError(overflow={overflow}): {exc}",
                 )
@@ -895,7 +1105,7 @@ class LLMGateway:
                     cur_messages = _compact_messages_for_overflow(cur_messages)
                     logger.warning(
                         "Context overflow detected on %s (%s); retrying with compacted messages.",
-                        model,
+                        cur_model,
                         stage,
                     )
                     continue
@@ -908,16 +1118,16 @@ class LLMGateway:
                 ):
                     self._record_step(
                         stage=stage,
-                        tier=tier,
-                        model=model,
+                        tier=cur_tier,
+                        model=cur_model,
                         messages_summary=req_meta,
                         error=f"{type(exc).__name__}({getattr(exc, 'status_code', '?')}): {exc}",
                     )
                     raise
                 self._record_step(
                     stage=stage,
-                    tier=tier,
-                    model=model,
+                    tier=cur_tier,
+                    model=cur_model,
                     messages_summary=req_meta,
                     error=f"{type(exc).__name__}: {exc}",
                 )
@@ -928,44 +1138,76 @@ class LLMGateway:
                 ):
                     logger.error(
                         "Non-transient HTTP 500 format/param error on %s (%s): %s",
-                        model,
+                        cur_model,
                         stage,
                         exc,
                     )
                     raise
                 infra_attempts += 1
-                if infra_attempts > self.max_infra_retries:
-                    raise
 
                 # On APITimeoutError for v-pro, step down reasoning_effort instead of
                 # repeating the same slow effort setting (xhigh -> medium -> low -> None).
-                stepped_down = False
                 if (
                     isinstance(exc, APITimeoutError)
-                    and tier == ModelTier.PRO
+                    and cur_tier == ModelTier.PRO
                     and cur_reasoning_effort in _PRO_EFFORT_STEPDOWN
+                    and infra_attempts <= self.max_infra_retries
                 ):
                     prev_effort = cur_reasoning_effort
                     cur_reasoning_effort = _PRO_EFFORT_STEPDOWN[prev_effort]
                     if cur_reasoning_effort is not None:
                         cur_max_tokens = max(cur_max_tokens or 0, MIN_REASONING_MAX_TOKENS)
                     sleep_for = random.uniform(0.5, 1.5)
-                    min_remaining = sleep_for + 45.0
-                    if self.seconds_remaining() < min_remaining:
-                        raise
-                    logger.warning(
-                        "APITimeoutError on %s (%s); stepping down reasoning_effort %s -> %s "
-                        "(retry %d/%d, sleep %.2fs)",
-                        model,
-                        stage,
-                        prev_effort,
-                        cur_reasoning_effort,
-                        infra_attempts,
-                        self.max_infra_retries,
-                        sleep_for,
+                    min_remaining = sleep_for + (20.0 if cur_reasoning_effort is None else 35.0)
+                    if self.seconds_remaining() >= min_remaining:
+                        logger.warning(
+                            "APITimeoutError on %s (%s); stepping down reasoning_effort %s -> %s "
+                            "(retry %d/%d, sleep %.2fs)",
+                            cur_model,
+                            stage,
+                            prev_effort,
+                            cur_reasoning_effort,
+                            infra_attempts,
+                            self.max_infra_retries,
+                            sleep_for,
+                        )
+                        await asyncio.sleep(sleep_for)
+                        continue
+
+                # On APITimeoutError when retries are exhausted, time is tight (<95s),
+                # or v-pro already has reasoning disabled, fall back once to a faster configured tier.
+                if isinstance(exc, APITimeoutError) and not fell_back_tier:
+                    should_fallback = (
+                        infra_attempts > self.max_infra_retries
+                        or self.seconds_remaining() < 95.0
+                        or (cur_tier == ModelTier.PRO and cur_reasoning_effort is None)
                     )
-                    await asyncio.sleep(sleep_for)
-                    continue
+                    fb_tier = _pick_timeout_fallback_tier(cur_tier) if should_fallback else None
+                    if fb_tier is not None and self.seconds_remaining() >= 20.0:
+                        fell_back_tier = True
+                        prev_model = cur_model
+                        cur_tier = fb_tier
+                        cur_model = self.resolve_model(fb_tier)
+                        cur_extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
+                        cur_reasoning_effort = None
+                        cur_max_tokens = min(cur_max_tokens or 4096, 4096)
+                        cur_timeout_override = min(
+                            float(cur_timeout_override or 45.0),
+                            max(12.0, self.seconds_remaining() - 10.0),
+                        )
+                        sleep_for = random.uniform(0.2, 0.6)
+                        logger.warning(
+                            "APITimeoutError on %s (%s); falling back to %s (timeout=%.1fs)",
+                            prev_model,
+                            stage,
+                            cur_model,
+                            cur_timeout_override,
+                        )
+                        await asyncio.sleep(sleep_for)
+                        continue
+
+                if infra_attempts > self.max_infra_retries:
+                    raise
 
                 if isinstance(exc, APITimeoutError) and self.seconds_remaining() < 95.0:
                     raise
@@ -976,7 +1218,7 @@ class LLMGateway:
                 logger.warning(
                     "%s on %s (%s); retrying in %.2fs (%d/%d)",
                     type(exc).__name__,
-                    model,
+                    cur_model,
                     stage,
                     sleep_for,
                     infra_attempts,
@@ -985,41 +1227,68 @@ class LLMGateway:
                 await asyncio.sleep(sleep_for)
                 continue
 
-            parsed = self._parse_sdk_response(model, raw)
+            parsed = self._parse_sdk_response(cur_model, raw)
             bucket.reconcile(entry, parsed.total_tokens)
             self._record_step(
                 stage=stage,
-                tier=tier,
-                model=model,
+                tier=cur_tier,
+                model=cur_model,
                 response=parsed,
                 messages_summary=req_meta,
             )
 
-            # Reasoning exhausted max_tokens with empty content -> expand once if possible.
-            cur_reasoning_enabled = (extra_body is not None and bool(thinking)) or (
-                cur_reasoning_effort is not None
-            )
+            # Reasoning exhausted max_tokens (or returned empty content on v-pro) -> recover once.
+            cur_reasoning_enabled = (
+                cur_extra_body is not None
+                and bool((cur_extra_body.get("chat_template_kwargs") or {}).get("enable_thinking"))
+            ) or (cur_reasoning_effort is not None)
+            empty_no_tools = not parsed.content.strip() and not parsed.tool_calls
             if (
                 cur_reasoning_enabled
-                and not parsed.content.strip()
-                and not parsed.tool_calls
-                and parsed.finish_reason == "length"
+                and empty_no_tools
                 and not expanded_once
-                and self.seconds_remaining() > 45.0
+                and (
+                    parsed.finish_reason == "length"
+                    or (cur_tier == ModelTier.PRO and parsed.finish_reason == "stop")
+                )
             ):
-                expanded_once = True
-                prev_max = cur_max_tokens or MIN_REASONING_MAX_TOKENS
-                new_max = min(prev_max * 2, MAX_AUTO_RETRY_TOKENS)
-                if new_max > prev_max:
-                    cur_max_tokens = new_max
-                    logger.warning(
-                        "Empty content with finish_reason='length' on %s (%s); "
-                        "retrying with max_tokens=%d",
-                        model,
-                        stage,
-                        cur_max_tokens,
-                    )
-                    continue
+                if cur_tier == ModelTier.PRO and cur_reasoning_effort in _PRO_EFFORT_STEPDOWN:
+                    next_effort = _PRO_EFFORT_STEPDOWN[cur_reasoning_effort]
+                    min_rem = 25.0 if next_effort is None else 45.0
+                    if self.seconds_remaining() > min_rem:
+                        expanded_once = True
+                        prev_effort = cur_reasoning_effort
+                        cur_reasoning_effort = next_effort
+                        if next_effort is not None:
+                            prev_max = cur_max_tokens or MIN_REASONING_MAX_TOKENS
+                            cur_max_tokens = min(prev_max * 2, MAX_AUTO_RETRY_TOKENS)
+                        else:
+                            cur_max_tokens = max(cur_max_tokens or 4096, 4096)
+                        logger.warning(
+                            "Empty content with finish_reason='%s' on %s (%s); "
+                            "stepping down reasoning_effort %s -> %s (max_tokens=%d)",
+                            parsed.finish_reason,
+                            cur_model,
+                            stage,
+                            prev_effort,
+                            cur_reasoning_effort,
+                            cur_max_tokens,
+                        )
+                        continue
+                elif parsed.finish_reason == "length" and self.seconds_remaining() > 45.0:
+                    expanded_once = True
+                    prev_max = cur_max_tokens or MIN_REASONING_MAX_TOKENS
+                    new_max = min(prev_max * 2, MAX_AUTO_RETRY_TOKENS)
+                    if new_max > prev_max:
+                        cur_max_tokens = new_max
+                        logger.warning(
+                            "Empty content with finish_reason='length' on %s (%s); "
+                            "retrying with max_tokens=%d",
+                            cur_model,
+                            stage,
+                            cur_max_tokens,
+                        )
+                        continue
 
             return parsed
 
@@ -1035,50 +1304,156 @@ class LLMGateway:
         temperature: float | None = None,
         timeout_override: float | None = None,
     ) -> tuple[dict[str, Any], LLMResponse]:
-        resp = await self.complete(
-            tier=tier,
-            messages=messages,
-            stage=stage,
-            thinking=thinking,
-            reasoning_effort=reasoning_effort,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            response_format={"type": "json_object"},
-            timeout_override=timeout_override,
-        )
         try:
-            return extract_json_object(resp.content), resp
-        except ValueError as first_err:
-            logger.warning(
-                "Malformed JSON in stage '%s' (%s): %s; attempting one repair retry.",
-                stage,
-                tier.value,
-                first_err,
-            )
-            repair_messages = list(messages) + [
-                {"role": "assistant", "content": resp.content or "(empty)"},
-                {
-                    "role": "user",
-                    "content": (
-                        "Your previous output was not a valid JSON object. "
-                        f"Parse error: {first_err}. "
-                        "Return ONLY a single valid JSON object with no markdown fences "
-                        "and no extra commentary."
-                    ),
-                },
-            ]
-            repair_resp = await self.complete(
+            resp = await self.complete(
                 tier=tier,
-                messages=repair_messages,
-                stage=f"{stage}_json_repair",
-                thinking=False,
-                reasoning_effort=None if tier != ModelTier.PRO else "low",
-                max_tokens=max(max_tokens or 4096, 4096 if tier != ModelTier.PRO else MIN_REASONING_MAX_TOKENS),
-                temperature=0.0,
+                messages=messages,
+                stage=stage,
+                thinking=thinking,
+                reasoning_effort=reasoning_effort,
+                max_tokens=max_tokens,
+                temperature=temperature,
                 response_format={"type": "json_object"},
                 timeout_override=timeout_override,
             )
-            return extract_json_object(repair_resp.content), repair_resp
+        except APITimeoutError as exc:
+            logger.warning(
+                "APITimeoutError in complete_json stage '%s' (%s): %s; returning recoverable empty dict.",
+                stage,
+                tier.value,
+                exc,
+            )
+            fallback_model = self.resolve_model(tier) if self.model_map else tier.value
+            return (
+                {},
+                LLMResponse(
+                    model=fallback_model,
+                    response_id="",
+                    content="",
+                    reasoning_content=None,
+                    tool_calls=[],
+                    finish_reason="timeout",
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                ),
+            )
+
+        first_err_msg = ""
+        try:
+            return extract_json_object(resp.content, allow_repair=False), resp
+        except ValueError as first_err:
+            first_err_msg = str(first_err)
+            logger.warning(
+                "Malformed JSON in stage '%s' (%s, finish_reason=%s, len=%d): %s",
+                stage,
+                tier.value,
+                resp.finish_reason,
+                len(resp.content or ""),
+                first_err_msg,
+            )
+
+        # If time budget is tight, skip LLM repair retry and salvage structurally immediately.
+        if self.seconds_remaining() <= 30.0:
+            try:
+                return extract_json_object(resp.content, allow_repair=True), resp
+            except ValueError:
+                logger.warning(
+                    "Low time budget (%.1fs) and unrecoverable JSON in stage '%s'; returning empty dict.",
+                    self.seconds_remaining(),
+                    stage,
+                )
+                return {}, resp
+
+        # Keep assistant preview short so we never echo a 15KB repetition loop back into repair.
+        raw_preview = (resp.content or "").strip()
+        if len(raw_preview) > 1200:
+            assistant_preview = raw_preview[:1200] + "\n...[truncated due to length/repetition]"
+        else:
+            assistant_preview = raw_preview or "(empty)"
+
+        repair_messages = list(messages) + [
+            {"role": "assistant", "content": assistant_preview},
+            {
+                "role": "user",
+                "content": (
+                    "Your previous output was not a valid JSON object (it may have been truncated "
+                    "or repeated text). "
+                    f"Parse error: {first_err_msg}. "
+                    "Return ONLY a single compact, valid JSON object with concise string values, "
+                    "no repetition, no markdown fences, and no extra commentary."
+                ),
+            },
+        ]
+
+        # Break model-specific degeneration loops on long length-truncated Flash/Swift outputs.
+        repair_tier = tier
+        if resp.finish_reason == "length" and len(raw_preview) > 4000:
+            alt_tier = _REPAIR_ALT_FAST_TIER.get(tier)
+            if alt_tier is not None and alt_tier.value in self.model_map:
+                repair_tier = alt_tier
+
+        repair_timeout: float | None = timeout_override
+        if self.deadline_monotonic is not None:
+            repair_timeout = min(
+                float(timeout_override or 45.0),
+                max(10.0, self.seconds_remaining() - 15.0),
+            )
+
+        try:
+            repair_resp = await self.complete(
+                tier=repair_tier,
+                messages=repair_messages,
+                stage=f"{stage}_json_repair",
+                thinking=False,
+                reasoning_effort=None,
+                max_tokens=min(max(max_tokens or 4096, 4096), 8192),
+                temperature=0.0,
+                response_format={"type": "json_object"},
+                timeout_override=repair_timeout,
+            )
+        except APITimeoutError as exc:
+            logger.warning(
+                "APITimeoutError during JSON repair for stage '%s': %s; salvaging initial response.",
+                stage,
+                exc,
+            )
+            try:
+                return extract_json_object(resp.content, allow_repair=True), resp
+            except ValueError:
+                return {}, resp
+
+        # 1. Prefer strict valid JSON from repair response.
+        try:
+            return extract_json_object(repair_resp.content, allow_repair=False), repair_resp
+        except ValueError:
+            pass
+
+        # 2. Salvage truncated JSON from repair response or initial response (pick richer dict).
+        best_obj: dict[str, Any] | None = None
+        best_resp: LLMResponse = repair_resp
+        for candidate_resp in (repair_resp, resp):
+            try:
+                salvaged = extract_json_object(candidate_resp.content, allow_repair=True)
+            except ValueError:
+                continue
+            if best_obj is None or len(salvaged) > len(best_obj):
+                best_obj = salvaged
+                best_resp = candidate_resp
+
+        if best_obj is not None:
+            logger.warning(
+                "Salvaged truncated JSON in stage '%s' (%d keys).",
+                stage,
+                len(best_obj),
+            )
+            return best_obj, best_resp
+
+        logger.warning(
+            "Unable to parse or salvage JSON in stage '%s' after repair; returning empty dict.",
+            stage,
+        )
+        return {}, repair_resp
 
     def update_context(self, context: AgentContext) -> None:
         """Populate Harbor AgentContext with cumulative token usage and metadata."""

@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
+import math
 from typing import Any
+
+from openai import APITimeoutError
 
 from st_osv.governor import LLMGateway
 from st_osv.types import (
@@ -13,6 +18,8 @@ from st_osv.types import (
     ProbeReport,
     SurfaceMode,
 )
+
+logger = logging.getLogger(__name__)
 
 PLANNER_SYSTEM_PROMPT = """You are an expert enterprise policy compiler for VNPT AI Hackathon Track 2.
 Your task is to read the verbatim task instruction, the structured CaseDossier, and a concise
@@ -43,7 +50,7 @@ Return ONLY a valid JSON object matching this exact schema:
 
 Strict constraints:
 - Never include raw HTML dumps, conversational prose, or markdown fences outside JSON.
-- Keep every JSON string concise and action-oriented (no verbose essays or repeated text).
+- Keep every JSON string concise and action-oriented (single short sentence per item; at most 15 rules, 10 assertions, and 10 execution steps; zero essays or repeated text) so the entire JSON fits comfortably within 1,500 output tokens.
 - Respect surface boundaries:
   - cli_files: read from /app/files, /app/du_lieu_cu, /app/logs (never modify them); write outputs to /app/output/ (staged in /tmp/work/candidate_output/ first).
   - http_web: stage POST/PUT/DELETE mutations in /tmp/work/staged_mutations.json during execution; only GET during dry-run; read-only apps forbid ALL writes.
@@ -55,6 +62,9 @@ _MAX_SUMMARY_CHARS = 1200
 _MAX_FILES_TREE = 80
 _MAX_VISUAL_RAW_TEXT = 800
 _MAX_WEB_FINDINGS_CHARS = 4000
+_MAX_INSTRUCTION_CHARS = 24_000
+_MAX_DOSSIER_ITEM_CHARS = 1200
+_MAX_DOSSIER_LIST_ITEMS = 30
 _LOW_TIME_MEDIUM_THRESHOLD_S = 360.0
 
 
@@ -127,8 +137,19 @@ def _compact_probe(probe: ProbeReport) -> dict[str, Any]:
 
 
 def _compact_dossier(dossier: CaseDossier) -> dict[str, Any]:
-    """Return compact dossier dict without oversized raw OCR or HTML dumps."""
+    """Return compact dossier dict without oversized raw OCR, rambling text, or HTML dumps."""
     raw = dossier.to_dict()
+
+    if raw.get("task_summary"):
+        raw["task_summary"] = _truncate(raw["task_summary"], _MAX_DOSSIER_ITEM_CHARS)
+
+    for list_key in ("rules", "exceptions", "ambiguities", "scope_constraints"):
+        items = raw.get(list_key)
+        if isinstance(items, list):
+            raw[list_key] = [
+                _truncate(item, _MAX_DOSSIER_ITEM_CHARS)
+                for item in items[:_MAX_DOSSIER_LIST_ITEMS]
+            ]
 
     visual_compact: list[dict[str, Any]] = []
     for item in raw.get("visual_findings") or []:
@@ -311,12 +332,12 @@ async def build_contract(
     dossier: CaseDossier,
     gateway: LLMGateway,
 ) -> DecisionContract:
-    """Compile the Stage 2 DecisionContract using ModelTier.PRO."""
+    """Compile the Stage 2 DecisionContract using ModelTier.PRO with fast resilience fallbacks."""
     is_gui = probe.surface in (SurfaceMode.GUI_HTTP, SurfaceMode.GUI_X11)
     reasoning_effort, max_tokens = _select_reasoning_budget(dossier, gateway, is_gui=is_gui)
 
     payload = {
-        "instruction": instruction,
+        "instruction": _truncate(instruction, _MAX_INSTRUCTION_CHARS),
         "probe_summary": _compact_probe(probe),
         "case_dossier": _compact_dossier(dossier),
     }
@@ -334,12 +355,56 @@ async def build_contract(
         },
     ]
 
-    data, _resp = await gateway.complete_json(
-        ModelTier.PRO,
-        messages,
-        stage="planner",
-        reasoning_effort=reasoning_effort,
-        max_tokens=max_tokens,
-    )
+    remaining = gateway.seconds_remaining()
+    timeout_override: float | None = None
+    if math.isfinite(remaining):
+        timeout_override = min(75.0, max(20.0, remaining - 90.0))
+
+    data: dict[str, Any] = {}
+    need_swift_fallback = False
+    try:
+        call_kwargs: dict[str, Any] = {
+            "stage": "planner",
+            "reasoning_effort": reasoning_effort,
+            "max_tokens": max_tokens,
+        }
+        if timeout_override is not None:
+            call_kwargs["timeout_override"] = timeout_override
+        data, resp = await gateway.complete_json(
+            ModelTier.PRO,
+            messages,
+            **call_kwargs,
+        )
+        if not data and getattr(resp, "finish_reason", "stop") in ("length", "timeout", "error"):
+            need_swift_fallback = True
+    except (APITimeoutError, asyncio.TimeoutError, ValueError) as exc:
+        logger.warning(
+            "Planner PRO call failed (%s); will attempt fast fallback or deterministic contract.",
+            exc,
+        )
+        need_swift_fallback = True
+
+    if need_swift_fallback and gateway.seconds_remaining() > 45.0:
+        try:
+            swift_timeout = (
+                min(35.0, max(15.0, gateway.seconds_remaining() - 25.0))
+                if math.isfinite(gateway.seconds_remaining())
+                else 35.0
+            )
+            data, _ = await gateway.complete_json(
+                ModelTier.SWIFT,
+                messages,
+                stage="planner_fallback_swift",
+                thinking=False,
+                max_tokens=4096,
+                temperature=0.0,
+                timeout_override=swift_timeout,
+            )
+        except (APITimeoutError, asyncio.TimeoutError, ValueError) as exc:
+            logger.warning(
+                "Planner SWIFT fallback also failed (%s); using deterministic contract from dossier.",
+                exc,
+            )
+            data = {}
 
     return _normalize_contract(data, probe, dossier)

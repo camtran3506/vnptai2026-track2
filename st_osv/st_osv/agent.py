@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import inspect
 import logging
@@ -24,7 +25,14 @@ from openai import (
 
 from st_osv.governor import LLMGateway
 from st_osv.helpers_bundle import KIT_HELPERS_SOURCE
-from st_osv.types import CaseDossier, CriticVerdict, ExecutionResult, ProbeReport, SurfaceMode
+from st_osv.types import (
+    CaseDossier,
+    CriticVerdict,
+    DecisionContract,
+    ExecutionResult,
+    ProbeReport,
+    SurfaceMode,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +69,13 @@ except ImportError:  # pragma: no cover
     atomic_commit = None  # type: ignore[assignment]
     verify_candidate = None  # type: ignore[assignment]
 
+# Harbor/track2 ONLY retries ServiceUnavailableError, InternalServerError,
+# APIConnectionError, and RateLimitError — NEVER APITimeoutError!
+# Note: APITimeoutError subclasses APIConnectionError in the openai SDK, so
+# APITimeoutError MUST be caught BEFORE _INFRA_ERRORS in STOSVAgent.run().
 _INFRA_ERRORS = (
     InternalServerError,
     APIConnectionError,
-    APITimeoutError,
     RateLimitError,
 )
 
@@ -173,15 +184,23 @@ def _build_passthrough_dossier(instruction: str, probe: ProbeReport) -> CaseDoss
     )
 
 
+def _build_fallback_contract(probe: ProbeReport, dossier: CaseDossier) -> DecisionContract:
+    """Construct a safe deterministic DecisionContract if Stage 2 times out."""
+    from st_osv.planner import _normalize_contract
+
+    return _normalize_contract({}, probe, dossier)
+
+
 class STOSVAgent(BaseAgent):
     """Multi-stage ST-OSV harness for VNPT AI Hackathon 2026 Track 2."""
 
     MODEL_CONNECTION = Terminus2.MODEL_CONNECTION
     capabilities = AgentCapabilities(base_url=True)
 
-    TASK_BUDGET_SECONDS = 585.0
+    TASK_BUDGET_SECONDS = 560.0
+    COMMIT_RESERVE_SECONDS = 45.0
     HARD_COMMIT_SECONDS = 90.0
-    PATCH_MIN_REMAINING_SECONDS = 110.0
+    PATCH_MIN_REMAINING_SECONDS = 120.0
     MAX_PATCH_ROUNDS = 3
 
     @staticmethod
@@ -227,8 +246,35 @@ class STOSVAgent(BaseAgent):
         )
 
         best_exec: ExecutionResult | None = None
-        probe = None
+        probe: ProbeReport | None = None
         committed = False
+        last_verdict: CriticVerdict | None = None
+        critic_status_override: str | None = None
+
+        async def _commit_best(reason: str | None = None) -> None:
+            nonlocal committed
+            if best_exec is None or probe is None or committed:
+                return
+            commit_fn = _require_stage_fn("atomic_commit", "st_osv.verifier")
+            ok, summary = await commit_fn(environment, probe, best_exec)
+            committed = True
+            verdict_label = (
+                last_verdict.verdict
+                if last_verdict is not None
+                else (critic_status_override or "SKIPPED")
+            )
+            if reason:
+                logger.warning(
+                    "Fallback atomic commit (%s) ok=%s summary=%s", reason, ok, summary
+                )
+            else:
+                logger.info("Atomic commit ok=%s summary=%s", ok, summary)
+            context.metadata = {
+                **(context.metadata or {}),
+                "critic_verdict": verdict_label,
+                "commit_ok": ok,
+                "commit_summary": summary,
+            }
 
         try:
             with tempfile.TemporaryDirectory(prefix="st_osv_") as tmp_dir:
@@ -236,7 +282,11 @@ class STOSVAgent(BaseAgent):
 
                 # Stage 0: Deterministic probe
                 probe_fn = _require_stage_fn("run_probe", "st_osv.probe")
-                probe = await probe_fn(environment, instruction)
+                probe_timeout = min(90.0, max(15.0, gateway.seconds_remaining() * 0.3))
+                probe = await asyncio.wait_for(
+                    probe_fn(environment, instruction),
+                    timeout=probe_timeout,
+                )
                 logger.info("Stage 0 surface=%s", probe.surface.value)
 
                 # Upload stdlib kit_helpers.py ONLY for non-GUI surfaces (never HTTP helpers on GUI!)
@@ -252,13 +302,35 @@ class STOSVAgent(BaseAgent):
                     )
                 else:
                     ingest_fn = _require_stage_fn("run_ingestion", "st_osv.ingestion")
-                    dossier = await ingest_fn(environment, instruction, probe, gateway, work_dir)
+                    ingest_timeout = min(150.0, max(20.0, gateway.seconds_remaining() - 120.0))
+                    try:
+                        dossier = await asyncio.wait_for(
+                            ingest_fn(environment, instruction, probe, gateway, work_dir),
+                            timeout=ingest_timeout,
+                        )
+                    except (asyncio.TimeoutError, APITimeoutError) as exc:
+                        logger.warning(
+                            "Stage 1 ingestion timed out (%s); falling back to passthrough dossier.",
+                            exc,
+                        )
+                        dossier = _build_passthrough_dossier(instruction, probe)
 
                 # Stage 2: Canonical decision contract
                 planner_fn = _require_stage_fn("build_contract", "st_osv.planner")
-                contract = await planner_fn(instruction, probe, dossier, gateway)
+                planner_timeout = min(90.0, max(15.0, gateway.seconds_remaining() - 90.0))
+                try:
+                    contract = await asyncio.wait_for(
+                        planner_fn(instruction, probe, dossier, gateway),
+                        timeout=planner_timeout,
+                    )
+                except (asyncio.TimeoutError, APITimeoutError) as exc:
+                    logger.warning(
+                        "Stage 2 planner timed out (%s); falling back to deterministic contract.",
+                        exc,
+                    )
+                    contract = _build_fallback_contract(probe, dossier)
 
-                # Stage 3 + Stage 4 loop (1 initial + up to 2 targeted patch rounds)
+                # Stage 3 + Stage 4 loop (1 initial + up to MAX_PATCH_ROUNDS targeted patch rounds)
                 is_gui = probe.surface in (SurfaceMode.GUI_HTTP, SurfaceMode.GUI_X11)
                 exec_fn = (
                     _require_stage_fn("run_gui_stage", "st_osv.gui_executor")
@@ -266,10 +338,8 @@ class STOSVAgent(BaseAgent):
                     else _require_stage_fn("run_code_stage", "st_osv.code_executor")
                 )
                 verify_fn = _require_stage_fn("verify_candidate", "st_osv.verifier")
-                commit_fn = _require_stage_fn("atomic_commit", "st_osv.verifier")
 
                 prior_defects: list[str] | None = None
-                last_verdict: CriticVerdict | None = None
 
                 for attempt in range(self.MAX_PATCH_ROUNDS + 1):
                     if attempt > 0 and gateway.seconds_remaining() <= self.PATCH_MIN_REMAINING_SECONDS:
@@ -280,36 +350,88 @@ class STOSVAgent(BaseAgent):
                         )
                         break
 
-                    exec_result: ExecutionResult = await exec_fn(
-                        environment,
-                        instruction,
-                        probe,
-                        dossier,
-                        contract,
-                        gateway,
-                        work_dir,
-                        prior_defects=prior_defects,
+                    reserve = (
+                        min(self.COMMIT_RESERVE_SECONDS, self.TASK_BUDGET_SECONDS * 0.25)
+                        if attempt == 0
+                        else self.COMMIT_RESERVE_SECONDS
                     )
+                    exec_timeout = max(5.0, gateway.seconds_remaining() - reserve)
+                    try:
+                        exec_result: ExecutionResult = await asyncio.wait_for(
+                            exec_fn(
+                                environment,
+                                instruction,
+                                probe,
+                                dossier,
+                                contract,
+                                gateway,
+                                work_dir,
+                                prior_defects=prior_defects,
+                            ),
+                            timeout=exec_timeout,
+                        )
+                    except (asyncio.TimeoutError, APITimeoutError) as exc:
+                        logger.warning(
+                            "Stage 3 timed out on attempt %d (%.1fs left, err=%s); "
+                            "proceeding to atomic commit.",
+                            attempt + 1,
+                            gateway.seconds_remaining(),
+                            exc,
+                        )
+                        if best_exec is None and not is_gui:
+                            # Salvage any candidate output files written prior to timeout.
+                            best_exec = ExecutionResult(
+                                success=False,
+                                candidate_output_dir="/tmp/work/candidate_output",
+                                staged_mutations_path=None,
+                                gui_applied=False,
+                                stdout_summary="Stage 3 timed out; committing staged candidate_output.",
+                                errors=[f"Stage 3 timeout: {exc}"],
+                                artifacts_notes={},
+                            )
+                        critic_status_override = "TIMEOUT"
+                        break
+
                     if _is_better_candidate(exec_result, best_exec):
                         best_exec = exec_result
 
                     if gateway.seconds_remaining() <= self.HARD_COMMIT_SECONDS:
                         logger.warning(
-                            "Time budget <= %.0fs; skipping Critic and proceeding to atomic commit.",
+                            "Time budget <= %.0fs (%.1fs left); skipping Critic and proceeding to atomic commit.",
                             self.HARD_COMMIT_SECONDS,
+                            gateway.seconds_remaining(),
                         )
                         break
 
-                    verdict: CriticVerdict = await verify_fn(
-                        environment,
-                        instruction,
-                        probe,
-                        dossier,
-                        contract,
-                        exec_result,
-                        gateway,
-                        work_dir,
+                    verify_timeout = min(
+                        90.0,
+                        max(15.0, gateway.seconds_remaining() - self.COMMIT_RESERVE_SECONDS),
                     )
+                    try:
+                        verdict: CriticVerdict = await asyncio.wait_for(
+                            verify_fn(
+                                environment,
+                                instruction,
+                                probe,
+                                dossier,
+                                contract,
+                                exec_result,
+                                gateway,
+                                work_dir,
+                            ),
+                            timeout=verify_timeout,
+                        )
+                    except (asyncio.TimeoutError, APITimeoutError) as exc:
+                        logger.warning(
+                            "Stage 4 Critic timed out on attempt %d (timeout=%.1fs, err=%s); "
+                            "committing best candidate.",
+                            attempt + 1,
+                            verify_timeout,
+                            exc,
+                        )
+                        critic_status_override = "TIMEOUT"
+                        break
+
                     last_verdict = verdict
                     if verdict.verdict.upper() == "PASS":
                         best_exec = exec_result
@@ -325,33 +447,28 @@ class STOSVAgent(BaseAgent):
                         len(prior_defects),
                     )
 
-                if best_exec is not None:
-                    ok, summary = await commit_fn(environment, probe, best_exec)
-                    committed = ok
-                    logger.info("Atomic commit ok=%s summary=%s", ok, summary)
-                    context.metadata = {
-                        **(context.metadata or {}),
-                        "critic_verdict": last_verdict.verdict if last_verdict is not None else "SKIPPED",
-                        "commit_ok": ok,
-                        "commit_summary": summary,
-                    }
+                await _commit_best()
+        except (APITimeoutError, asyncio.TimeoutError) as exc:
+            # APITimeoutError is a subclass of APIConnectionError and is NEVER retried by Harbor.
+            # Catch it BEFORE _INFRA_ERRORS so we commit best_exec cleanly instead of aborting!
+            logger.warning("Recoverable timeout inside STOSVAgent.run: %s", exc)
+            try:
+                await _commit_best(reason=type(exc).__name__)
+            except Exception:  # noqa: BLE001
+                logger.exception("Best-effort fallback commit failed during timeout.")
         except _INFRA_ERRORS:
             # Let unrecovered infrastructure errors propagate so Harbor/track2 can retry.
-            if best_exec is not None and probe is not None and not committed:
-                try:
-                    commit_fn = _require_stage_fn("atomic_commit", "st_osv.verifier")
-                    await commit_fn(environment, probe, best_exec)
-                except Exception:  # noqa: BLE001
-                    logger.exception("Best-effort fallback commit failed during infra error.")
+            try:
+                await _commit_best(reason="infra_error")
+            except Exception:  # noqa: BLE001
+                logger.exception("Best-effort fallback commit failed during infra error.")
             raise
         except Exception:
             logger.exception("Unhandled error inside STOSVAgent.run")
-            if best_exec is not None and probe is not None and not committed:
-                try:
-                    commit_fn = _require_stage_fn("atomic_commit", "st_osv.verifier")
-                    await commit_fn(environment, probe, best_exec)
-                except Exception:  # noqa: BLE001
-                    logger.exception("Best-effort fallback commit failed.")
+            try:
+                await _commit_best(reason="unhandled_exception")
+            except Exception:  # noqa: BLE001
+                logger.exception("Best-effort fallback commit failed.")
         finally:
             gateway.update_context(context)
             gateway.ensure_trajectory_file()
