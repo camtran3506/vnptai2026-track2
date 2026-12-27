@@ -89,6 +89,23 @@ def resolve_model(
     )
 
 
+def resolve_model_map(
+    env_models_raw: str | None,
+    fallback_model_id: str | None = None,
+) -> dict[str, str]:
+    """Return {short_name: full_id} strictly from VNPTAI_MODELS (plus fallback if empty)."""
+    allowed = parse_allowed_models(env_models_raw)
+    if not allowed and fallback_model_id:
+        fb = _strip_provider_prefix(fallback_model_id.strip())
+        if fb:
+            allowed = [fb]
+    mapping: dict[str, str] = {}
+    for full_id in allowed:
+        short = full_id.split("/")[-1]
+        mapping.setdefault(short, full_id)
+    return mapping
+
+
 def normalize_reasoning(reasoning: str | None) -> str:
     """Normalize reasoning flag from --ak kwargs."""
     if reasoning is None:
@@ -190,12 +207,12 @@ def build_completion_kwargs(
             kwargs["reasoning_effort"] = norm
             kwargs["temperature"] = 1.0
             kwargs["top_p"] = 0.95
-            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens else 8192, 8192)
+            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens is not None else 12288, 8192)
         elif norm in _ON_VALUES:
             kwargs["reasoning_effort"] = "medium"
             kwargs["temperature"] = 1.0
             kwargs["top_p"] = 0.95
-            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens else 8192, 8192)
+            kwargs["max_tokens"] = max(int(max_tokens) if max_tokens is not None else 12288, 8192)
         else:
             raise ValueError(
                 f"Unsupported reasoning setting {reasoning!r} for v-pro. "
