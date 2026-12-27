@@ -42,19 +42,19 @@ Tools:
 - read_file(path, start_line, end_line): read UTF-8 text, and natively extract ALL sheets of `.xlsx`/`.xlsm` and all paragraphs/tables of `.docx` (no `openpyxl` needed for reading!).
 - write_file(path, content): write UTF-8 file (creates parent dirs).
 - edit_file(path, old_text, new_text): replace one unique snippet in a UTF-8 file.
-- ocr_files(paths, max_pages_per_pdf): offline CPU Vietnamese OCR for 1–60 scanned PDFs/images in ONE call at 0 vision tokens — returns exact text, inline `☑`/`☒` checkboxes, and `RED_STAMP`/`HANDWRITTEN` flags.
-- inspect_pdf(path, paths, pages, dpi, force_render): extract text and auto-OCR scanned PDFs offline (returns Vietnamese text + `☑`/`☒` checkboxes + `RED_STAMP`/`HANDWRITTEN` flags at 0 vision tokens); pass `paths` (up to 6 PDFs) to batch-inspect, or `force_render=true` for a visual contact sheet.
+- ocr_files(paths, max_pages_per_pdf): offline CPU Vietnamese OCR for 1–60 scanned PDFs/images in ONE call at 0 vision tokens — returns exact text (or compact index + `/tmp/ocr_batch_*.json` path for multi-file/large dumps to parse with Python), inline `☑`/`☒` checkboxes, and `RED_STAMP`/`HANDWRITTEN` flags.
+- inspect_pdf(path, paths, pages, dpi, force_render): extract text and auto-OCR scanned PDFs offline (returns Vietnamese text or `/tmp/ocr_batch_*.json` path + `☑`/`☒` checkboxes + `RED_STAMP`/`HANDWRITTEN` flags at 0 vision tokens); pass `paths` (up to 6 PDFs) to batch-inspect, or `force_render=true` for a visual contact sheet.
 - view_image(path, paths, max_side, crop, grid): inspect PNG/JPEG (crop [x1,y1,x2,y2], or pass `paths` for a contact-sheet montage).
 - finish(summary): stop only after required outputs and live state changes are verified.
 
 Rules:
 1. Only final container state (/app/output/*, DB/web/GUI state) is graded—never chat text.
-2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them.
-3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs, ALL emails/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` to batch 4–6 PDFs per call instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
+2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
+3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs, ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` to batch 4–6 PDFs per call instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
 4. Vision/handwriting OCR: rely on `ocr_files` / auto-OCR `inspect_pdf` for printed scans and `☑`/`☒` checkboxes, and STILL call `view_image` (`max_side=1600` or tight `crop=[x1,y1,x2,y2]`) on forms flagged `HANDWRITTEN` or to visually verify narrow `SL` quantity digits and key amounts on target receipts/invoices. Cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals. Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
 5. Spreadsheet/tabular data: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` from each sheet's own header row—never regex with hardcoded column offsets). Preserve existing sheets, styles, and untouched cells.
 6. HTML/web apps (`/app/.session`): inspect HTML/JS structure with ONE short Python script (`html.parser`/regex) to discover routes/forms/API endpoints—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use Python `urllib`/`requests` or `curl -i` without `-L` for POST).
-7. Mutation & side-effect hygiene: NEVER send probe/test emails or create dummy orders in live services. Before retrying ANY POST or email send, query the outbox/DB/list page first so you NEVER create duplicates; NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...` before writing. Write ONE clean script (`/tmp/solve.py`) and patch with `edit_file`.
+7. Mutation & side-effect hygiene: NEVER send probe/test emails or create dummy orders in live services. Download and read EVERY email attachment (including `/files/*.pdf` and `lich_ban_dot_xuat_*.pdf`) and policy addendum BEFORE sending ANY irreversible email or POST mutation. NEVER send a 2nd/duplicate/correction email to the same recipient (check the outbox/DB/list page first so you NEVER create duplicates); NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...` before writing. Write ONE clean script (`/tmp/solve.py`) and patch with `edit_file`.
 8. Verification gate: ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/types/encoding, and satisfies all policy clauses (cutoff dates, exclusions, tie-breakers, reason codes).
 """
 
@@ -65,7 +65,7 @@ GUI Tools:
 
 GUI Rules:
 - Use `crop` `[x1,y1,x2,y2]` to read small text, numbers, stamps, or signatures accurately.
-- Batch 1–5 consecutive deterministic actions (e.g. click/clear_field/type/key/scroll) in ONE `gui_act(actions=[...])` call whenever target coordinates are known, instead of 1 click per turn.
+- **ALWAYS batch 2–5 deterministic actions in ONE `gui_act(actions=[...])` call** (e.g., `clear_field` + `clear_field` + `click` Save, or clicking a row + acting/scrolling) instead of emitting 1 action per turn—this cuts 30-step tasks down to ~10 steps and avoids timeouts.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
 - Check `screen_changed` and `pixel_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
@@ -1212,7 +1212,7 @@ def build_agent_graph(
 
                     remaining = time_budget_sec - (time.monotonic() - started_at)
                     if rate_limit_attempts < _MAX_RATE_LIMIT_RETRIES and remaining > 20:
-                        if not compacted_once and estimate_messages_tokens(messages, state["last_prompt_tokens"]) > 10_000:
+                        if not compacted_once and estimate_messages_tokens(messages, state["last_prompt_tokens"]) > 6_000:
                             compacted, did_compact = compact_messages(
                                 messages,
                                 context_limit=get_context_limit(active_short_name),
@@ -1232,7 +1232,7 @@ def build_agent_graph(
                         )
 
                         if rate_limiter is not None and wait_s > 0:
-                            await rate_limiter.on_rate_limit(wait_s)
+                            await rate_limiter.on_rate_limit(wait_s, slot_id=slot_id)
 
                         trajectory.record_error(
                             step=state["step"],

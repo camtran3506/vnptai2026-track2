@@ -11,10 +11,10 @@ DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
-SAFE_MAX_RPM = 16
-SAFE_MAX_TPM = 185_000
+SAFE_MAX_RPM = 15
+SAFE_MAX_TPM = 150_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 1.8
+SAFE_MIN_INTERVAL_SEC = 2.2
 
 
 class RateLimiter:
@@ -141,14 +141,22 @@ class RateLimiter:
         async with self._lock:
             self._records.pop(slot_id, None)
 
-    async def on_rate_limit(self, cooldown_sec: float) -> None:
-        """Apply a capped shared cooldown and AIMD backoff increase after HTTP 429."""
+    async def on_rate_limit(self, cooldown_sec: float, *, slot_id: int | None = None) -> None:
+        """Apply a capped shared cooldown and AIMD backoff increase after HTTP 429.
+
+        If slot_id is still present in active records, zeroes its reserved tokens so
+        rejected 429 requests never double-count against the TPM budget.
+        """
         async with self._lock:
+            if slot_id is not None and slot_id > 0:
+                rec = self._records.get(slot_id)
+                if rec is not None:
+                    rec[1] = 0
             if cooldown_sec > 0.0:
                 now = self._clock()
                 capped = min(float(cooldown_sec), 8.0)
                 self._cooldown_until = max(self._cooldown_until, now + capped)
-            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.0))
+            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.2))
 
     async def on_success(self) -> None:
         """Smoothly decay adaptive inter-request spacing after a successful request."""
