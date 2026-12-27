@@ -186,6 +186,14 @@ def _format_summary(
         "[Environment Probe]",
         f"gui_mode: {gui_mode} | session_cookie: {'yes' if has_session_cookie else 'no'} | gui_token: {'yes' if has_gui_token else 'no'}",
     ]
+    if gui_mode == "gui_desktop":
+        lines.append(
+            "gui_policy: SCREEN-ONLY via gui_screenshot/gui_act (HTTP desktop); NEVER curl or query backend APIs/DBs."
+        )
+    elif gui_mode == "gui_x11":
+        lines.append(
+            "gui_policy: SCREEN-ONLY via gui_screenshot/gui_act (X11 DISPLAY=:99); NEVER query backend APIs/DBs."
+        )
     if available_tools:
         cli = [t for t in available_tools if not t.startswith("py:")]
         py = [t[3:] for t in available_tools if t.startswith("py:")]
@@ -241,8 +249,13 @@ async def probe_environment(environment: BaseEnvironment) -> EnvProbe:
         has_session = bool(data.get("has_session_cookie", False))
         has_token = bool(data.get("has_gui_token", False))
         raw_entries = data.get("entries")
-        entries = [str(e) for e in raw_entries[:MAX_APP_ENTRIES + 1]] if isinstance(raw_entries, list) else []
-        app_tree = "\n".join(entries)
+        if isinstance(raw_entries, list):
+            entries = [str(e) for e in raw_entries[:MAX_APP_ENTRIES + 1]]
+            app_tree = "\n".join(entries)
+        elif isinstance(data.get("app_tree"), str):
+            app_tree = data["app_tree"]
+        else:
+            app_tree = ""
         raw_tools = data.get("available_tools")
         available_tools = [str(t) for t in raw_tools] if isinstance(raw_tools, list) else []
 
