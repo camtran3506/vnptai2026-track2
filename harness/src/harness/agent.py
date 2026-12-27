@@ -12,13 +12,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from openai import AsyncOpenAI
 
-from .graph import (
-    GUI_SYSTEM_ADDENDUM,
-    SYSTEM_PROMPT,
-    AgentState,
-    build_agent_graph,
-    make_ocr_consensus_fn,
-)
+from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph
 from .models import (
     build_completion_kwargs,
     default_tool_choice_for_model,
@@ -26,7 +20,6 @@ from .models import (
     normalize_reasoning,
     resolve_model,
     resolve_model_map,
-    select_role_model,
 )
 from .probe import probe_environment
 from .ratelimit import (
@@ -263,7 +256,7 @@ class VnptAgent(BaselineAgent):
         max_steps: int | str | None = None,
         tool_choice: str | None = None,
         max_tokens: int | str | None = 8192,
-        time_budget_sec: int | str = 530,
+        time_budget_sec: int | str = 540,
         request_timeout_sec: int | str = 100,
         max_rpm: int | str = SAFE_MAX_RPM,
         max_tpm: int | str = SAFE_MAX_TPM,
@@ -305,7 +298,7 @@ class VnptAgent(BaselineAgent):
         return "vnpt-agent"
 
     def version(self) -> str | None:
-        return "3.0.1"
+        return "4.0.0"
 
     async def run(
         self,
@@ -333,9 +326,17 @@ class VnptAgent(BaselineAgent):
                 fallback_model_id=self.model_connection.model_id,
             )
             effective_reasoning = self._reasoning
+        elif "v-swift" in model_map:
+            full_model_id = model_map["v-swift"]
+            short_name = "v-swift"
+            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
         else:
-            full_model_id, short_name, role_reasoning = select_role_model("executor", model_map)
-            effective_reasoning = self._reasoning if self._reasoning_explicit else role_reasoning
+            full_model_id, short_name = resolve_model(
+                requested=None,
+                env_models_raw=env_models_raw,
+                fallback_model_id=self.model_connection.model_id,
+            )
+            effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
 
         escalation_model: tuple[str, str] | None = (
             (model_map["v-pro"], "v-pro") if "v-pro" in model_map else None
@@ -349,11 +350,21 @@ class VnptAgent(BaselineAgent):
             short_name,
             self._requested_tool_choice,
         )
-        fallback_models = (
-            get_fallback_models(full_model_id, env_models_raw)
-            if self._allow_fallback
-            else []
-        )
+        if self._allow_fallback:
+            # Keep routine/timeout fallbacks strictly within high-capability models
+            # (v-swift 120B <-> v-pro 400B); v-flash (35B) is reserved strictly for
+            # long_context_model overflow fallback only. Include full_model_id so an
+            # escalated v-pro turn can always fall back to fast v-swift on timeout.
+            non_flash_fallbacks: list[tuple[str, str]] = []
+            for pref in ("v-swift", "v-pro"):
+                if pref in model_map:
+                    non_flash_fallbacks.append((model_map[pref], pref))
+            for fid, sn in get_fallback_models(full_model_id, env_models_raw):
+                if sn != "v-flash" and (fid, sn) not in non_flash_fallbacks:
+                    non_flash_fallbacks.append((fid, sn))
+            fallback_models = non_flash_fallbacks
+        else:
+            fallback_models = []
         build_completion_kwargs(
             short_name=short_name,
             reasoning=effective_reasoning,
@@ -411,8 +422,6 @@ class VnptAgent(BaselineAgent):
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "allow_fallback": self._allow_fallback,
                 "gui_mode": env_probe.gui_mode,
-                "orchestration": True,
-                "model_map_keys": list(model_map.keys()),
                 "escalation_model": escalation_model[0] if escalation_model else None,
                 "escalate_after_steps": self._escalate_after_steps,
                 "escalate_after_sec": self._escalate_after_sec,
@@ -422,22 +431,7 @@ class VnptAgent(BaselineAgent):
             secrets=[api_key],
         )
 
-        started_at = time.monotonic()
-        step_ref = [0]
-        ocr_consensus_fn = make_ocr_consensus_fn(
-            client=client,
-            model_map=model_map,
-            rate_limiter=rate_limiter,
-            trajectory=trajectory,
-            step_ref=step_ref,
-            time_budget_sec=self._time_budget_sec,
-            started_at=started_at,
-        )
-        executor = ToolExecutor(
-            environment,
-            gui_mode=env_probe.gui_mode,
-            ocr_consensus_fn=ocr_consensus_fn,
-        )
+        executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
 
         async def _pre_finish_check() -> tuple[bool, str]:
             return await verify_expected_outputs(environment, instruction)
@@ -453,7 +447,7 @@ class VnptAgent(BaselineAgent):
             tool_choice=effective_tool_choice,
             max_steps=self._max_steps,
             time_budget_sec=self._time_budget_sec,
-            started_at=started_at,
+            started_at=time.monotonic(),
             fallback_models=fallback_models,
             request_timeout_sec=self._request_timeout_sec,
             rate_limiter=rate_limiter,
@@ -467,10 +461,7 @@ class VnptAgent(BaselineAgent):
             escalate_after_sec=self._escalate_after_sec,
             long_context_model=long_context_model,
             tool_choice_explicit=bool(self._requested_tool_choice),
-            model_map=model_map,
-            enable_orchestration=True,
-            instruction_text=instruction,
-            step_ref=step_ref,
+            gui_mode=env_probe.gui_mode,
         )
 
         initial_state: AgentState = {

@@ -610,9 +610,75 @@ class TestGraphRecovery(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(final["stop_reason"], "finish_tool")
         self.assertEqual(create_mock.call_args_list[1].kwargs["reasoning_effort"], "low")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["max_tokens"], 16384)
         # Empty assistant message must not have been appended.
         sent_msgs = create_mock.call_args_list[1].kwargs["messages"]
         self.assertFalse(any(m.get("role") == "assistant" and not m.get("content") and not m.get("tool_calls") for m in sent_msgs))
+
+    async def test_v_pro_empty_length_loop_steps_medium_low_off_and_falls_back_to_swift(self) -> None:
+        empty_len = _make_response(content="", tool_calls=None, finish_reason="length")
+        ok = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
+        final, _, create_mock = await self._run_graph(
+            [empty_len, empty_len, empty_len, ok],
+            model_id="vnptai-hackathon-2026/v-pro",
+            short_name="v-pro",
+            reasoning="medium",
+            fallback_models=[("vnptai-hackathon-2026/v-swift", "v-swift")],
+        )
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_count, 4)
+        # Call 0: v-pro medium
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[0].kwargs["reasoning_effort"], "medium")
+        # Call 1: v-pro low + max_tokens=16384
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["reasoning_effort"], "low")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["max_tokens"], 16384)
+        # Call 2: v-pro off + max_tokens=16384
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertNotIn("reasoning_effort", create_mock.call_args_list[2].kwargs)
+        self.assertEqual(create_mock.call_args_list[2].kwargs["max_tokens"], 16384)
+        # Call 3: fallback to v-swift off + max_tokens=16384
+        self.assertEqual(create_mock.call_args_list[3].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertNotIn("reasoning_effort", create_mock.call_args_list[3].kwargs)
+        self.assertEqual(create_mock.call_args_list[3].kwargs["max_tokens"], 16384)
+
+    async def test_v_pro_timeout_falls_back_to_v_swift_not_v_flash(self) -> None:
+        req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
+        err = APITimeoutError(request=req)
+        ok = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
+        create_mock = AsyncMock(side_effect=[err, err, ok])
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-pro"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-pro",
+                short_name="v-pro",
+                reasoning="low",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                fallback_models=[("vnptai-hackathon-2026/v-swift", "v-swift")],
+                long_context_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                request_timeout_sec=100,
+                backoff_base_sec=0.0,
+            )
+            final = await graph.ainvoke(_initial_state(model_id="vnptai-hackathon-2026/v-pro", short_name="v-pro"))
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        # Call 0: v-pro low times out -> Call 1: v-pro off times out -> Call 2: v-swift off succeeds (NEVER v-flash!)
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertEqual(
+            create_mock.call_args_list[2].kwargs["extra_body"],
+            {"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        self.assertFalse(any("v-flash" in c.kwargs["model"] for c in create_mock.call_args_list))
 
     async def test_plain_text_response_nudges_and_sets_required(self) -> None:
         text_only = _make_response(content="I will run ls now", tool_calls=None, finish_reason="stop")
@@ -629,15 +695,35 @@ class TestAgentContract(unittest.TestCase):
         self.assertEqual(BaselineAgent.name(), "vnpt-baseline-agent")
 
     def test_no_third_party_or_heavy_imports(self) -> None:
+        import os
+        import subprocess
+
         pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
         text = pyproject.read_text(encoding="utf-8").lower()
         self.assertNotIn("langgraph", text)
         self.assertNotIn("langsmith", text)
-        for mod in ("langgraph", "langsmith"):
-            self.assertFalse(
-                any(k == mod or k.startswith(f"{mod}.") for k in sys.modules),
-                f"{mod} should not be imported by harness",
-            )
+        # Verify in a clean subprocess so pytest plugins (e.g. langsmith) in the venv
+        # do not cause false positives.
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = {**os.environ, "PYTHONPATH": src_dir}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, harness.agent, harness.graph, harness.models, "
+                    "harness.ratelimit, harness.trajectory; "
+                    "bad = [k for k in sys.modules if k in ('langgraph','langsmith') "
+                    "or k.startswith(('langgraph.','langsmith.'))]; "
+                    "assert not bad, f'unexpected imports: {bad}'"
+                ),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Unexpected heavy imports: {proc.stderr}")
 
 
 class TestRateLimiter(unittest.IsolatedAsyncioTestCase):
@@ -871,10 +957,10 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 22)
-        self.assertEqual(SAFE_MAX_TPM, 240_000)
+        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.8)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 1.8)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
@@ -1561,382 +1647,6 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             final3 = await g3.ainvoke(_initial_state(model_id="vnptai-hackathon-2026/v-pro", short_name="v-pro"))
             self.assertEqual(final3["stop_reason"], "finish_tool")
             self.assertEqual(cm3.call_count, 1)
-
-    async def test_non_sticky_pro_boost_returns_to_swift_after_2_turns(self) -> None:
-        from harness.graph import make_ocr_consensus_fn
-
-        _ = make_ocr_consensus_fn
-        dup_a = SimpleNamespace(
-            id="c_a",
-            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo a"}'),
-        )
-        ok_x = SimpleNamespace(
-            id="c_x",
-            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo x"}'),
-        )
-        ok_y = SimpleNamespace(
-            id="c_y",
-            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo y"}'),
-        )
-        ok_z = SimpleNamespace(
-            id="c_z",
-            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo z"}'),
-        )
-        cls_resp = _make_response(content='{"complexity":"simple","task_type":"general","has_irreversible_writes":false,"has_images_or_scans":false,"key_constraints":[]}')
-        calls_seen: list[str] = []
-
-        step_responses = [
-            _make_response(tool_calls=[dup_a], finish_reason="tool_calls"),  # 0: v-swift
-            _make_response(tool_calls=[dup_a], finish_reason="tool_calls"),  # 1: v-swift -> dup sets pro_boost_remaining=2
-            _make_response(tool_calls=[ok_x], finish_reason="tool_calls"),   # 2: v-pro (low, rem->1)
-            _make_response(tool_calls=[ok_y], finish_reason="tool_calls"),   # 3: v-pro (low, rem->0)
-            _make_response(tool_calls=[ok_z], finish_reason="tool_calls"),   # 4: BACK to v-swift!
-            _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
-        ]
-        idx = [0]
-
-        async def _fake_create(**kwargs):
-            if "tools" not in kwargs:
-                return cls_resp
-            calls_seen.append(kwargs["model"])
-            r = step_responses[idx[0]]
-            idx[0] += 1
-            return r
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
-            loop = build_agent_graph(
-                client=fake_client,  # type: ignore[arg-type]
-                executor=_FakeExecutor(),  # type: ignore[arg-type]
-                trajectory=traj,
-                full_model_id="vnptai-hackathon-2026/v-swift",
-                short_name="v-swift",
-                reasoning="off",
-                max_tokens=8192,
-                tool_choice="auto",
-                max_steps=10,
-                time_budget_sec=520,
-                started_at=time.monotonic() - 450,  # skip pre_finish_audit
-                request_timeout_sec=100,
-                backoff_base_sec=0.0,
-                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
-                escalation_reasoning="low",
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                enable_orchestration=True,
-            )
-            final = await loop.ainvoke(_initial_state())
-            self.assertEqual(final["stop_reason"], "finish_tool")
-            self.assertEqual(
-                calls_seen[:5],
-                [
-                    "vnptai-hackathon-2026/v-swift",
-                    "vnptai-hackathon-2026/v-swift",
-                    "vnptai-hackathon-2026/v-pro",
-                    "vnptai-hackathon-2026/v-pro",
-                    "vnptai-hackathon-2026/v-swift",
-                ],
-            )
-
-    async def test_fast_coder_routes_to_flash_and_never_gui(self) -> None:
-        cls_resp = _make_response(content='{"complexity":"simple","task_type":"general","has_irreversible_writes":false,"has_images_or_scans":false,"key_constraints":[]}')
-        write_tc = SimpleNamespace(id="w1", function=SimpleNamespace(name="write_file", arguments='{"path":"/tmp/s.py","content":"x=1"}'))
-        gui_tc = SimpleNamespace(id="g1", function=SimpleNamespace(name="gui_act", arguments='{"actions":[{"type":"click","x":10,"y":10}]}'))
-        shot_tc = SimpleNamespace(id="gs", function=SimpleNamespace(name="gui_screenshot", arguments="{}"))
-        seen_models: list[str] = []
-        step_responses = [
-            _make_response(tool_calls=[write_tc], finish_reason="tool_calls"),  # 0: v-swift
-            _make_response(tool_calls=[gui_tc], finish_reason="tool_calls"),    # 1: v-flash (after write_file)
-            _make_response(tool_calls=[shot_tc], finish_reason="tool_calls"),   # 2: v-swift (NEVER v-flash after gui_act!)
-            _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
-        ]
-        idx = [0]
-
-        async def _fake_create(**kwargs):
-            if "tools" not in kwargs:
-                return cls_resp
-            seen_models.append(kwargs["model"])
-            r = step_responses[idx[0]]
-            idx[0] += 1
-            return r
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
-            loop = build_agent_graph(
-                client=fake_client,  # type: ignore[arg-type]
-                executor=_FakeExecutor(),  # type: ignore[arg-type]
-                trajectory=traj,
-                full_model_id="vnptai-hackathon-2026/v-swift",
-                short_name="v-swift",
-                reasoning="off",
-                max_tokens=8192,
-                tool_choice="auto",
-                max_steps=10,
-                time_budget_sec=520,
-                started_at=time.monotonic() - 450,
-                request_timeout_sec=100,
-                backoff_base_sec=0.0,
-                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
-                escalation_reasoning="low",
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                enable_orchestration=True,
-            )
-            await loop.ainvoke(_initial_state())
-            self.assertEqual(
-                seen_models[:3],
-                [
-                    "vnptai-hackathon-2026/v-swift",
-                    "vnptai-hackathon-2026/v-flash",
-                    "vnptai-hackathon-2026/v-swift",
-                ],
-            )
-
-    async def test_ocr_consensus_3_models_flags_disagreement(self) -> None:
-        from harness.graph import make_ocr_consensus_fn
-
-        async def _fake_create(**kwargs):
-            m = kwargs["model"]
-            if "v-flash" in m:
-                return _make_response(content='{"nguoi_nop":"Lê Thị Ngọc Anh","so_tien":23450000}')
-            if "v-swift" in m:
-                return _make_response(content='{"nguoi_nop":"Lê Thị Ngọc Anh","so_tien":23450000}')
-            return _make_response(content='```json\n{"nguoi_nop":"Lê Thị Nga Anh","so_tien":23450000}\n```')
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            logs_dir = Path(tmp)
-            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
-            fn = make_ocr_consensus_fn(
-                client=fake_client,  # type: ignore[arg-type]
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                rate_limiter=None,
-                trajectory=traj,
-                step_ref=[2],
-                time_budget_sec=500,
-                started_at=time.monotonic(),
-            )
-            out = await fn(data_uri="data:image/png;base64,AAA", question="Extract JSON", path="/app/inv.png", crop=[0, 0, 100, 100])
-            self.assertIn("DISAGREE", out)
-            self.assertIn("v-flash & v-swift AGREE against v-pro", out)
-            self.assertIn("Ngọc", out)
-            self.assertIn("Nga", out)
-            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
-            self.assertEqual(traj_data["orchestration"][0]["role"], "ocr_consensus")
-            self.assertEqual(traj_data["orchestration"][0]["decision"], "disagree")
-
-    async def test_pre_write_gate_allows_ok_and_blocks_bad_post(self) -> None:
-        post_tc = SimpleNamespace(id="p1", function=SimpleNamespace(name="run_shell", arguments='{"command":"curl -X POST http://erp/send -d body=a\\\\nb"}'))
-        post_ok_tc = SimpleNamespace(id="p2", function=SimpleNamespace(name="run_shell", arguments='{"command":"curl -X POST http://erp/send -d body=ok"}'))
-        get_tc = SimpleNamespace(id="g1", function=SimpleNamespace(name="run_shell", arguments='{"command":"curl http://erp/outbox"}'))
-        executed: list[str] = []
-
-        class _TrackExec:
-            async def execute(self, name: str, raw_args: str, *, max_timeout_sec: int | None = None) -> ToolResult:
-                _ = max_timeout_sec
-                if name == "finish":
-                    return ToolResult(text="done", is_finish=True)
-                executed.append(raw_args)
-                return ToolResult(text="ok")
-
-        gate_calls = [0]
-        agent_calls = [0]
-        agent_resps = [
-            _make_response(tool_calls=[post_tc], finish_reason="tool_calls"),
-            _make_response(tool_calls=[post_ok_tc], finish_reason="tool_calls"),
-            _make_response(tool_calls=[get_tc], finish_reason="tool_calls"),
-            _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
-        ]
-
-        async def _fake_create(**kwargs):
-            if "tools" not in kwargs:
-                if "Classify" in kwargs["messages"][0]["content"]:
-                    return _make_response(content='{"complexity":"simple","task_type":"web_api","has_irreversible_writes":false,"has_images_or_scans":false,"key_constraints":[]}')
-                gate_calls[0] += 1
-                if gate_calls[0] == 1:
-                    return _make_response(content='{"verdict":"BLOCK","issues":["Literal \\\\\\\\n in email body"]}')
-                return _make_response(content='{"verdict":"OK","issues":[]}')
-            r = agent_resps[agent_calls[0]]
-            agent_calls[0] += 1
-            return r
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            logs_dir = Path(tmp)
-            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
-            loop = build_agent_graph(
-                client=fake_client,  # type: ignore[arg-type]
-                executor=_TrackExec(),  # type: ignore[arg-type]
-                trajectory=traj,
-                full_model_id="vnptai-hackathon-2026/v-swift",
-                short_name="v-swift",
-                reasoning="off",
-                max_tokens=8192,
-                tool_choice="auto",
-                max_steps=10,
-                time_budget_sec=520,
-                started_at=time.monotonic() - 450,  # skip pre_finish_audit, still >=60s for gate
-                request_timeout_sec=100,
-                backoff_base_sec=0.0,
-                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
-                escalation_reasoning="low",
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                enable_orchestration=True,
-                instruction_text="Send one email to supplier.",
-            )
-            final = await loop.ainvoke(_initial_state())
-            self.assertEqual(final["stop_reason"], "finish_tool")
-            # First bad POST was BLOCKED and never executed; second fixed POST executed!
-            self.assertEqual(len(executed), 2)
-            self.assertNotIn("a\\\\\\\\nb", executed[0])
-            self.assertIn("body=ok", executed[0])
-            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
-            gates = [o for o in traj_data["orchestration"] if o["role"] == "pre_write_gate"]
-            self.assertEqual([g["decision"] for g in gates], ["BLOCK", "OK"])
-
-    async def test_v_pro_timeout_fails_over_immediately_to_swift(self) -> None:
-        req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
-        to_err = APITimeoutError(request=req)
-        ok = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
-        seen: list[tuple[str, float]] = []
-
-        async def _fake_create(**kwargs):
-            seen.append((kwargs["model"], kwargs["timeout"]))
-            if len(seen) == 1:
-                raise to_err
-            return ok
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            logs_dir = Path(tmp)
-            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-pro"})
-            loop = build_agent_graph(
-                client=fake_client,  # type: ignore[arg-type]
-                executor=_FakeExecutor(),  # type: ignore[arg-type]
-                trajectory=traj,
-                full_model_id="vnptai-hackathon-2026/v-pro",
-                short_name="v-pro",
-                reasoning="low",
-                max_tokens=8192,
-                tool_choice="auto",
-                max_steps=10,
-                time_budget_sec=520,
-                started_at=time.monotonic() - 450,  # ~70s left -> fail-fast <=60s
-                request_timeout_sec=100,
-                backoff_base_sec=0.0,
-                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
-                escalation_reasoning="low",
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                enable_orchestration=True,
-            )
-            final = await loop.ainvoke(_initial_state(model_id="vnptai-hackathon-2026/v-pro", short_name="v-pro"))
-            self.assertEqual(final["stop_reason"], "finish_tool")
-            # Call 0: v-pro (capped <= 60s), timed out; Call 1: IMMEDIATELY failed over to v-swift (capped <= 45s)!
-            self.assertEqual(seen[0][0], "vnptai-hackathon-2026/v-pro")
-            self.assertLessEqual(seen[0][1], 60.0)
-            self.assertEqual(seen[1][0], "vnptai-hackathon-2026/v-swift")
-            self.assertLessEqual(seen[1][1], 45.0)
-            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
-            self.assertTrue(any(s.get("error_type") == "APITimeoutError:failover_fast" for s in traj_data["steps"]))
-
-    async def test_step28_checkpoint_and_ocr_numeric_normalization(self) -> None:
-        from harness.graph import _compare_ocr_readings
-
-        # 1) Formatting-only numeric diffs normalize to AGREE
-        dec_ok, _ = _compare_ocr_readings(
-            {
-                "v-flash": '{"so_tien": "23.450.000 đ", "nguoi_nop": "Lê Thị Ngọc Anh"}',
-                "v-swift": '{"so_tien": "23,450,000 VND", "nguoi_nop": "Lê Thị Ngọc Anh"}',
-                "v-pro": '{"so_tien": 23450000, "nguoi_nop": "Lê Thị Ngọc Anh"}',
-            }
-        )
-        self.assertEqual(dec_ok, "agree")
-        # Real digit diff still flags DISAGREE
-        dec_bad, _ = _compare_ocr_readings(
-            {
-                "v-flash": '{"so_tien": "23.450.000 đ"}',
-                "v-swift": '{"so_tien": "23,450,000 VND"}',
-                "v-pro": '{"so_tien": "32.450.000 đ"}',
-            }
-        )
-        self.assertEqual(dec_bad, "disagree")
-
-        # 2) Step 28 checkpoint fires ONCE with 1-turn non-sticky v-pro low boost + logged notice
-        cls_resp = _make_response(content='{"complexity":"simple","task_type":"general","has_irreversible_writes":false,"has_images_or_scans":false,"key_constraints":[]}')
-        seen_models: list[str] = []
-        step_idx = [0]
-
-        async def _fake_create(**kwargs):
-            if "tools" not in kwargs:
-                return cls_resp
-            seen_models.append(kwargs["model"])
-            i = step_idx[0]
-            step_idx[0] += 1
-            if i >= 29:
-                return _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
-            tc = SimpleNamespace(id=f"c_{i}", function=SimpleNamespace(name="run_shell", arguments=f'{{"command":"echo {i}"}}'))
-            return _make_response(tool_calls=[tc], finish_reason="tool_calls")
-
-        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=_fake_create)))
-        with tempfile.TemporaryDirectory() as tmp:
-            logs_dir = Path(tmp)
-            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
-            loop = build_agent_graph(
-                client=fake_client,  # type: ignore[arg-type]
-                executor=_FakeExecutor(),  # type: ignore[arg-type]
-                trajectory=traj,
-                full_model_id="vnptai-hackathon-2026/v-swift",
-                short_name="v-swift",
-                reasoning="off",
-                max_tokens=8192,
-                tool_choice="auto",
-                max_steps=40,
-                time_budget_sec=520,
-                started_at=time.monotonic(),
-                request_timeout_sec=100,
-                backoff_base_sec=0.0,
-                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
-                escalation_reasoning="low",
-                model_map={
-                    "v-flash": "vnptai-hackathon-2026/v-flash",
-                    "v-swift": "vnptai-hackathon-2026/v-swift",
-                    "v-pro": "vnptai-hackathon-2026/v-pro",
-                },
-                enable_orchestration=True,
-            )
-            final = await loop.ainvoke(_initial_state())
-            self.assertEqual(final["stop_reason"], "finish_tool")
-            # Call 27 is on v-swift -> finishes step 27 (next_step == 28) -> triggers checkpoint
-            # Call 28 runs on v-pro (1-turn boost) -> Call 29 returns to v-swift!
-            self.assertEqual(seen_models[27], "vnptai-hackathon-2026/v-swift")
-            self.assertEqual(seen_models[28], "vnptai-hackathon-2026/v-pro")
-            self.assertEqual(seen_models[29], "vnptai-hackathon-2026/v-swift")
-            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
-            cp = [o for o in traj_data["orchestration"] if o["role"] == "step28_checkpoint"]
-            self.assertEqual(len(cp), 1)
-            self.assertEqual(cp[0]["decision"], "lowx1")
-            step27_out = next(s for s in traj_data["steps"] if s.get("step") == 27 and s.get("tool_results"))["tool_results"][0]["output"]
-            self.assertIn("Step 28 checkpoint", step27_out)
 
 
 if __name__ == "__main__":
