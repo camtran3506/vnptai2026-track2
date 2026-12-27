@@ -44,6 +44,7 @@ from harness.trajectory import (
     TrajectoryLogger,
     compact_messages,
     convert_multimodal_tool_messages,
+    estimate_messages_tokens,
 )
 
 ENV_MODELS = "vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-pro"
@@ -963,10 +964,10 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 15)
-        self.assertEqual(SAFE_MAX_TPM, 150_000)
+        self.assertEqual(SAFE_MAX_RPM, 12)
+        self.assertEqual(SAFE_MAX_TPM, 110_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 2.2)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 2.8)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
@@ -977,6 +978,19 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(limiter._records[s2][1], 0)
         await limiter.release(s2)
         await limiter.on_success()
+
+    def test_vietnamese_token_estimator_does_not_underestimate_after_growth(self) -> None:
+        msgs = [
+            {"role": "system", "content": "Bạn là trợ lý phân tích dữ liệu kế toán."},
+            {"role": "user", "content": "Đ" * 9_000},
+        ]
+        # Uncalibrated conservative estimate (~1.8 chars/token for Vietnamese)
+        est_init = estimate_messages_tokens(msgs, last_prompt_tokens=0)
+        self.assertGreaterEqual(est_init, 4_500)
+        # Even if last_prompt_tokens was from a much smaller earlier turn (2,000 tokens),
+        # growing to 9,000+ chars must NOT underestimate back down to 2,000 tokens.
+        est_grown = estimate_messages_tokens(msgs, last_prompt_tokens=2_000)
+        self.assertGreaterEqual(est_grown, 4_500)
 
     async def test_run_shell_respects_max_timeout_sec(self) -> None:
         seen: dict[str, int] = {}

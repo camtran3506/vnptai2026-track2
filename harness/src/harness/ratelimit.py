@@ -11,10 +11,10 @@ DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
-SAFE_MAX_RPM = 15
-SAFE_MAX_TPM = 150_000
+SAFE_MAX_RPM = 12
+SAFE_MAX_TPM = 110_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 2.2
+SAFE_MIN_INTERVAL_SEC = 2.8
 
 
 class RateLimiter:
@@ -156,7 +156,7 @@ class RateLimiter:
                 now = self._clock()
                 capped = min(float(cooldown_sec), 8.0)
                 self._cooldown_until = max(self._cooldown_until, now + capped)
-            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.2))
+            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.8))
 
     async def on_success(self) -> None:
         """Smoothly decay adaptive inter-request spacing after a successful request."""
