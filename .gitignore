@@ -47,8 +47,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Local tooling
-kit/
+*.zip
+kit/jobs/
 
 # Offline OCR ONNX weights (reproducible via st_osv/scripts/download_ocr_models.py)
 st_osv/ocr_models/*.onnx
