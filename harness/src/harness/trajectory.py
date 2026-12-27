@@ -326,14 +326,19 @@ def estimate_messages_tokens(
     messages: list[dict[str, Any]],
     last_prompt_tokens: int = 0,
 ) -> int:
-    """Estimate prompt token count conservatively for Vietnamese/JSON messages."""
+    """Estimate prompt token count conservatively for Vietnamese/JSON messages.
+
+    Vietnamese text + JSON tokenize ~1.5x denser than English (~1.8 chars/token).
+    Capping observed_cpt at 1.8 prevents newly appended tool outputs from being
+    underestimated relative to an older, smaller last_prompt_tokens reading.
+    """
     est_chars = _estimate_chars(messages)
     if est_chars <= 0:
         return 0
     if last_prompt_tokens > 0:
-        observed_cpt = max(1.0, min(4.0, est_chars / float(last_prompt_tokens)))
+        observed_cpt = max(1.0, min(1.8, est_chars / float(last_prompt_tokens)))
     else:
-        observed_cpt = 2.5
+        observed_cpt = 1.8
     return int(est_chars / observed_cpt)
 
 

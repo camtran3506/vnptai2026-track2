@@ -896,8 +896,10 @@ def build_agent_graph(
             if rate_limiter is not None:
                 reasoning_enabled = active_reasoning not in {"", "off", "false", "0", "none"}
                 output_allowance = 3500 if reasoning_enabled else 1500
+                schema_overhead = 1200 if active_tool_schemas else 0
                 est_tokens = (
                     estimate_messages_tokens(messages, state["last_prompt_tokens"])
+                    + schema_overhead
                     + output_allowance
                 )
                 slot_id, waited_s = await rate_limiter.acquire(
@@ -1949,7 +1951,7 @@ def build_agent_graph(
                         state,
                         "gui_abab_loop" if (is_gui and is_abab) else "duplicate_call",
                         state["step"],
-                        temporary=is_gui,
+                        temporary=True,
                     )
                     if esc:
                         esc_updates.update(esc)
