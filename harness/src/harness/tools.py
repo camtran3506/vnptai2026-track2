@@ -42,6 +42,8 @@ from .ocr import (
 MAX_TEXT_OUTPUT_CHARS = 6_000
 MAX_PDF_TEXT_OUTPUT_CHARS = 12_000
 MAX_OCR_OUTPUT_CHARS = 36_000
+OCR_INLINE_MAX_CHARS = 3_500
+OCR_COMPACT_INDEX_MAX_CHARS = 2_500
 MAX_STDERR_CHARS = 2_000
 MAX_PNG_BYTES = 300_000
 DEFAULT_IMAGE_MAX_SIDE = 1024
@@ -501,6 +503,88 @@ def _format_ocr_flags(res: OCRResult) -> list[str]:
     if res.is_handwritten_hint:
         flags.append("HANDWRITTEN")
     return flags
+
+
+def _first_snippet(text: str, max_len: int = 72) -> str:
+    """Return a clean 1-line title/snippet from OCR text."""
+    for raw_line in (text or "").splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if line:
+            if len(line) > max_len:
+                return line[: max(8, max_len - 3)].rstrip() + "..."
+            return line
+    return "(no text)"
+
+
+def _build_compact_ocr_index(
+    header_lines: list[str],
+    dump_entries: list[dict[str, Any]],
+    json_path: str,
+    txt_path: str,
+    *,
+    max_chars: int = OCR_COMPACT_INDEX_MAX_CHARS,
+) -> str:
+    """Build a compact <= max_chars OCR index pointing to full /tmp/ocr_batch_<N>.json/.txt."""
+    top = list(header_lines)
+    top.append(
+        f"Full OCR saved in container: {json_path} "
+        "(JSON list of {path, pages: [{page, text, checkboxes, red_stamp, handwritten}]}) "
+        f"& {txt_path}. Parse with Python in run_shell instead of re-sending text in chat."
+    )
+    prefix = "\n".join(top)
+    if len(prefix) >= max_chars - 40:
+        return prefix[: max_chars - 3] + "..."
+
+    item_budget = max_chars - len(prefix) - 1  # newline separator
+    n_files = max(1, len(dump_entries))
+    # Adapt snippet width so larger batches fit cleanly in the budget.
+    if n_files <= 8:
+        snip_len = 80
+    elif n_files <= 20:
+        snip_len = 48
+    else:
+        snip_len = 24
+
+    index_lines: list[str] = []
+    used = 0
+    for idx, entry in enumerate(dump_entries):
+        cpath = str(entry.get("path") or "")
+        base = posixpath.basename(cpath) or cpath
+        err = entry.get("error")
+        pages: list[dict[str, Any]] = entry.get("pages") or []
+        if err and not pages:
+            line = f"- {base}: ERROR ({str(err)[:60]})"
+        else:
+            cb_total = sum(int(p.get("checkboxes") or 0) for p in pages)
+            has_red = any(bool(p.get("red_stamp")) for p in pages)
+            has_hw = any(bool(p.get("handwritten")) for p in pages)
+            flags: list[str] = []
+            if cb_total > 0:
+                flags.append(f"checkboxes={cb_total}")
+            if has_red:
+                flags.append("RED_STAMP")
+            if has_hw:
+                flags.append("HANDWRITTEN")
+            meta = f"{len(pages)}p" + (f", {', '.join(flags)}" if flags else "")
+            first_txt = next((str(p.get("text") or "") for p in pages if str(p.get("text") or "").strip()), "")
+            snippet = _first_snippet(first_txt, max_len=snip_len)
+            line = f"- {base} ({meta}): {snippet}"
+
+        remaining_after = len(dump_entries) - idx - 1
+        reserve_tail = 52 if remaining_after > 0 else 0
+        if used + len(line) + 1 + reserve_tail > item_budget:
+            omitted = len(dump_entries) - idx
+            tail = f"... (+{omitted} more file(s) in {json_path})"
+            if used + len(tail) + 1 <= item_budget:
+                index_lines.append(tail)
+            break
+        index_lines.append(line)
+        used += len(line) + 1
+
+    out = prefix + ("\n" + "\n".join(index_lines) if index_lines else "")
+    if len(out) > max_chars:
+        out = out[: max_chars - 3] + "..."
+    return out
 
 
 def _validate_crop(crop: Any, tool_name: str) -> str | None:
@@ -1367,6 +1451,33 @@ class ToolExecutor:
         self._env = environment
         self._gui_mode = gui_mode
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
+        self._ocr_batch_seq = 0
+
+    async def _upload_ocr_dump(
+        self,
+        dump_entries: list[dict[str, Any]],
+        txt_content: str,
+    ) -> tuple[str, str] | None:
+        """Upload structured JSON + plain-text OCR dumps to /tmp/ocr_batch_<N>.{json,txt}."""
+        self._ocr_batch_seq += 1
+        seq = self._ocr_batch_seq
+        json_target = f"/tmp/ocr_batch_{seq}.json"
+        txt_target = f"/tmp/ocr_batch_{seq}.txt"
+        try:
+            with tempfile.TemporaryDirectory(prefix="vnpt_ocr_up_") as tmp_dir_str:
+                tmp_dir = Path(tmp_dir_str)
+                local_json = tmp_dir / f"ocr_batch_{seq}.json"
+                local_txt = tmp_dir / f"ocr_batch_{seq}.txt"
+                local_json.write_text(
+                    json.dumps(dump_entries, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                local_txt.write_text(txt_content, encoding="utf-8")
+                await self._env.upload_file(source_path=local_json, target_path=json_target)
+                await self._env.upload_file(source_path=local_txt, target_path=txt_target)
+            return json_target, txt_target
+        except Exception:
+            return None
 
     async def execute(
         self,
@@ -2006,6 +2117,46 @@ class ToolExecutor:
             else:
                 raw_texts[p] = (page_texts.get(str(p)) or "").strip()
         total_raw_len = sum(len(raw_texts[p]) for p in req_pages)
+
+        # If offline OCR output exceeds inline threshold, spill full JSON + TXT to /tmp/ocr_batch_<N>
+        # and return a compact <=2500-char index to prevent TPM 429 storms.
+        if ocr_by_page and total_raw_len > OCR_INLINE_MAX_CHARS:
+            dump_pages: list[dict[str, Any]] = []
+            txt_parts = list(header_lines) + [""]
+            for p in req_pages:
+                txt = raw_texts[p]
+                if p in ocr_by_page:
+                    ores = ocr_by_page[p]
+                    flags = _format_ocr_flags(ores)
+                    flag_note = f", {', '.join(flags)}" if flags else ""
+                    dump_pages.append(
+                        {
+                            "page": p,
+                            "text": txt,
+                            "checkboxes": ores.checkbox_count,
+                            "red_stamp": bool(ores.has_red_stamp_hint),
+                            "handwritten": bool(ores.is_handwritten_hint),
+                        }
+                    )
+                    txt_parts.append(f"--- Page {p} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{txt}")
+                else:
+                    dump_pages.append(
+                        {
+                            "page": p,
+                            "text": txt,
+                            "checkboxes": 0,
+                            "red_stamp": False,
+                            "handwritten": False,
+                        }
+                    )
+                    txt_parts.append(f"--- Page {p} ---\n{txt}")
+            dump_entries = [{"path": path, "pages": dump_pages}]
+            uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
+            if uploaded is not None:
+                json_path, txt_path = uploaded
+                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                return ToolResult(text=compact, image_data_uri=None)
+
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_page else MAX_PDF_TEXT_OUTPUT_CHARS
         text_budget = max_out_limit - 1200
         truncated_pages: list[int] = []
@@ -2499,6 +2650,60 @@ class ToolExecutor:
                     all_entries.append((doc, p_int, txt, nchars, False))
 
         total_raw_len = sum(len(txt) for _, _, txt, _, _ in all_entries)
+        # Spill batch OCR output (>=2 files or >3,500 chars) to /tmp/ocr_batch_<N>.{json,txt}
+        # when no visual fallback tiles remain, returning only a compact <=2500-char index.
+        if ocr_by_doc_page and not render_queue and (
+            len(batch_paths) >= 2 or total_raw_len > OCR_INLINE_MAX_CHARS
+        ):
+            dump_entries: list[dict[str, Any]] = []
+            txt_parts = list(header_lines) + [""]
+            for doc in docs:
+                dpath = str(doc.get("path") or "")
+                base = posixpath.basename(dpath) or dpath
+                if not doc.get("ok"):
+                    err_msg = str(doc.get("error") or "unknown")
+                    dump_entries.append({"path": dpath, "pages": [], "error": err_msg})
+                    txt_parts.append(f"=== {base} ({dpath}) — ERROR: {err_msg} ===")
+                    continue
+                ptexts = doc.get("page_texts") or {}
+                dpages: list[dict[str, Any]] = []
+                txt_parts.append(f"=== {base} ({dpath}) ===")
+                for p in doc.get("requested_pages") or []:
+                    p_int = int(p)
+                    ores = ocr_by_doc_page.get((dpath, p_int))
+                    if ores is not None:
+                        ptxt = (ores.full_text or "").strip()
+                        flags = _format_ocr_flags(ores)
+                        flag_note = f", {', '.join(flags)}" if flags else ""
+                        dpages.append(
+                            {
+                                "page": p_int,
+                                "text": ptxt,
+                                "checkboxes": ores.checkbox_count,
+                                "red_stamp": bool(ores.has_red_stamp_hint),
+                                "handwritten": bool(ores.is_handwritten_hint),
+                            }
+                        )
+                        txt_parts.append(f"--- {base}:P{p_int} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{ptxt}")
+                    else:
+                        ptxt = (ptexts.get(str(p_int)) or "").strip()
+                        dpages.append(
+                            {
+                                "page": p_int,
+                                "text": ptxt,
+                                "checkboxes": 0,
+                                "red_stamp": False,
+                                "handwritten": False,
+                            }
+                        )
+                        txt_parts.append(f"--- {base}:P{p_int} ---\n{ptxt}")
+                dump_entries.append({"path": dpath, "pages": dpages})
+            uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
+            if uploaded is not None:
+                json_path, txt_path = uploaded
+                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                return ToolResult(text=compact, image_data_uri=None)
+
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_doc_page else MAX_PDF_TEXT_OUTPUT_CHARS
         text_budget = max_out_limit - 1200
         non_empty_total = sum(
@@ -2867,6 +3072,52 @@ class ToolExecutor:
             for _, ores in rec["pages"]
         ]
         total_raw_len = sum(len(t) for t in all_texts)
+
+        # For multi-file batches (>=2 files) or large OCR output (>3,500 chars), upload the full
+        # structured JSON + plain-text dump to /tmp/ocr_batch_<N>.{json,txt} and return a compact
+        # <=2,500-char index so chat history never bloats into TPM 429 storms.
+        if ok_files > 0 and (len(batch_paths) >= 2 or total_raw_len > OCR_INLINE_MAX_CHARS):
+            dump_entries: list[dict[str, Any]] = []
+            txt_parts = list(header_lines) + [""]
+            for rec in records:
+                cpath = rec["path"]
+                base = posixpath.basename(cpath) or cpath
+                if not rec["ok"]:
+                    err_msg = str(rec.get("error") or "unknown")
+                    dump_entries.append({"path": cpath, "pages": [], "error": err_msg})
+                    txt_parts.append(f"=== {base} ({cpath}) — ERROR: {err_msg} ===")
+                    continue
+                dpages: list[dict[str, Any]] = []
+                txt_parts.append(f"=== {base} ({cpath}) ===")
+                for pnum, ores in rec["pages"]:
+                    ptxt = (ores.full_text or "").strip()
+                    p_idx = pnum if pnum is not None else 1
+                    flags = _format_ocr_flags(ores)
+                    flag_note = f" [{', '.join(flags)}]" if flags else ""
+                    dpages.append(
+                        {
+                            "page": p_idx,
+                            "text": ptxt,
+                            "checkboxes": ores.checkbox_count,
+                            "red_stamp": bool(ores.has_red_stamp_hint),
+                            "handwritten": bool(ores.is_handwritten_hint),
+                        }
+                    )
+                    if pnum is not None:
+                        txt_parts.append(f"--- {base}:P{pnum}{flag_note} ---\n{ptxt}")
+                    else:
+                        txt_parts.append(f"--- {base}{flag_note} ---\n{ptxt}")
+                dump_entries.append({"path": cpath, "pages": dpages})
+            uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
+            if uploaded is not None:
+                json_path, txt_path = uploaded
+                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                return ToolResult(
+                    text=compact,
+                    image_data_uri=None,
+                    is_error=(ok_files == 0),
+                )
+
         text_budget = MAX_OCR_OUTPUT_CHARS - 1600
         truncated_refs: list[str] = []
 
