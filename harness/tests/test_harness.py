@@ -964,33 +964,193 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 12)
-        self.assertEqual(SAFE_MAX_TPM, 110_000)
+        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 2.8)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 1.2)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
         s2, w2 = await limiter.acquire(100)
         self.assertGreater(w2, 0.01)
-        # 429 zeroes reserved tokens on slot_id so rejected requests do not double-count against TPM.
+        # 429 zeroes reserved tokens on slot_id and raises AIMD floor to 2.0s.
         await limiter.on_rate_limit(0.05, slot_id=s2)
         self.assertEqual(limiter._records[s2][1], 0)
+        self.assertAlmostEqual(limiter._adaptive_interval, 2.0, places=5)
         await limiter.release(s2)
+        # on_success decays adaptive interval by 0.90x down toward min_interval_sec.
         await limiter.on_success()
+        self.assertAlmostEqual(limiter._adaptive_interval, 1.8, places=5)
 
     def test_vietnamese_token_estimator_does_not_underestimate_after_growth(self) -> None:
         msgs = [
             {"role": "system", "content": "Bạn là trợ lý phân tích dữ liệu kế toán."},
             {"role": "user", "content": "Đ" * 9_000},
         ]
-        # Uncalibrated conservative estimate (~1.8 chars/token for Vietnamese)
+        # Uncalibrated turn uses 2.5 chars/token (9040 / 2.5 = 3616).
         est_init = estimate_messages_tokens(msgs, last_prompt_tokens=0)
-        self.assertGreaterEqual(est_init, 4_500)
-        # Even if last_prompt_tokens was from a much smaller earlier turn (2,000 tokens),
-        # growing to 9,000+ chars must NOT underestimate back down to 2,000 tokens.
+        self.assertEqual(est_init, 3616)
+        # Steady turn (ratio ~2.51 inside [1.5, 3.5]) tracks ~1.0x actual prompt tokens.
+        est_steady = estimate_messages_tokens(msgs, last_prompt_tokens=3_600)
+        self.assertAlmostEqual(est_steady, 3_600, delta=5)
+        # Sudden large growth (ratio > 3.5) caps cpt at 3.5 so estimate scales up cleanly.
         est_grown = estimate_messages_tokens(msgs, last_prompt_tokens=2_000)
-        self.assertGreaterEqual(est_grown, 4_500)
+        self.assertGreater(est_grown, 2_500)
+        # Post-compaction shrink (ratio < 1.5) floors cpt at 1.5 so estimate scales down cleanly.
+        est_shrunk = estimate_messages_tokens(msgs, last_prompt_tokens=10_000)
+        self.assertLess(est_shrunk, 6_500)
+
+    async def test_graph_rate_limiter_acquire_capped_at_15s_and_realistic_reservation(self) -> None:
+        calls: list[tuple[int, float | None]] = []
+
+        class _RecordingLimiter:
+            async def acquire(
+                self,
+                est_tokens: int,
+                max_wait_sec: float | None = None,
+            ) -> tuple[int, float]:
+                calls.append((est_tokens, max_wait_sec))
+                return len(calls), 0.0
+
+            async def record_usage(self, slot_id: int, actual_tokens: int) -> None:
+                _ = (slot_id, actual_tokens)
+
+            async def release(self, slot_id: int) -> None:
+                _ = slot_id
+
+            async def on_success(self) -> None:
+                return None
+
+            async def on_rate_limit(self, cooldown_sec: float, *, slot_id: int | None = None) -> None:
+                _ = (cooldown_sec, slot_id)
+
+        shell_tc = SimpleNamespace(
+            id="c_1",
+            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo hi"}'),
+        )
+        r1 = _make_response(tool_calls=[shell_tc], finish_reason="tool_calls", prompt_tokens=1_200)
+        r2 = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls", prompt_tokens=1_300)
+        create_mock = AsyncMock(side_effect=[r1, r2])
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            loop = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=540,
+                started_at=time.monotonic(),
+                request_timeout_sec=100,
+                backoff_base_sec=0.0,
+                rate_limiter=_RecordingLimiter(),  # type: ignore[arg-type]
+            )
+            final = await loop.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(len(calls), 2)
+        # Every single acquire() call is capped at <= 15.0s even with >500s remaining.
+        for _, max_wait in calls:
+            self.assertIsNotNone(max_wait)
+            self.assertLessEqual(max_wait, 15.0)
+            self.assertEqual(max_wait, 15.0)
+        # Turn 0 adds schema_overhead=800 + output_allowance=600; turn 1 omits schema_overhead (already in last_prompt_tokens).
+        est_turn0, _ = calls[0]
+        est_turn1, _ = calls[1]
+        self.assertGreater(est_turn0, 1_400)
+        # Turn 1 has last_prompt_tokens=1200 -> est_messages + 600 (no +800 schema overhead).
+        self.assertLess(est_turn1, 2_500)
+
+    async def test_rate_limit_one_step_failover_and_allow_fallback_false(self) -> None:
+        err = _make_http_error(RateLimitError, 429, "Rate limit exceeded", code="IDG_00000429")
+        shell_tc = SimpleNamespace(
+            id="c_s1",
+            function=SimpleNamespace(name="run_shell", arguments='{"command":"echo step1"}'),
+        )
+        ok_step1 = _make_response(tool_calls=[shell_tc], finish_reason="tool_calls")
+        ok_finish = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
+
+        # 1) With v-pro in fallbacks: 1st 429 retries v-swift, 2nd 429 fails over 1 step to v-pro (low, max_tokens>=12288),
+        #    and the next step restores v-swift (off).
+        create_mock = AsyncMock(side_effect=[err, err, ok_step1, ok_finish])
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 210,  # <120s left so pre_finish_audit does not trigger
+                fallback_models=[
+                    ("vnptai-hackathon-2026/v-swift", "v-swift"),
+                    ("vnptai-hackathon-2026/v-pro", "v-pro"),
+                ],
+                request_timeout_sec=100,
+                backoff_base_sec=0.0,
+            )
+            final = await graph.ainvoke(_initial_state())
+            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_count, 4)
+        # Call 0 & 1: v-swift (initial + 1st retry)
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        # Call 2: 2nd 429 triggers 1-step failover to v-pro (low, max_tokens=12288)
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(create_mock.call_args_list[2].kwargs["reasoning_effort"], "low")
+        self.assertGreaterEqual(create_mock.call_args_list[2].kwargs["max_tokens"], 12288)
+        # Call 3 (next step): restored cleanly to v-swift (off, max_tokens=8192)
+        self.assertEqual(create_mock.call_args_list[3].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertNotIn("reasoning_effort", create_mock.call_args_list[3].kwargs)
+        self.assertEqual(create_mock.call_args_list[3].kwargs["max_tokens"], 8192)
+        self.assertTrue(any(s.get("error_type") == "rate_limit_failover" for s in traj_data["steps"]))
+
+        # 2) With allow_fallback=False (fallback_models=[]): stays on v-swift for all 429 retries.
+        create_mock_no_fb = AsyncMock(side_effect=[err, err, ok_finish])
+        fake_client_no_fb = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock_no_fb)))
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+            graph_no_fb = build_agent_graph(
+                client=fake_client_no_fb,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 210,
+                fallback_models=[],
+                request_timeout_sec=100,
+                backoff_base_sec=0.0,
+            )
+            final_no_fb = await graph_no_fb.ainvoke(_initial_state())
+            traj_no_fb = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final_no_fb["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock_no_fb.call_count, 3)
+        self.assertTrue(
+            all(c.kwargs["model"] == "vnptai-hackathon-2026/v-swift" for c in create_mock_no_fb.call_args_list)
+        )
+        self.assertFalse(any(s.get("error_type") == "rate_limit_failover" for s in traj_no_fb["steps"]))
 
     async def test_run_shell_respects_max_timeout_sec(self) -> None:
         seen: dict[str, int] = {}

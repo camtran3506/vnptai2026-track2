@@ -260,7 +260,7 @@ class VnptAgent(BaselineAgent):
         request_timeout_sec: int | str = 100,
         max_rpm: int | str = SAFE_MAX_RPM,
         max_tpm: int | str = SAFE_MAX_TPM,
-        soft_prompt_token_limit: int | str = 18_000,
+        soft_prompt_token_limit: int | str = 22_000,
         allow_fallback: bool | str = True,
         escalate_after_steps: int | str | None = None,
         escalate_after_sec: float | str | None = None,
@@ -298,7 +298,7 @@ class VnptAgent(BaselineAgent):
         return "vnpt-agent"
 
     def version(self) -> str | None:
-        return "4.0.0"
+        return "4.2.0"
 
     async def run(
         self,

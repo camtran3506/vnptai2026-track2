@@ -11,10 +11,10 @@ DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
-SAFE_MAX_RPM = 12
-SAFE_MAX_TPM = 110_000
+SAFE_MAX_RPM = 16
+SAFE_MAX_TPM = 185_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 2.8
+SAFE_MIN_INTERVAL_SEC = 1.2
 
 
 class RateLimiter:
@@ -156,12 +156,12 @@ class RateLimiter:
                 now = self._clock()
                 capped = min(float(cooldown_sec), 8.0)
                 self._cooldown_until = max(self._cooldown_until, now + capped)
-            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.8))
+            self._adaptive_interval = min(8.0, max(self._adaptive_interval * 1.35, 2.0))
 
     async def on_success(self) -> None:
         """Smoothly decay adaptive inter-request spacing after a successful request."""
         async with self._lock:
-            self._adaptive_interval = max(self.min_interval_sec, self._adaptive_interval * 0.95)
+            self._adaptive_interval = max(self.min_interval_sec, self._adaptive_interval * 0.90)
 
     async def record_rate_limit(self, cooldown_sec: float) -> None:
         """Pause all tasks sharing this limiter after an HTTP 429 response."""

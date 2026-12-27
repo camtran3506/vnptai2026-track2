@@ -895,8 +895,10 @@ def build_agent_graph(
             slot_id = 0
             if rate_limiter is not None:
                 reasoning_enabled = active_reasoning not in {"", "off", "false", "0", "none"}
-                output_allowance = 3500 if reasoning_enabled else 1500
-                schema_overhead = 1200 if active_tool_schemas else 0
+                output_allowance = 1500 if reasoning_enabled else 600
+                schema_overhead = (
+                    800 if (active_tool_schemas and state["last_prompt_tokens"] == 0) else 0
+                )
                 est_tokens = (
                     estimate_messages_tokens(messages, state["last_prompt_tokens"])
                     + schema_overhead
@@ -904,7 +906,7 @@ def build_agent_graph(
                 )
                 slot_id, waited_s = await rate_limiter.acquire(
                     est_tokens,
-                    max_wait_sec=max(0.0, remaining - 15.0),
+                    max_wait_sec=min(15.0, max(0.0, remaining - 15.0)),
                 )
                 if waited_s >= 1.0:
                     trajectory.record_wait(
@@ -1190,7 +1192,8 @@ def build_agent_graph(
                         "stop_reason": "model_unavailable",
                     }
 
-                # 6a. Rate Limit (429): retry on the SAME model (all 3 models share the RPM/TPM bucket).
+                # 6a. Rate Limit (429): retry on the same model, with 1-step failover to an
+                # untried non-flash alternate model after the 1st retry fails.
                 is_rate_limit = isinstance(exc, RateLimitError) or status_code == 429
                 if is_rate_limit:
                     if _is_daily_quota_error(error_code, error_message):
@@ -1214,6 +1217,57 @@ def build_agent_graph(
 
                     remaining = time_budget_sec - (time.monotonic() - started_at)
                     if rate_limit_attempts < _MAX_RATE_LIMIT_RETRIES and remaining > 20:
+                        rate_limit_attempts += 1
+                        if rate_limit_attempts >= 2:
+                            alt = next(
+                                (
+                                    (fid, sn)
+                                    for fid, sn in fallbacks
+                                    if fid not in tried_models and sn != "v-flash"
+                                ),
+                                None,
+                            )
+                            if alt is not None:
+                                next_fid, next_short = alt
+                                prev_model_id = active_model_id
+                                active_model_id, active_short_name = next_fid, next_short
+                                active_reasoning = "low" if next_short == "v-pro" else "off"
+                                if next_short == "v-pro":
+                                    active_max_tokens = max(active_max_tokens or 8192, 12288)
+                                active_tool_choice = _next_tool_choice_for(
+                                    active_short_name, active_tool_choice
+                                )
+                                drop_extra_body = False
+                                boosted_this_call = True
+                                tried_models.add(active_model_id)
+                                failover_wait = (
+                                    min(1.5, max(0.0, remaining - 15.0))
+                                    if backoff_base_sec > 0.0
+                                    else 0.0
+                                )
+                                trajectory.record_error(
+                                    step=state["step"],
+                                    model=prev_model_id,
+                                    error_type="rate_limit_failover",
+                                    message=(
+                                        f"{error_message} -> 1-step failover {prev_model_id} -> "
+                                        f"{active_model_id} (reasoning={active_reasoning}, sleep {failover_wait:.1f}s)"
+                                    ),
+                                    status_code=status_code,
+                                    error_code=error_code,
+                                    response_id=err_resp_id,
+                                )
+                                if failover_wait >= 1.0:
+                                    trajectory.record_wait(
+                                        step=state["step"],
+                                        model=prev_model_id,
+                                        reason="rate_limit_failover",
+                                        wait_sec=failover_wait,
+                                    )
+                                if failover_wait > 0.0:
+                                    await asyncio.sleep(failover_wait)
+                                continue
+
                         if not compacted_once and estimate_messages_tokens(messages, state["last_prompt_tokens"]) > 6_000:
                             compacted, did_compact = compact_messages(
                                 messages,
@@ -1228,7 +1282,7 @@ def build_agent_graph(
 
                         wait_s = _compute_rate_limit_wait(
                             exc,
-                            rate_limit_attempts,
+                            rate_limit_attempts - 1,
                             backoff_base_sec,
                             remaining,
                         )
@@ -1239,7 +1293,7 @@ def build_agent_graph(
                         trajectory.record_error(
                             step=state["step"],
                             model=active_model_id,
-                            error_type=f"{error_type}:retry_{rate_limit_attempts + 1}",
+                            error_type=f"{error_type}:retry_{rate_limit_attempts}",
                             message=f"{error_message} (sleep {wait_s:.1f}s)",
                             status_code=status_code,
                             error_code=error_code,
@@ -1254,7 +1308,6 @@ def build_agent_graph(
                             )
                         if wait_s > 0:
                             await asyncio.sleep(wait_s)
-                        rate_limit_attempts += 1
                         continue
 
                     trajectory.record_error(
@@ -1870,7 +1923,7 @@ def build_agent_graph(
                             state,
                             "consecutive_tool_errors",
                             state["step"],
-                            temporary=True,
+                            temporary=is_gui,
                         )
                         if esc:
                             esc_updates.update(esc)
@@ -1892,7 +1945,7 @@ def build_agent_graph(
                         "repeated_error",
                         state["step"],
                         target_override="low",
-                        temporary=True,
+                        temporary=is_gui,
                     )
                     if esc:
                         esc_updates.update(esc)
@@ -1951,7 +2004,7 @@ def build_agent_graph(
                         state,
                         "gui_abab_loop" if (is_gui and is_abab) else "duplicate_call",
                         state["step"],
-                        temporary=True,
+                        temporary=is_gui,
                     )
                     if esc:
                         esc_updates.update(esc)
