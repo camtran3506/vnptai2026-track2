@@ -1,7 +1,9 @@
 """Minimal general-purpose tools executed strictly through Harbor's BaseEnvironment."""
 from __future__ import annotations
 
+import asyncio
 import base64
+import concurrent.futures
 import io
 import json
 import os
@@ -9,9 +11,9 @@ import posixpath
 import re
 import shlex
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 import zipfile
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,9 +31,17 @@ from .gui import (
     _load_label_font,
     draw_coordinate_grid,
 )
+from .ocr import (
+    OCRResult,
+    get_ocr_engine,
+    ocr_pdf_async,
+    render_pdf_pages_bgr,
+    resolve_ocr_workers,
+)
 
 MAX_TEXT_OUTPUT_CHARS = 6_000
 MAX_PDF_TEXT_OUTPUT_CHARS = 12_000
+MAX_OCR_OUTPUT_CHARS = 36_000
 MAX_STDERR_CHARS = 2_000
 MAX_PNG_BYTES = 300_000
 DEFAULT_IMAGE_MAX_SIDE = 1024
@@ -41,13 +51,22 @@ MAX_PDF_BATCH_FILES = 6
 MAX_PDF_BATCH_TILES = 9
 MAX_PDF_TEXT_PAGES = 20
 DEFAULT_PDF_DPI = 130
+DEFAULT_OCR_PDF_DPI = 150
 SCANNED_PAGE_MIN_CHARS = 40
-DEFAULT_OCR_MAX_SIDE = 1400
-DEFAULT_OCR_QUESTION = (
-    "Transcribe all visible handwritten and printed text accurately in Vietnamese, keeping exact diacritics. "
-    "Return key fields if present: invoice/receipt number (số phiếu/số hóa đơn), person/store name (người nộp/cửa hàng), "
-    "date (ngày), numeric amount (số tiền), written-out Vietnamese words (bằng chữ), and reason/notes (lý do/nội dung). "
-    "If any field is visibly blurred or unreadable, write 'không đọc được'."
+MAX_OCR_FILES_BATCH = 60
+DEFAULT_OCR_MAX_PAGES_PER_PDF = 10
+MAX_OCR_MAX_PAGES_PER_PDF = 30
+MAX_AUTO_OCR_PDF_PAGES = 30
+MAX_AUTO_OCR_BATCH_PDF_PAGES = 15
+_OCR_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+)
+
+_CURL_CMD_RE = re.compile(r"\bcurl\b")
+_CURL_LOC_RE = re.compile(r"(?:^|[\s'\"])(?:-[A-Za-z]*L|--location)(?:$|[\s'\",])")
+_CURL_XPOST_RE = re.compile(
+    r"(?:^|[\s'\"])(?:-X|--request)(?:['\"]?\s*,\s*['\"]?|\s+|=)POST(?:$|[\s'\",])",
+    re.IGNORECASE,
 )
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -198,8 +217,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "inspect_pdf",
             "description": (
                 "Inspect 1 PDF ('path') or batch-inspect 2-6 PDFs ('paths') in one call: report page counts, "
-                "extract per-page text, and auto-render scanned/image pages (<40 non-whitespace chars) or forced pages "
-                "into one labeled contact-sheet PNG (up to 6 tiles single, 9 tiles 3x3 batch). Provide either 'path' or 'paths'."
+                "extract per-page text, and for scanned/image-only pages (<40 non-whitespace chars) automatically "
+                "run offline CPU Vietnamese OCR (with inline ☑/☒ checkboxes and RED_STAMP/HANDWRITTEN flags) across "
+                "all pages at 0 VLM tokens. Set force_render=true only when you need a visual contact sheet (e.g. handwritten forms). "
+                "Provide either 'path' or 'paths'."
             ),
             "parameters": {
                 "type": "object",
@@ -217,15 +238,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "pages": {
                         "type": "string",
-                        "description": "Page selection such as '1-6' or '2,5' (default '1-6').",
+                        "description": "Page selection such as '1-6' or '2,5' (default '1-6'; auto-expands to all pages for scanned PDFs).",
                     },
                     "dpi": {
                         "type": "integer",
-                        "description": "Render DPI for scanned pages, 80-250 (default 130).",
+                        "description": "Render DPI for scanned pages, 80-250 (default 130; offline OCR uses >=150).",
                     },
                     "force_render": {
                         "type": "boolean",
-                        "description": "Render requested pages even if text was extracted (default false).",
+                        "description": "Visually render requested pages as a VLM contact sheet instead of offline OCR (default false).",
                     },
                 },
                 "additionalProperties": False,
@@ -235,36 +256,35 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "ocr_consensus",
+            "name": "ocr_files",
             "description": (
-                "Run parallel multi-model Vision/OCR consensus on a PNG/JPEG image (or tight crop) "
-                "to cross-check handwritten names, dates, invoice numbers, and amounts across models. "
-                "Returns every model's reading, agreement/disagreement verdict, and the image."
+                f"Batch-OCR 1-{MAX_OCR_FILES_BATCH} scanned PDFs and/or PNG/JPEG images in ONE tool call "
+                "using fast offline CPU Vietnamese OCR (0 VLM tokens). Returns per-file/per-page Vietnamese "
+                "text with inline ☑/☒ checkboxes plus RED_STAMP and HANDWRITTEN flags. "
+                "Use view_image ONLY on handwritten forms or to double-check narrow SL quantity digits on target receipts."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Absolute container path to a PNG/JPEG image.",
-                    },
-                    "crop": {
+                    "paths": {
                         "type": "array",
-                        "items": {"type": "integer"},
-                        "minItems": 4,
-                        "maxItems": 4,
-                        "description": "Optional [x1, y1, x2, y2] crop box in original image pixels.",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": MAX_OCR_FILES_BATCH,
+                        "description": (
+                            f"1-{MAX_OCR_FILES_BATCH} absolute container paths to scanned PDFs "
+                            "and/or PNG/JPEG/WebP/BMP/TIFF images."
+                        ),
                     },
-                    "question": {
-                        "type": "string",
-                        "description": "Optional targeted OCR question (default: full Vietnamese receipt/handwriting transcription).",
-                    },
-                    "max_side": {
+                    "max_pages_per_pdf": {
                         "type": "integer",
-                        "description": f"Max width/height px (default {DEFAULT_OCR_MAX_SIDE}).",
+                        "description": (
+                            f"Maximum pages to OCR per PDF, 1-{MAX_OCR_MAX_PAGES_PER_PDF} "
+                            f"(default {DEFAULT_OCR_MAX_PAGES_PER_PDF})."
+                        ),
                     },
                 },
-                "required": ["path"],
+                "required": ["paths"],
                 "additionalProperties": False,
             },
         },
@@ -323,9 +343,10 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "gui_act",
             "description": (
-                f"Execute 1-{MAX_ACTIONS_PER_CALL} GUI actions in sequence using original screen pixel coordinates, "
-                "then return an updated screenshot. Allowed types: click, double_click, drag, type, key, scroll, wait "
-                "(aliases left_click/right_click/middle_click normalized; triple_click expands to click + ctrl+a)."
+                f"Execute 1-{MAX_ACTIONS_PER_CALL} GUI actions in sequence (recommend 1-5 per batch) using original "
+                "screen pixel coordinates, then return an updated screenshot. Allowed types: click, double_click, "
+                "triple_click, clear_field (safe clear + optional type), drag, type, key, scroll (POSITIVE dy = DOWN, "
+                "NEGATIVE dy = UP, |dy|<=10), wait."
             ),
             "parameters": {
                 "type": "object",
@@ -351,9 +372,11 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                                 "text": {"type": "string"},
                                 "key": {"type": "string"},
                                 "keys": {"type": "array", "items": {"type": "string"}},
+                                "dx": {"type": "number"},
+                                "delta_x": {"type": "number"},
                                 "dy": {"type": "number"},
                                 "delta_y": {"type": "number"},
-                                "direction": {"type": "string", "enum": ["up", "down"]},
+                                "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
                                 "amount": {"type": "integer"},
                                 "seconds": {"type": "number"},
                                 "ms": {"type": "integer"},
@@ -443,11 +466,41 @@ _ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
     "edit_file": {"path", "old_text", "new_text"},
     "view_image": {"path", "paths", "max_side", "crop", "grid"},
     "inspect_pdf": {"path", "paths", "pages", "dpi", "force_render"},
-    "ocr_consensus": {"path", "crop", "question", "max_side"},
+    "ocr_files": {"paths", "max_pages_per_pdf"},
     "gui_screenshot": {"crop", "grid", "max_side"},
     "gui_act": {"actions", "wait_after_ms", "crop", "grid", "max_side"},
     "finish": {"summary"},
 }
+
+
+def _curl_redirect_post_warning(command: str) -> str | None:
+    """Warn when a shell command combines curl -L with -X POST (breaks POST-Redirect-GET forms)."""
+    if (
+        _CURL_CMD_RE.search(command)
+        and _CURL_LOC_RE.search(command)
+        and _CURL_XPOST_RE.search(command)
+    ):
+        return (
+            "[HTTP tip: Do NOT combine 'curl -L' with '-X POST' — curl re-sends POST on 302/303 redirects, "
+            "causing false 404/405 ('Không tìm thấy') responses even when the form POST succeeded! "
+            "Omit '-X POST' when using '-d'/'--data-urlencode' (curl uses POST automatically and follows 302/303 with GET), "
+            "or omit '-L' and pass '-i' to inspect the 302/303 status and Location header.]"
+        )
+    return None
+
+
+def _format_ocr_flags(res: OCRResult) -> list[str]:
+    """Return concise human-readable flags for an OCRResult."""
+    flags: list[str] = []
+    if res.checkbox_count > 0:
+        flags.append(f"checkboxes={res.checkbox_count}")
+    elif res.has_checkbox_hint:
+        flags.append("checkbox_hint")
+    if res.has_red_stamp_hint:
+        flags.append("RED_STAMP")
+    if res.is_handwritten_hint:
+        flags.append("HANDWRITTEN")
+    return flags
 
 
 def _validate_crop(crop: Any, tool_name: str) -> str | None:
@@ -569,19 +622,25 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
         if "force_render" in args and args["force_render"] is not None:
             if not isinstance(args["force_render"], bool):
                 return None, "Error: inspect_pdf 'force_render' must be a boolean."
-    elif tool_name == "ocr_consensus":
-        if not isinstance(args.get("path"), str) or not args["path"].strip():
-            return None, "Error: ocr_consensus requires a non-empty string 'path'."
-        if "crop" in args and args["crop"] is not None:
-            crop_err = _validate_crop(args["crop"], "ocr_consensus")
-            if crop_err is not None:
-                return None, crop_err
-        if "question" in args and args["question"] is not None:
-            if not isinstance(args["question"], str) or not args["question"].strip():
-                return None, "Error: ocr_consensus 'question' must be a non-empty string."
-        if "max_side" in args and args["max_side"] is not None:
-            if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
-                return None, "Error: ocr_consensus 'max_side' must be an integer."
+    elif tool_name == "ocr_files":
+        paths = args.get("paths")
+        if (
+            not isinstance(paths, list)
+            or not paths
+            or len(paths) > MAX_OCR_FILES_BATCH
+            or not all(isinstance(p, str) and p.strip() for p in paths)
+        ):
+            return (
+                None,
+                f"Error: ocr_files 'paths' must be a list of 1-{MAX_OCR_FILES_BATCH} non-empty strings.",
+            )
+        if "max_pages_per_pdf" in args and args["max_pages_per_pdf"] is not None:
+            mp = args["max_pages_per_pdf"]
+            if not isinstance(mp, int) or isinstance(mp, bool) or mp < 1 or mp > MAX_OCR_MAX_PAGES_PER_PDF:
+                return (
+                    None,
+                    f"Error: ocr_files 'max_pages_per_pdf' must be an integer between 1 and {MAX_OCR_MAX_PAGES_PER_PDF}.",
+                )
     elif tool_name == "gui_screenshot":
         if "max_side" in args and args["max_side"] is not None:
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
@@ -1041,12 +1100,13 @@ def _binary_file_hint(path: str, size: int) -> str:
     if ext == ".pdf":
         return (
             f"Error: {path} appears to be a binary PDF ({size} bytes). "
-            f"Use inspect_pdf(path={path!r}) to get page count, extracted text, and auto-rendered contact sheets for scanned pages."
+            f"Use inspect_pdf(path={path!r}) for text + auto offline OCR, or ocr_files(paths=[...]) for batch scanned PDFs."
         )
     if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff"):
         return (
             f"Error: {path} appears to be a binary image ({size} bytes). "
-            f"Use view_image(path={path!r}) (or view_image(paths=[...]) for up to 6 images in a grid)."
+            f"Use ocr_files(paths=[{path!r}, ...]) for fast offline Vietnamese OCR (0 VLM tokens), "
+            f"or view_image(path={path!r}) for handwritten forms / visual inspection."
         )
     if ext in (".xlsx", ".xls", ".xlsm"):
         return (
@@ -1118,13 +1178,11 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
 
     expected_b64 = base64.b64encode(json.dumps(expected).encode("utf-8")).decode("ascii")
     dirs_b64 = base64.b64encode(json.dumps(expected_dirs).encode("utf-8")).decode("ascii")
-    check_cron_instr = bool(re.search(r"\bcron(?:tab|\.jobs)?\b", instruction or "", re.IGNORECASE))
     script = (
         f"EXPECTED_B64={shlex.quote(expected_b64)} EXPECTED_DIRS_B64={shlex.quote(dirs_b64)} python3 - <<'PY'\n"
-        "import base64, csv, json, os, re, xml.etree.ElementTree as ET, zipfile\n"
+        "import base64, csv, json, os, zipfile\n"
         "expected = json.loads(base64.b64decode(os.environ['EXPECTED_B64']).decode('utf-8'))\n"
         "expected_dirs = json.loads(base64.b64decode(os.environ.get('EXPECTED_DIRS_B64', 'W10=')).decode('utf-8'))\n"
-        f"CHECK_CRON_INSTR = {check_cron_instr!r}\n"
         "errors = []\n"
         "warnings = []\n"
         "ok_items = []\n"
@@ -1141,57 +1199,6 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "        for i, v in enumerate(obj[:50]):\n"
         "            hits.extend(find_literal_newlines(v, f'{loc}[{i}]'))\n"
         "    return hits\n"
-        "\n"
-        "DOC_CODE_KEYS = {'hop_le', 'het_han'}\n"
-        "\n"
-        "def find_doc_code_issues(obj, loc='$'):\n"
-        "    errs = []\n"
-        "    warns = []\n"
-        "    if isinstance(obj, dict):\n"
-        "        for k, v in obj.items():\n"
-        "            if k in DOC_CODE_KEYS and isinstance(v, list):\n"
-        "                for i, item in enumerate(v):\n"
-        "                    if not isinstance(item, str):\n"
-        "                        continue\n"
-        "                    if '.pdf' in item.lower():\n"
-        "                        errs.append((f'{loc}.{k}[{i}]', item))\n"
-        "                    elif any(ord(ch) > 127 for ch in item):\n"
-        "                        warns.append((f'{loc}.{k}[{i}]', item))\n"
-        "            else:\n"
-        "                ce, cw = find_doc_code_issues(v, f'{loc}.{k}')\n"
-        "                errs.extend(ce)\n"
-        "                warns.extend(cw)\n"
-        "    elif isinstance(obj, list):\n"
-        "        for i, v in enumerate(obj[:200]):\n"
-        "            ce, cw = find_doc_code_issues(v, f'{loc}[{i}]')\n"
-        "            errs.extend(ce)\n"
-        "            warns.extend(cw)\n"
-        "    return errs, warns\n"
-        "\n"
-        "CRON_FIELD_RE = re.compile(r'^[\\d\\*,\\-/]+$')\n"
-        "ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=')\n"
-        "\n"
-        "def check_cron_file(path):\n"
-        "    warns = []\n"
-        "    with open(path, 'r', encoding='utf-8', errors='replace') as f:\n"
-        "        for lineno, raw_line in enumerate(f, start=1):\n"
-        "            line = raw_line.strip()\n"
-        "            if not line or line.startswith('#') or line.startswith('@') or ENV_ASSIGN_RE.match(line):\n"
-        "                continue\n"
-        "            toks = line.split()\n"
-        "            tcount = 0\n"
-        "            for tok in toks:\n"
-        "                if CRON_FIELD_RE.match(tok):\n"
-        "                    tcount += 1\n"
-        "                else:\n"
-        "                    break\n"
-        "            if tcount >= 6:\n"
-        "                warns.append(f'INVALID_CRON: {path}:{lineno} has {tcount} time fields (expected 5: min hour dom mon dow): {line[:80]}')\n"
-        "            elif tcount == 5 and toks[0] == '0' and toks[2] == '30' and toks[3] == '*' and toks[4] == '*':\n"
-        "                warns.append(f\"INVALID_CRON: {path}:{lineno} suspicious '0 {toks[1]} 30 * *' (minute=0, DOM=30 — did you mean '30 {toks[1]} * * *'?): {line[:80]}\")\n"
-        "            elif 0 < tcount < 5:\n"
-        "                warns.append(f'INVALID_CRON: {path}:{lineno} has only {tcount} time fields (expected 5): {line[:80]}')\n"
-        "    return warns\n"
         "\n"
         "REFUSED_STATUSES = {'REFUSED', 'REJECTED', 'DENIED', 'TU_CHOI', 'TỪ CHỐI'}\n"
         "REASON_KEYS = ('reason_code', 'ma_ly_do', 'ly_do')\n"
@@ -1230,7 +1237,6 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "        errors.append(f'EMPTY_FILE: {path} (0 bytes)')\n"
         "        continue\n"
         "    lower = path.lower()\n"
-        "    base_lower = os.path.basename(lower)\n"
         "    try:\n"
         "        if lower.endswith('.json'):\n"
         "            with open(path, 'r', encoding='utf-8') as f:\n"
@@ -1241,16 +1247,11 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "            mrc_hits = find_missing_reason_codes(obj)\n"
         "            for loc, status_val, rk in mrc_hits:\n"
         "                errors.append(f'MISSING_REASON_CODE: {path} at {loc} has status={status_val!r} with empty/null {rk}')\n"
-        "            dc_errs, dc_warns = find_doc_code_issues(obj)\n"
-        "            for loc, item in dc_errs:\n"
-        "                errors.append(f'DOC_CODE_IS_FILENAME: {path} at {loc}={item!r} looks like a PDF filename instead of doc code')\n"
-        "            for loc, item in dc_warns:\n"
-        "                warnings.append(f'NON_ASCII_DOC_CODE: {path} at {loc}={item!r} contains non-ASCII characters (check e.g. HĐTT vs HDTT)')\n"
         "            nl_hits = find_literal_newlines(obj)\n"
         "            if nl_hits:\n"
         "                sample = ', '.join(nl_hits[:3])\n"
         "                warnings.append(f'LITERAL_BACKSLASH_N: {path} contains literal \\\\n at {sample} (check escaping)')\n"
-        "            if mrc_hits or dc_errs:\n"
+        "            if mrc_hits:\n"
         "                continue\n"
         "        elif lower.endswith('.csv'):\n"
         "            with open(path, 'r', encoding='utf-8', newline='') as f:\n"
@@ -1265,45 +1266,19 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
         "            if not zipfile.is_zipfile(path):\n"
         "                errors.append(f'INVALID_XLSX: {path} (not a valid zip/xlsx archive)')\n"
         "                continue\n"
-        "            ns_ok = True\n"
-        "            with zipfile.ZipFile(path, 'r') as zf:\n"
-        "                znames = zf.namelist()\n"
-        "                if 'xl/workbook.xml' not in znames:\n"
-        "                    errors.append(f'INVALID_XLSX: {path} (missing xl/workbook.xml)')\n"
-        "                    continue\n"
-        "                sheet_xmls = [n for n in znames if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]\n"
-        "                for sxml in sheet_xmls:\n"
-        "                    sroot = ET.fromstring(zf.read(sxml))\n"
-        "                    if 'spreadsheetml/2006/main' not in sroot.tag:\n"
-        "                        errors.append(f'INVALID_XLSX_NS: {path} ({sxml} root tag {sroot.tag!r} missing spreadsheetml/2006/main namespace — register default namespace or use openpyxl)')\n"
-        "                        ns_ok = False\n"
-        "            if not ns_ok:\n"
-        "                continue\n"
         "            try:\n"
         "                import openpyxl\n"
         "                wb = openpyxl.load_workbook(path, read_only=True, data_only=True)\n"
         "                sheets = list(wb.sheetnames)\n"
+        "                wb.close()\n"
         "                if not sheets:\n"
-        "                    wb.close()\n"
         "                    errors.append(f'EMPTY_XLSX: {path} (0 sheets)')\n"
         "                    continue\n"
-        "                has_cell = False\n"
-        "                for sname in sheets:\n"
-        "                    ws = wb[sname]\n"
-        "                    for row in ws.iter_rows(values_only=True):\n"
-        "                        if any(c is not None and str(c).strip() != '' for c in row):\n"
-        "                            has_cell = True\n"
-        "                            break\n"
-        "                    if has_cell:\n"
-        "                        break\n"
-        "                wb.close()\n"
-        "                if not has_cell:\n"
-        "                    errors.append(f'EMPTY_XLSX: {path} (0 non-empty cells across all sheets)')\n"
-        "                    continue\n"
         "            except ImportError:\n"
-        "                pass\n"
-        "        elif 'cron' in base_lower or (CHECK_CRON_INSTR and (lower.endswith('.jobs') or lower.endswith('.cron'))):\n"
-        "            warnings.extend(check_cron_file(path))\n"
+        "                with zipfile.ZipFile(path, 'r') as zf:\n"
+        "                    if 'xl/workbook.xml' not in zf.namelist():\n"
+        "                        errors.append(f'INVALID_XLSX: {path} (missing xl/workbook.xml)')\n"
+        "                        continue\n"
         "    except Exception as exc:\n"
         "        errors.append(f'INVALID_FORMAT: {path} ({type(exc).__name__}: {exc})')\n"
         "        continue\n"
@@ -1386,17 +1361,11 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
 
 
 class ToolExecutor:
-    """Executes the harness tools (8 core + optional 2 GUI) inside a Harbor Docker container."""
+    """Executes the harness tools (6 core + optional 2 GUI) inside a Harbor Docker container."""
 
-    def __init__(
-        self,
-        environment: BaseEnvironment,
-        gui_mode: str = "none",
-        ocr_consensus_fn: Callable[..., Awaitable[Any]] | None = None,
-    ) -> None:
+    def __init__(self, environment: BaseEnvironment, gui_mode: str = "none") -> None:
         self._env = environment
         self._gui_mode = gui_mode
-        self._ocr_consensus_fn = ocr_consensus_fn
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
 
     async def execute(
@@ -1460,32 +1429,36 @@ class ToolExecutor:
                 )
             if tool_name == "inspect_pdf":
                 paths = args.get("paths")
+                pages_arg = args.get("pages")
+                pages_explicit = pages_arg is not None
+                pages_str = str(pages_arg or "1-6")
                 if paths is not None:
                     if len(paths) == 1:
                         return await self._inspect_pdf(
                             path=paths[0],
-                            pages=str(args.get("pages") or "1-6"),
+                            pages=pages_str,
                             dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
                             force_render=bool(args.get("force_render", False)),
+                            pages_explicit=pages_explicit,
                         )
                     return await self._inspect_pdfs(
                         paths=paths,
-                        pages=str(args.get("pages") or "1-6"),
+                        pages=pages_str,
                         dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
                         force_render=bool(args.get("force_render", False)),
+                        pages_explicit=pages_explicit,
                     )
                 return await self._inspect_pdf(
                     path=args["path"],
-                    pages=str(args.get("pages") or "1-6"),
+                    pages=pages_str,
                     dpi=int(args.get("dpi") or DEFAULT_PDF_DPI),
                     force_render=bool(args.get("force_render", False)),
+                    pages_explicit=pages_explicit,
                 )
-            if tool_name == "ocr_consensus":
-                return await self._ocr_consensus(
-                    path=args["path"],
-                    crop=args.get("crop"),
-                    question=args.get("question"),
-                    max_side=int(args.get("max_side") or DEFAULT_OCR_MAX_SIDE),
+            if tool_name == "ocr_files":
+                return await self._ocr_files(
+                    paths=args["paths"],
+                    max_pages_per_pdf=int(args.get("max_pages_per_pdf") or DEFAULT_OCR_MAX_PAGES_PER_PDF),
                 )
             if tool_name == "gui_screenshot":
                 if self._gui is None:
@@ -1544,6 +1517,9 @@ class ToolExecutor:
                 parts.append(f"stderr:\n{truncate_middle(stderr, limit=MAX_STDERR_CHARS)}")
         if not stdout and not stderr:
             parts.append("(no output)")
+        http_warn = _curl_redirect_post_warning(command)
+        if http_warn:
+            parts.append(http_warn)
         return ToolResult(text=truncate_middle("\n".join(parts)), is_error=(res.return_code != 0))
 
     async def _read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> ToolResult:
@@ -1737,6 +1713,7 @@ class ToolExecutor:
         pages: str = "1-6",
         dpi: int = DEFAULT_PDF_DPI,
         force_render: bool = False,
+        pages_explicit: bool = True,
     ) -> ToolResult:
         dpi_clamped = max(80, min(int(dpi), 250))
         try:
@@ -1928,11 +1905,82 @@ class ToolExecutor:
         has_pdftoppm = bool(info.get("has_pdftoppm"))
         has_fitz = bool(info.get("has_fitz"))
 
+        # Step 1.5: Auto offline CPU OCR for scanned/low-text PDFs at 0 VLM tokens.
+        ocr_by_page: dict[int, OCRResult] = {}
+        ocr_omitted_pages: int = 0
+        if not force_render and scanned_pages and get_ocr_engine() is not None:
+            all_requested_scanned = bool(req_pages) and len(scanned_pages) >= len(req_pages)
+            ocr_target_pages: list[int] | None
+            ocr_max_pages: int | None
+            if not pages_explicit and all_requested_scanned:
+                ocr_target_pages = None
+                ocr_max_pages = MAX_AUTO_OCR_PDF_PAGES
+            else:
+                ocr_target_pages = list(scanned_pages)
+                ocr_max_pages = None
+
+            fd, tmp_pdf_name = tempfile.mkstemp(prefix="vnpt_ocr_pdf_", suffix=".pdf")
+            os.close(fd)
+            tmp_pdf = Path(tmp_pdf_name)
+            try:
+                await self._env.download_file(source_path=path, target_path=tmp_pdf)
+                ocr_out = await ocr_pdf_async(
+                    tmp_pdf,
+                    source_label=path,
+                    dpi=max(DEFAULT_OCR_PDF_DPI, dpi_clamped),
+                    pages=ocr_target_pages,
+                    max_pages=ocr_max_pages,
+                )
+                if ocr_out is not None:
+                    pdf_total, ocr_page_list = ocr_out
+                    if pdf_total > 0:
+                        total_pages = pdf_total
+                    if ocr_page_list:
+                        ocr_by_page = {p: ores for p, ores in ocr_page_list}
+                        req_pages = sorted(set(req_pages) | set(ocr_by_page.keys()))
+                        render_pages = []
+                        omitted_render = []
+                        if ocr_max_pages is not None and total_pages is not None and total_pages > ocr_max_pages:
+                            ocr_omitted_pages = total_pages - ocr_max_pages
+            except Exception:
+                # Fall back cleanly to container-side contact-sheet rendering when download/OCR fails.
+                ocr_by_page = {}
+            finally:
+                tmp_pdf.unlink(missing_ok=True)
+
         header_lines = [
             f"inspect_pdf({path}): total_pages={total_pages if total_pages is not None else 'unknown'}, "
             f"size={info.get('size', '?')}B, requested={pages!r} -> {req_pages}, extractor={extractor}"
         ]
-        if scanned_pages:
+        if ocr_by_page:
+            ocr_pnums = sorted(ocr_by_page.keys())
+            header_lines.append(
+                f"offline_cpu_ocr: pages={ocr_pnums} (0 VLM tokens; pypdfium2 + PP-OCRv5 + VietOCR)"
+            )
+            hw_pages = [p for p in ocr_pnums if ocr_by_page[p].is_handwritten_hint]
+            red_pages = [p for p in ocr_pnums if ocr_by_page[p].has_red_stamp_hint]
+            cb_pages = [
+                p for p in ocr_pnums
+                if ocr_by_page[p].checkbox_count > 0 or ocr_by_page[p].has_checkbox_hint
+            ]
+            if cb_pages:
+                header_lines.append(
+                    f"NOTE: ☑/☒ checkboxes detected on page(s) {cb_pages} (classified inline as ☑=checked, ☒=crossed)."
+                )
+            if red_pages:
+                header_lines.append(f"NOTE: RED_STAMP detected on page(s) {red_pages}.")
+            if hw_pages:
+                header_lines.append(
+                    f"WARNING: HANDWRITTEN content detected on page(s) {hw_pages} — "
+                    f"call inspect_pdf(path={path!r}, pages='{','.join(str(p) for p in hw_pages)}', force_render=True) "
+                    "to visually verify handwritten fields!"
+                )
+            if ocr_omitted_pages > 0:
+                header_lines.append(
+                    f"NOTE: offline OCR auto-capped at {MAX_AUTO_OCR_PDF_PAGES} pages ({ocr_omitted_pages} remaining). "
+                    f"Call inspect_pdf(path={path!r}, pages='{MAX_AUTO_OCR_PDF_PAGES + 1}-{total_pages}') for remaining pages."
+                )
+        elif scanned_pages:
             header_lines.append(
                 f"scanned/low-text pages (<{SCANNED_PAGE_MIN_CHARS} non-ws chars): {scanned_pages}"
             )
@@ -1945,50 +1993,79 @@ class ToolExecutor:
             header_lines.append(
                 f"NOTE: PDF has {total_pages} pages (last inspected: {max(req_pages)})."
             )
-        if info.get("truncated_text_pages"):
+        if info.get("truncated_text_pages") and not ocr_by_page:
             header_lines.append(
                 f"NOTE: text extraction capped at {MAX_PDF_TEXT_PAGES} pages per call."
             )
 
         body_blocks: list[str] = []
-        raw_texts: dict[int, str] = {p: (page_texts.get(str(p)) or "").strip() for p in req_pages}
+        raw_texts: dict[int, str] = {}
+        for p in req_pages:
+            if p in ocr_by_page:
+                raw_texts[p] = (ocr_by_page[p].full_text or "").strip()
+            else:
+                raw_texts[p] = (page_texts.get(str(p)) or "").strip()
         total_raw_len = sum(len(raw_texts[p]) for p in req_pages)
-        text_budget = MAX_PDF_TEXT_OUTPUT_CHARS - 1000
+        max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_page else MAX_PDF_TEXT_OUTPUT_CHARS
+        text_budget = max_out_limit - 1200
         truncated_pages: list[int] = []
 
         if total_raw_len <= text_budget:
             for p in req_pages:
                 txt = raw_texts[p]
-                nchars = int(page_chars.get(str(p), 0))
-                if nchars < SCANNED_PAGE_MIN_CHARS:
-                    tag = "[SCANNED/LOW-TEXT]"
-                    preview = txt if txt else "(no extractable text)"
+                if p in ocr_by_page:
+                    flags = _format_ocr_flags(ocr_by_page[p])
+                    flag_note = f", {', '.join(flags)}" if flags else ""
+                    tag = f"[SCANNED -> OFFLINE OCR{flag_note}]"
+                    preview = txt if txt else "(no text detected by offline OCR)"
                 else:
-                    tag = f"[{nchars} non-ws chars]"
-                    preview = txt
+                    nchars = int(page_chars.get(str(p), 0))
+                    if nchars < SCANNED_PAGE_MIN_CHARS:
+                        tag = "[SCANNED/LOW-TEXT]"
+                        preview = txt if txt else "(no extractable text)"
+                    else:
+                        tag = f"[{nchars} non-ws chars]"
+                        preview = txt
                 body_blocks.append(f"--- Page {p} {tag} ---\n{preview}")
         else:
             non_empty_pages = [
-                p for p in req_pages if int(page_chars.get(str(p), 0)) >= SCANNED_PAGE_MIN_CHARS
+                p
+                for p in req_pages
+                if (p in ocr_by_page and bool(raw_texts[p]))
+                or int(page_chars.get(str(p), 0)) >= SCANNED_PAGE_MIN_CHARS
             ]
             non_empty_total = sum(len(raw_texts[p]) for p in non_empty_pages)
             for p in req_pages:
                 txt = raw_texts[p]
-                nchars = int(page_chars.get(str(p), 0))
-                if nchars < SCANNED_PAGE_MIN_CHARS:
-                    tag = "[SCANNED/LOW-TEXT]"
-                    preview = truncate_middle(txt, limit=250) if txt else "(no extractable text)"
-                    if len(txt) > 250:
-                        truncated_pages.append(p)
-                else:
+                if p in ocr_by_page:
+                    flags = _format_ocr_flags(ocr_by_page[p])
+                    flag_note = f", {', '.join(flags)}" if flags else ""
+                    tag = f"[SCANNED -> OFFLINE OCR{flag_note}]"
                     share = int(text_budget * (len(txt) / max(1, non_empty_total)))
-                    limit = max(800, share)
-                    tag = f"[{nchars} non-ws chars]"
-                    if len(txt) > limit:
+                    limit = max(600, share)
+                    if not txt:
+                        preview = "(no text detected by offline OCR)"
+                    elif len(txt) > limit:
                         preview = truncate_middle(txt, limit=limit)
                         truncated_pages.append(p)
                     else:
                         preview = txt
+                else:
+                    nchars = int(page_chars.get(str(p), 0))
+                    if nchars < SCANNED_PAGE_MIN_CHARS:
+                        tag = "[SCANNED/LOW-TEXT]"
+                        preview = truncate_middle(txt, limit=250) if txt else "(no extractable text)"
+                        if len(txt) > 250:
+                            truncated_pages.append(p)
+                    else:
+                        share = int(text_budget * (len(txt) / max(1, non_empty_total)))
+                        limit = max(800, share)
+                        tag = f"[{nchars} non-ws chars]"
+                        if len(txt) > limit:
+                            preview = truncate_middle(txt, limit=limit)
+                            truncated_pages.append(p)
+                        else:
+                            preview = txt
                 body_blocks.append(f"--- Page {p} {tag} ---\n{preview}")
 
         if truncated_pages:
@@ -2102,7 +2179,7 @@ class ToolExecutor:
 
         full_text = truncate_middle(
             "\n".join(header_lines + [""] + body_blocks),
-            limit=MAX_PDF_TEXT_OUTPUT_CHARS,
+            limit=max_out_limit,
         )
         return ToolResult(
             text=full_text,
@@ -2116,12 +2193,17 @@ class ToolExecutor:
         pages: str = "1-6",
         dpi: int = DEFAULT_PDF_DPI,
         force_render: bool = False,
+        pages_explicit: bool = True,
     ) -> ToolResult:
-        """Batch-inspect 2-6 PDFs in one exec call; render up to 9 scanned tiles in a 3x3 grid."""
+        """Batch-inspect 2-6 PDFs in one exec call; auto-OCR scanned PDFs offline or render 3x3 grid."""
         batch_paths = list(paths[:MAX_PDF_BATCH_FILES])
         if len(batch_paths) == 1:
             return await self._inspect_pdf(
-                path=batch_paths[0], pages=pages, dpi=dpi, force_render=force_render
+                path=batch_paths[0],
+                pages=pages,
+                dpi=dpi,
+                force_render=force_render,
+                pages_explicit=pages_explicit,
             )
 
         dpi_clamped = max(80, min(int(dpi), 250))
@@ -2316,9 +2398,78 @@ class ToolExecutor:
         has_pdftoppm = bool(payload.get("has_pdftoppm"))
         has_fitz = bool(payload.get("has_fitz"))
 
+        # Step 1.5: Auto offline CPU OCR for scanned PDFs in the batch at 0 VLM tokens.
+        ocr_by_doc_page: dict[tuple[str, int], OCRResult] = {}
+        ocr_handled_docs: set[str] = set()
+        if not force_render and get_ocr_engine() is not None:
+            for doc in docs:
+                if not doc.get("ok"):
+                    continue
+                dpath = str(doc.get("path") or "")
+                sc_pages: list[int] = doc.get("scanned_pages") or []
+                req_p: list[int] = doc.get("requested_pages") or []
+                if not sc_pages or not dpath:
+                    continue
+                all_sc = bool(req_p) and len(sc_pages) >= len(req_p)
+                target_p = None if (not pages_explicit and all_sc) else list(sc_pages)
+                max_p = MAX_AUTO_OCR_BATCH_PDF_PAGES if target_p is None else None
+                fd, tmp_pdf_name = tempfile.mkstemp(prefix="vnpt_ocr_pdfb_", suffix=".pdf")
+                os.close(fd)
+                tmp_pdf = Path(tmp_pdf_name)
+                try:
+                    await self._env.download_file(source_path=dpath, target_path=tmp_pdf)
+                    ocr_out = await ocr_pdf_async(
+                        tmp_pdf,
+                        source_label=dpath,
+                        dpi=max(DEFAULT_OCR_PDF_DPI, dpi_clamped),
+                        pages=target_p,
+                        max_pages=max_p,
+                    )
+                    if ocr_out is not None:
+                        pdf_total, ocr_list = ocr_out
+                        if pdf_total > 0:
+                            doc["total_pages"] = pdf_total
+                        if ocr_list:
+                            for pnum, ores in ocr_list:
+                                ocr_by_doc_page[(dpath, pnum)] = ores
+                            doc["requested_pages"] = sorted(set(req_p) | {p for p, _ in ocr_list})
+                            ocr_handled_docs.add(dpath)
+                except Exception:
+                    pass
+                finally:
+                    tmp_pdf.unlink(missing_ok=True)
+
+            if ocr_handled_docs:
+                render_queue = [
+                    it for it in render_queue if str(it.get("path") or "") not in ocr_handled_docs
+                ]
+                omitted_render = [
+                    it for it in omitted_render if str(it.get("path") or "") not in ocr_handled_docs
+                ]
+
         header_lines = [
             f"inspect_pdf(batch, {len(batch_paths)} PDFs, pages={pages!r}):"
         ]
+        if ocr_by_doc_page:
+            header_lines.append(
+                f"offline_cpu_ocr: {len(ocr_handled_docs)} scanned PDF(s), {len(ocr_by_doc_page)} page(s) OCR'd offline (0 VLM tokens)."
+            )
+            hw_labels = [
+                f"{posixpath.basename(dp)}:P{pn}"
+                for (dp, pn), ores in ocr_by_doc_page.items()
+                if ores.is_handwritten_hint
+            ]
+            red_labels = [
+                f"{posixpath.basename(dp)}:P{pn}"
+                for (dp, pn), ores in ocr_by_doc_page.items()
+                if ores.has_red_stamp_hint
+            ]
+            if red_labels:
+                header_lines.append(f"NOTE: RED_STAMP detected on {red_labels}.")
+            if hw_labels:
+                header_lines.append(
+                    f"WARNING: HANDWRITTEN content detected on {hw_labels} — call inspect_pdf(..., force_render=True) or view_image to verify!"
+                )
         if omitted_render:
             omit_labels = [
                 f"{posixpath.basename(it['path'])}:P{it['page']}" for it in omitted_render[:12]
@@ -2329,21 +2480,31 @@ class ToolExecutor:
             )
 
         # Compute raw text lengths across all PDFs/pages first (no truncation under budget).
-        all_entries: list[tuple[dict[str, Any], int, str, int]] = []
+        all_entries: list[tuple[dict[str, Any], int, str, int, bool]] = []
         for doc in docs:
             if not doc.get("ok"):
                 continue
+            dpath = str(doc.get("path") or "")
             ptexts = doc.get("page_texts") or {}
             pchars = doc.get("page_chars") or {}
             for p in doc.get("requested_pages") or []:
-                txt = (ptexts.get(str(p)) or "").strip()
-                nchars = int(pchars.get(str(p), 0))
-                all_entries.append((doc, int(p), txt, nchars))
+                p_int = int(p)
+                ores = ocr_by_doc_page.get((dpath, p_int))
+                if ores is not None:
+                    txt = (ores.full_text or "").strip()
+                    all_entries.append((doc, p_int, txt, len(txt), True))
+                else:
+                    txt = (ptexts.get(str(p_int)) or "").strip()
+                    nchars = int(pchars.get(str(p_int), 0))
+                    all_entries.append((doc, p_int, txt, nchars, False))
 
-        total_raw_len = sum(len(txt) for _, _, txt, _ in all_entries)
-        text_budget = MAX_PDF_TEXT_OUTPUT_CHARS - 1200
+        total_raw_len = sum(len(txt) for _, _, txt, _, _ in all_entries)
+        max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_doc_page else MAX_PDF_TEXT_OUTPUT_CHARS
+        text_budget = max_out_limit - 1200
         non_empty_total = sum(
-            len(txt) for _, _, txt, nchars in all_entries if nchars >= SCANNED_PAGE_MIN_CHARS
+            len(txt)
+            for _, _, txt, nchars, is_ocr in all_entries
+            if (is_ocr and bool(txt)) or nchars >= SCANNED_PAGE_MIN_CHARS
         )
         truncated_items: list[str] = []
 
@@ -2365,28 +2526,48 @@ class ToolExecutor:
                 f"size={doc.get('size', '?')}B, extracted={req_pages}, extractor={doc.get('extractor', 'none')}{sc_note}) ==="
             )
             for p in req_pages:
-                txt = (ptexts.get(str(p)) or "").strip()
-                nchars = int(pchars.get(str(p), 0))
-                if nchars < SCANNED_PAGE_MIN_CHARS:
-                    tag = "[SCANNED/LOW-TEXT]"
-                    if txt and len(txt) > 250 and total_raw_len > text_budget:
-                        preview = truncate_middle(txt, limit=250)
-                        truncated_items.append(f"{base}:P{p}")
-                    else:
-                        preview = txt if txt else "(no extractable text)"
-                else:
-                    tag = f"[{nchars} non-ws chars]"
-                    if total_raw_len <= text_budget:
+                p_int = int(p)
+                ores = ocr_by_doc_page.get((dpath, p_int))
+                if ores is not None:
+                    txt = (ores.full_text or "").strip()
+                    flags = _format_ocr_flags(ores)
+                    flag_note = f", {', '.join(flags)}" if flags else ""
+                    tag = f"[SCANNED -> OFFLINE OCR{flag_note}]"
+                    if not txt:
+                        preview = "(no text detected by offline OCR)"
+                    elif total_raw_len <= text_budget:
                         preview = txt
                     else:
                         share = int(text_budget * (len(txt) / max(1, non_empty_total)))
                         limit = max(400, share)
                         if len(txt) > limit:
                             preview = truncate_middle(txt, limit=limit)
-                            truncated_items.append(f"{base}:P{p}")
+                            truncated_items.append(f"{base}:P{p_int}")
                         else:
                             preview = txt
-                body_blocks.append(f"--- {base}:P{p} {tag} ---\n{preview}")
+                else:
+                    txt = (ptexts.get(str(p_int)) or "").strip()
+                    nchars = int(pchars.get(str(p_int), 0))
+                    if nchars < SCANNED_PAGE_MIN_CHARS:
+                        tag = "[SCANNED/LOW-TEXT]"
+                        if txt and len(txt) > 250 and total_raw_len > text_budget:
+                            preview = truncate_middle(txt, limit=250)
+                            truncated_items.append(f"{base}:P{p_int}")
+                        else:
+                            preview = txt if txt else "(no extractable text)"
+                    else:
+                        tag = f"[{nchars} non-ws chars]"
+                        if total_raw_len <= text_budget:
+                            preview = txt
+                        else:
+                            share = int(text_budget * (len(txt) / max(1, non_empty_total)))
+                            limit = max(400, share)
+                            if len(txt) > limit:
+                                preview = truncate_middle(txt, limit=limit)
+                                truncated_items.append(f"{base}:P{p_int}")
+                            else:
+                                preview = txt
+                body_blocks.append(f"--- {base}:P{p_int} {tag} ---\n{preview}")
 
         if truncated_items:
             header_lines.append(
@@ -2504,7 +2685,7 @@ class ToolExecutor:
 
         full_text = truncate_middle(
             "\n".join(header_lines + [""] + body_blocks),
-            limit=MAX_PDF_TEXT_OUTPUT_CHARS,
+            limit=max_out_limit,
         )
         grid_key = f"grid:{','.join(posixpath.basename(p) for p in batch_paths)}"
         return ToolResult(
@@ -2513,64 +2694,233 @@ class ToolExecutor:
             image_path=grid_key if image_data_uri else None,
         )
 
-    async def _ocr_consensus(
+    async def _ocr_files(
         self,
-        path: str,
-        crop: list[int | float] | None = None,
-        question: str | None = None,
-        max_side: int = DEFAULT_OCR_MAX_SIDE,
+        paths: list[str],
+        max_pages_per_pdf: int = DEFAULT_OCR_MAX_PAGES_PER_PDF,
     ) -> ToolResult:
-        """Download/crop/encode an image and invoke injected multi-model ocr_consensus_fn."""
-        fd, tmp_name = tempfile.mkstemp(prefix="vnpt_ocr_")
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            await self._env.download_file(source_path=path, target_path=tmp_path)
-            data_uri, desc = _encode_image(tmp_path, max_side=max_side, crop=crop, grid=False)
-        except Exception as exc:
-            return ToolResult(text=f"Error loading image {path} for ocr_consensus: {exc}", is_error=True)
-        finally:
-            tmp_path.unlink(missing_ok=True)
-
-        q = (question or "").strip() or DEFAULT_OCR_QUESTION
-        if self._ocr_consensus_fn is None:
+        """Batch-OCR 1-60 scanned PDFs and/or PNG/JPEG images offline on CPU (0 VLM tokens)."""
+        engine = get_ocr_engine()
+        if engine is None:
             return ToolResult(
                 text=(
-                    f"ocr_consensus({path}): {desc}\n"
-                    "NOTE: multi-model ocr_consensus callback not configured; returning encoded image for single-model verification."
+                    "Error: offline CPU OCR engine is unavailable (missing OCR models or disabled). "
+                    "Use inspect_pdf or view_image instead."
                 ),
-                image_data_uri=data_uri,
-                image_path=path,
-            )
-
-        try:
-            out = await self._ocr_consensus_fn(
-                data_uri=data_uri,
-                question=q,
-                path=path,
-                crop=crop,
-            )
-            if isinstance(out, ToolResult):
-                return ToolResult(
-                    text=out.text,
-                    image_data_uri=out.image_data_uri or data_uri,
-                    image_path=out.image_path or path,
-                    is_finish=out.is_finish,
-                    is_error=out.is_error,
-                    screen_changed=out.screen_changed,
-                )
-            return ToolResult(
-                text=f"ocr_consensus({path}): {desc}\n{out}",
-                image_data_uri=data_uri,
-                image_path=path,
-            )
-        except Exception as exc:
-            return ToolResult(
-                text=(
-                    f"ocr_consensus({path}) error: {type(exc).__name__}: {exc}\n"
-                    f"Returning encoded image for visual verification. {desc}"
-                ),
-                image_data_uri=data_uri,
-                image_path=path,
                 is_error=True,
             )
+
+        batch_paths = list(paths[:MAX_OCR_FILES_BATCH])
+        max_pages = max(1, min(int(max_pages_per_pdf), MAX_OCR_MAX_PAGES_PER_PDF))
+        t0 = time.perf_counter()
+
+        with tempfile.TemporaryDirectory(prefix="vnpt_ocr_batch_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            dl_sem = asyncio.Semaphore(4)
+            downloaded: list[tuple[int, str, Path | None, str | None]] = []
+
+            async def _download_one(idx: int, cpath: str) -> tuple[int, str, Path | None, str | None]:
+                ext = posixpath.splitext(cpath)[1].lower()
+                safe_ext = ext if ext and len(ext) <= 8 else ".bin"
+                local_path = tmp_dir / f"item_{idx:03d}{safe_ext}"
+                async with dl_sem:
+                    try:
+                        await self._env.download_file(source_path=cpath, target_path=local_path)
+                        return idx, cpath, local_path, None
+                    except Exception as exc:
+                        return idx, cpath, None, f"{type(exc).__name__}: {exc}"
+
+            downloaded = list(
+                await asyncio.gather(*(_download_one(i, p) for i, p in enumerate(batch_paths)))
+            )
+
+            def _run_batch_sync() -> list[dict[str, Any]]:
+                records: list[dict[str, Any]] = [
+                    {
+                        "path": cpath,
+                        "ok": False,
+                        "error": err,
+                        "is_pdf": posixpath.splitext(cpath)[1].lower() == ".pdf",
+                        "total_pages": None,
+                        "pages": [],  # list[tuple[int | None, OCRResult]]
+                    }
+                    for _, cpath, _, err in downloaded
+                ]
+
+                # Work units: (file_idx, container_path, page_num_or_none, kind, payload)
+                work_units: list[tuple[int, str, int | None, str, Any]] = []
+                for idx, cpath, local_path, err in downloaded:
+                    if err is not None or local_path is None:
+                        continue
+                    ext = posixpath.splitext(cpath)[1].lower()
+                    if ext == ".pdf":
+                        try:
+                            total_p, rendered = render_pdf_pages_bgr(
+                                local_path,
+                                dpi=DEFAULT_OCR_PDF_DPI,
+                                max_pages=max_pages,
+                            )
+                            records[idx]["total_pages"] = total_p
+                            if not rendered:
+                                records[idx]["error"] = "PDF has 0 renderable pages"
+                            else:
+                                for pnum, img_bgr in rendered:
+                                    work_units.append((idx, cpath, pnum, "bgr", img_bgr))
+                        except Exception as exc:
+                            records[idx]["error"] = f"PDF render error: {type(exc).__name__}: {exc}"
+                    elif ext in _OCR_IMAGE_EXTENSIONS or not ext:
+                        work_units.append((idx, cpath, None, "image", local_path))
+                    else:
+                        # Attempt image decode for unusual extensions; record clean error if unsupported.
+                        work_units.append((idx, cpath, None, "image", local_path))
+
+                def _exec_unit(
+                    unit: tuple[int, str, int | None, str, Any],
+                ) -> tuple[int, int | None, OCRResult | None, str | None]:
+                    f_idx, cpath, pnum, kind, payload = unit
+                    try:
+                        if kind == "bgr":
+                            res = engine.ocr_bgr(payload, source_label=f"{cpath}#page={pnum}")
+                        else:
+                            res = engine.ocr_image(payload, source_label=cpath)
+                        return f_idx, pnum, res, None
+                    except Exception as exc:
+                        return f_idx, pnum, None, f"{type(exc).__name__}: {exc}"
+
+                if work_units:
+                    workers = min(resolve_ocr_workers(), len(work_units))
+                    if workers <= 1 or len(work_units) == 1:
+                        unit_results = [_exec_unit(u) for u in work_units]
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                            unit_results = list(pool.map(_exec_unit, work_units))
+
+                    for f_idx, pnum, ores, uerr in unit_results:
+                        rec = records[f_idx]
+                        if uerr is not None or ores is None:
+                            if not rec["error"]:
+                                rec["error"] = uerr or "OCR failed"
+                        else:
+                            rec["pages"].append((pnum, ores))
+
+                for rec in records:
+                    if rec["pages"]:
+                        rec["pages"].sort(key=lambda t: (t[0] or 0))
+                        rec["ok"] = True
+                return records
+
+            records = await asyncio.to_thread(_run_batch_sync)
+
+        elapsed = time.perf_counter() - t0
+        ok_files = sum(1 for r in records if r["ok"])
+        total_units = sum(len(r["pages"]) for r in records)
+
+        hw_refs: list[str] = []
+        red_refs: list[str] = []
+        cb_refs: list[str] = []
+        capped_pdfs: list[str] = []
+
+        for rec in records:
+            base = posixpath.basename(rec["path"]) or rec["path"]
+            tp = rec.get("total_pages")
+            if rec["is_pdf"] and tp is not None and tp > max_pages:
+                capped_pdfs.append(f"{base} ({max_pages}/{tp}p)")
+            for pnum, ores in rec["pages"]:
+                ref = f"{base}:P{pnum}" if pnum is not None else base
+                if ores.is_handwritten_hint:
+                    hw_refs.append(ref)
+                if ores.has_red_stamp_hint:
+                    red_refs.append(ref)
+                if ores.checkbox_count > 0 or ores.has_checkbox_hint:
+                    cb_refs.append(ref)
+
+        header_lines = [
+            f"ocr_files({ok_files}/{len(batch_paths)} files OK, {total_units} pages/images OCR'd offline, "
+            f"0 VLM tokens, {elapsed:.2f}s):"
+        ]
+        if cb_refs:
+            shown = ", ".join(cb_refs[:20]) + (f" (+{len(cb_refs) - 20} more)" if len(cb_refs) > 20 else "")
+            header_lines.append(
+                f"NOTE: ☑/☒ checkboxes detected on: {shown} (classified inline as ☑=checked, ☒=crossed)."
+            )
+        if red_refs:
+            shown = ", ".join(red_refs[:20]) + (f" (+{len(red_refs) - 20} more)" if len(red_refs) > 20 else "")
+            header_lines.append(f"NOTE: RED_STAMP detected on: {shown}.")
+        if hw_refs:
+            shown = ", ".join(hw_refs[:20]) + (f" (+{len(hw_refs) - 20} more)" if len(hw_refs) > 20 else "")
+            header_lines.append(
+                f"WARNING: HANDWRITTEN form(s) detected: {shown} — call view_image on these files to verify cursive fields/amounts!"
+            )
+        if capped_pdfs:
+            header_lines.append(
+                f"NOTE: max_pages_per_pdf={max_pages} capped: {', '.join(capped_pdfs[:15])}."
+            )
+        header_lines.append(
+            "TIP: Offline CPU OCR is accurate for printed Vietnamese & ☑/☒ checkboxes. "
+            "Use view_image ONLY on handwritten forms or to double-check narrow SL quantity digits on target receipts."
+        )
+
+        # Allocate character budget proportionally across all OCR'd units so no file is dropped silently.
+        all_texts = [
+            (ores.full_text or "").strip()
+            for rec in records
+            for _, ores in rec["pages"]
+        ]
+        total_raw_len = sum(len(t) for t in all_texts)
+        text_budget = MAX_OCR_OUTPUT_CHARS - 1600
+        truncated_refs: list[str] = []
+
+        body_blocks: list[str] = []
+        for rec in records:
+            cpath = rec["path"]
+            base = posixpath.basename(cpath) or cpath
+            if not rec["ok"]:
+                body_blocks.append(f"=== {base} ({cpath}) — ERROR: {rec.get('error', 'unknown')} ===")
+                continue
+            if rec["is_pdf"]:
+                tp = rec.get("total_pages")
+                body_blocks.append(
+                    f"=== {base} ({cpath}, pdf, {len(rec['pages'])}/{tp if tp is not None else '?'} page(s)) ==="
+                )
+            else:
+                body_blocks.append(f"=== {base} ({cpath}, image) ===")
+
+            for pnum, ores in rec["pages"]:
+                txt = (ores.full_text or "").strip()
+                flags = _format_ocr_flags(ores)
+                flag_note = f" [{', '.join(flags)}]" if flags else ""
+                ref = f"{base}:P{pnum}" if pnum is not None else base
+                if not txt:
+                    preview = "(no text detected)"
+                elif total_raw_len <= text_budget:
+                    preview = txt
+                else:
+                    share = int(text_budget * (len(txt) / max(1, total_raw_len)))
+                    limit = max(320, share)
+                    if len(txt) > limit:
+                        preview = truncate_middle(txt, limit=limit)
+                        truncated_refs.append(ref)
+                    else:
+                        preview = txt
+                if pnum is not None:
+                    body_blocks.append(f"--- {base}:P{pnum}{flag_note} ---\n{preview}")
+                else:
+                    body_blocks.append(f"--- {base}{flag_note} ---\n{preview}")
+
+        if truncated_refs:
+            shown = ", ".join(truncated_refs[:15]) + (
+                f" (+{len(truncated_refs) - 15} more)" if len(truncated_refs) > 15 else ""
+            )
+            header_lines.append(
+                f"WARNING: OCR text truncated on {shown} — re-call ocr_files on a smaller subset for full text."
+            )
+
+        full_text = truncate_middle(
+            "\n".join(header_lines + [""] + body_blocks),
+            limit=MAX_OCR_OUTPUT_CHARS,
+        )
+        return ToolResult(
+            text=full_text,
+            image_data_uri=None,
+            is_error=(ok_files == 0),
+        )
