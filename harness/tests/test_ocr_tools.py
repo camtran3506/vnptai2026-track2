@@ -35,6 +35,8 @@ from harness.tools import (
     GUI_TOOL_SCHEMAS,
     MAX_OCR_FILES_BATCH,
     MAX_OCR_MAX_PAGES_PER_PDF,
+    OCR_COMPACT_INDEX_MAX_CHARS,
+    OCR_INLINE_MAX_CHARS,
     TOOL_SCHEMAS,
     ToolExecutor,
     _curl_redirect_post_warning,
@@ -71,6 +73,7 @@ class _MockEnv:
         self.exec_handler = exec_handler
         self.exec_calls: list[str] = []
         self.download_calls: list[str] = []
+        self.uploaded_files: dict[str, bytes] = {}
 
     async def exec(self, command: str, timeout_sec: int | None = None, **kwargs: Any) -> _FakeExecResult:
         self.exec_calls.append(command)
@@ -85,6 +88,9 @@ class _MockEnv:
         dst = Path(target_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(self.files[source_path], dst)
+
+    async def upload_file(self, source_path: str | Path, target_path: str) -> None:
+        self.uploaded_files[target_path] = Path(source_path).read_bytes()
 
 
 def _draw_marked_checkbox(img: np.ndarray, x: int, y: int, size: int, kind: str) -> None:
@@ -511,15 +517,124 @@ def test_ocr_files_mixed_real_fixtures_batch(tmp_path: Path) -> None:
     )
     assert not res.is_error
     assert res.image_data_uri is None  # 0 VLM tokens!
+    assert len(res.text) <= OCR_COMPACT_INDEX_MAX_CHARS
     assert "4/5 files OK" in res.text
-    assert "200/CV-VP" in res.text
-    assert "CỬA HÀNG TIỆN LỢI PHÚC LÂM" in res.text.upper()
-    assert "2,066,000" in res.text
-    assert "Hoàng Thu Thảo" in res.text
-    assert "0306888096" in res.text
+    assert "/tmp/ocr_batch_1.json" in res.text
+    assert "/tmp/ocr_batch_1.txt" in res.text
     assert "HANDWRITTEN" in res.text
     assert "view_image ONLY on handwritten forms" in res.text
     assert "missing.png" in res.text and "ERROR" in res.text
+
+    # Full structured OCR dump uploaded to /tmp/ocr_batch_1.json and .txt
+    assert "/tmp/ocr_batch_1.json" in env.uploaded_files
+    assert "/tmp/ocr_batch_1.txt" in env.uploaded_files
+    dump = json.loads(env.uploaded_files["/tmp/ocr_batch_1.json"].decode("utf-8"))
+    assert len(dump) == 5
+    by_path = {entry["path"]: entry for entry in dump}
+    assert "200/CV-VP" in by_path["/app/files/cong_van.pdf"]["pages"][0]["text"]
+    rec_text = by_path["/app/files/hoa_don/HD_11037.png"]["pages"][0]["text"]
+    assert "CỬA HÀNG TIỆN LỢI PHÚC LÂM" in rec_text.upper()
+    assert "2,066,000" in rec_text
+    cb_page = by_path["/app/chia_se/tai_chinh/tl_100_42.png"]["pages"][0]
+    assert "Hoàng Thu Thảo" in cb_page["text"]
+    assert "0306888096" in cb_page["text"]
+    assert isinstance(cb_page["checkboxes"], int)
+    hw_page = by_path["/app/files/phieu_thu/IMG_20260120_3774.png"]["pages"][0]
+    assert hw_page["handwritten"] is True
+    assert by_path["/app/files/missing.png"]["pages"] == []
+    assert by_path["/app/files/missing.png"].get("error")
+
+    txt_dump = env.uploaded_files["/tmp/ocr_batch_1.txt"].decode("utf-8")
+    assert "200/CV-VP" in txt_dump and "2,066,000" in txt_dump
+
+
+@pytest.mark.skipif(not HAS_MODELS, reason="Offline OCR ONNX models not staged")
+def test_ocr_files_single_small_image_returns_inline() -> None:
+    receipt = PUBLIC_TASKS / "d4.tim-hoa-don.s0100/environment/files/hoa_don/HD_11037.png"
+    if not receipt.exists():
+        pytest.skip("Public task fixture HD_11037.png missing")
+
+    env = _MockEnv(files={"/app/files/hoa_don/HD_11037.png": receipt})
+    executor = ToolExecutor(env)  # type: ignore[arg-type]
+    res = asyncio.run(
+        executor.execute("ocr_files", json.dumps({"paths": ["/app/files/hoa_don/HD_11037.png"]}))
+    )
+    assert not res.is_error
+    assert res.image_data_uri is None
+    # Single small file (<= 3,500 chars) stays inline with zero /tmp dump uploads
+    assert env.uploaded_files == {}
+    assert "CỬA HÀNG TIỆN LỢI PHÚC LÂM" in res.text.upper()
+    assert "2,066,000" in res.text
+
+
+def test_inspect_pdf_large_ocr_spills_to_tmp_json_and_txt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dummy_pdf = tmp_path / "big_scan.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    # Mock ocr_pdf_async to return > 3,500 chars across 3 pages without waiting on ONNX
+    long_page = "Điều khoản thanh toán hợp đồng mua bán hàng hóa. " * 40  # ~2,000 chars/page
+
+    async def _fake_ocr_pdf_async(*args: Any, **kwargs: Any) -> tuple[int, list[tuple[int, OCRResult]]]:
+        pages_out = [
+            (
+                i,
+                OCRResult(
+                    lines=[],
+                    rows=[f"Trang {i}: {long_page}"],
+                    full_text=f"Trang {i}: {long_page}",
+                    box_count=10,
+                    det_s=0.1,
+                    rec_s=0.2,
+                    has_checkbox_hint=(i == 2),
+                    is_handwritten_hint=False,
+                    image_size=(800, 1100),
+                    checkbox_count=(2 if i == 2 else 0),
+                    has_red_stamp_hint=(i == 3),
+                ),
+            )
+            for i in (1, 2, 3)
+        ]
+        return 3, pages_out
+
+    monkeypatch.setattr("harness.tools.get_ocr_engine", lambda: object())
+    monkeypatch.setattr("harness.tools.ocr_pdf_async", _fake_ocr_pdf_async)
+
+    step1_payload = json.dumps(
+        {
+            "ok": True,
+            "size": 1000,
+            "total_pages": 3,
+            "requested_pages": [1, 2, 3],
+            "truncated_text_pages": 0,
+            "page_texts": {"1": "", "2": "", "3": ""},
+            "page_chars": {"1": 0, "2": 0, "3": 0},
+            "scanned_pages": [1, 2, 3],
+            "render_pages": [1, 2, 3],
+            "omitted_render_pages": [],
+            "extractor": "pdftotext",
+            "has_pdftoppm": True,
+            "has_fitz": False,
+        }
+    )
+    env = _MockEnv(files={"/app/files/big_scan.pdf": dummy_pdf}, exec_stdout=step1_payload)
+    executor = ToolExecutor(env)  # type: ignore[arg-type]
+    res = asyncio.run(executor.execute("inspect_pdf", json.dumps({"path": "/app/files/big_scan.pdf"})))
+    assert not res.is_error
+    assert res.image_data_uri is None
+    assert len(res.text) <= OCR_COMPACT_INDEX_MAX_CHARS
+    assert "/tmp/ocr_batch_1.json" in res.text
+    assert "/tmp/ocr_batch_1.txt" in res.text
+    assert "checkboxes=2" in res.text and "RED_STAMP" in res.text
+
+    dump = json.loads(env.uploaded_files["/tmp/ocr_batch_1.json"].decode("utf-8"))
+    assert len(dump) == 1
+    assert dump[0]["path"] == "/app/files/big_scan.pdf"
+    assert len(dump[0]["pages"]) == 3
+    assert sum(len(p["text"]) for p in dump[0]["pages"]) > OCR_INLINE_MAX_CHARS
+    assert dump[0]["pages"][1]["checkboxes"] == 2
+    assert dump[0]["pages"][2]["red_stamp"] is True
 
 
 @pytest.mark.skipif(not HAS_MODELS, reason="Offline OCR ONNX models not staged")
@@ -575,7 +690,12 @@ def test_inspect_pdf_batch_auto_offline_ocr(tmp_path: Path) -> None:
     )
     assert not res.is_error
     assert res.image_data_uri is None  # 0 VLM tokens!
+    assert len(res.text) <= OCR_COMPACT_INDEX_MAX_CHARS
+    assert "/tmp/ocr_batch_1.json" in res.text
     assert "offline_cpu_ocr" in res.text
-    assert "2026-A" in res.text
-    assert "2026-B" in res.text
     assert len(env.exec_calls) == 1
+
+    dump = json.loads(env.uploaded_files["/tmp/ocr_batch_1.json"].decode("utf-8"))
+    by_path = {entry["path"]: entry for entry in dump}
+    assert "2026-A" in by_path["/app/a.pdf"]["pages"][0]["text"]
+    assert "2026-B" in by_path["/app/b.pdf"]["pages"][0]["text"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,10 +13,12 @@ from typing import Any
 MAX_REASONING_LOG_CHARS = 8_000
 MAX_TOOL_ARGS_LOG_CHARS = 4_000
 MAX_TOOL_RESULT_LOG_CHARS = 4_000
-OLD_TOOL_RESULT_COMPACT_CHARS = 800
-ROLLING_TOOL_RESULT_THRESHOLD = 4_000
-ROLLING_TOOL_RESULT_KEEP_CHARS = 2_000
-DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 32_000
+OLD_TOOL_RESULT_COMPACT_CHARS = 600
+ROLLING_TOOL_RESULT_THRESHOLD = 1_800
+ROLLING_TOOL_RESULT_KEEP_CHARS = 600
+DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 18_000
+
+_TMP_PATH_HINT_RE = re.compile(r"/tmp/[A-Za-z0-9_./-]+\.(?:json|txt|md|csv|py|log|pdf)\b")
 
 
 def _now_iso() -> str:
@@ -344,7 +347,18 @@ def _truncate_text_head_tail(text: str, limit: int) -> str:
     omitted = len(text) - (head + tail)
     if omitted <= 0:
         return text
-    return f"{text[:head]}\n... [compacted {omitted} chars] ...\n{text[-tail:]}"
+    head_s = text[:head]
+    tail_s = text[-tail:]
+    middle = text[head : len(text) - tail]
+    kept = head_s + tail_s
+    hints: list[str] = []
+    for m in _TMP_PATH_HINT_RE.findall(middle):
+        if m not in kept and m not in hints:
+            hints.append(m)
+            if len(hints) >= 4:
+                break
+    hint_suffix = f"; paths: {', '.join(hints)}" if hints else ""
+    return f"{head_s}\n... [compacted {omitted} chars{hint_suffix}] ...\n{tail_s}"
 
 
 def _truncate_tool_message(
@@ -385,7 +399,7 @@ def compact_messages(
     last_prompt_tokens: int = 0,
     *,
     force: bool = False,
-    keep_recent_groups: int = 4,
+    keep_recent_groups: int = 3,
     reserve_output_tokens: int = 4096,
     soft_token_limit: int | None = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
 ) -> tuple[list[dict[str, Any]], bool]:

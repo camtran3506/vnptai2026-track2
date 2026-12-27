@@ -816,8 +816,9 @@ class TestRollingCompaction(unittest.TestCase):
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "task"},
         ]
-        # Build 6 groups: group 0 has an old image + huge HTML dump (>4000 chars);
-        # group 1 has a full Vietnamese policy PDF (~2500 chars, must stay intact!).
+        # Build 6 groups: group 0 has an old image + huge HTML dump (>1800 chars) with /tmp/ocr_batch_1.json;
+        # group 1 has a concise policy snippet (<=1800 chars, stays intact);
+        # group 2 has a 2500-char dump (>=3 turns old -> compacted to ~600 chars with path hint preserved!).
         msgs.append(
             {
                 "role": "assistant",
@@ -830,7 +831,7 @@ class TestRollingCompaction(unittest.TestCase):
                 "role": "tool",
                 "tool_call_id": "c0",
                 "content": [
-                    {"type": "text", "text": "H" * 5_000},
+                    {"type": "text", "text": ("H" * 1_500) + " saved to /tmp/ocr_batch_1.json " + ("H" * 2_000)},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLDIMG"}},
                 ],
             }
@@ -842,7 +843,7 @@ class TestRollingCompaction(unittest.TestCase):
                 "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}],
             }
         )
-        policy_text = "POLICY_RULE:" + ("R" * 2_500)
+        policy_text = "POLICY_RULE:" + ("R" * 1_200)
         msgs.append({"role": "tool", "tool_call_id": "c1", "content": policy_text})
         for i in (2, 3, 4, 5):
             msgs.append(
@@ -853,7 +854,9 @@ class TestRollingCompaction(unittest.TestCase):
                 }
             )
             content: object = "ok"
-            if i == 5:
+            if i == 2:
+                content = ("D" * 1_000) + " /tmp/ocr_batch_2.json " + ("D" * 1_500)
+            elif i == 5:
                 content = [
                     {"type": "text", "text": "latest"},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEWIMG"}},
@@ -871,16 +874,19 @@ class TestRollingCompaction(unittest.TestCase):
         # Old image stripped, latest image kept.
         self.assertNotIn("OLDIMG", dumped)
         self.assertIn("NEWIMG", dumped)
-        # Full policy PDF (~2500 chars <= 4000 threshold) stays intact.
+        # Concise policy snippet (<= 1800 chars) stays intact.
         self.assertIn(policy_text, dumped)
-        # Huge HTML dump (>4000 chars) in group 0 trimmed.
+        # Oversized dumps (>1800 chars, >=3 turns old) compacted to ~600 chars while preserving /tmp/ocr_batch_* paths!
         self.assertIn("compacted", dumped)
+        self.assertIn("/tmp/ocr_batch_1.json", dumped)
+        self.assertIn("/tmp/ocr_batch_2.json", dumped)
 
-        # Soft prompt token ceiling (32,000) triggers Tier 2 well before 64K.
+        # Soft prompt token ceiling (18,000) triggers Tier 2 well before 64K.
+        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 18_000)
         compacted_soft, did_soft = compact_messages(
             msgs,
             context_limit=64_000,
-            last_prompt_tokens=34_000,
+            last_prompt_tokens=20_000,
             soft_token_limit=DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
         )
         self.assertTrue(did_soft)
@@ -895,7 +901,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(agent._time_budget_sec, 520)
             self.assertEqual(agent._max_rpm, 20)
             self.assertEqual(agent._max_tpm, 200_000)
-            self.assertEqual(agent._soft_prompt_token_limit, 32_000)
+            self.assertEqual(agent._soft_prompt_token_limit, 18_000)
             self.assertFalse(agent._allow_fallback)
 
             explicit = BaselineAgent(logs_dir=Path(tmp), max_steps="12")
@@ -957,17 +963,19 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 16)
-        self.assertEqual(SAFE_MAX_TPM, 185_000)
+        self.assertEqual(SAFE_MAX_RPM, 15)
+        self.assertEqual(SAFE_MAX_TPM, 150_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 1.8)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 2.2)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
         s2, w2 = await limiter.acquire(100)
         self.assertGreater(w2, 0.01)
+        # 429 zeroes reserved tokens on slot_id so rejected requests do not double-count against TPM.
+        await limiter.on_rate_limit(0.05, slot_id=s2)
+        self.assertEqual(limiter._records[s2][1], 0)
         await limiter.release(s2)
-        await limiter.on_rate_limit(0.05)
         await limiter.on_success()
 
     async def test_run_shell_respects_max_timeout_sec(self) -> None:
