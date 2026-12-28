@@ -819,7 +819,7 @@ class TestProbeScreenOnlyAndModes(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("gui.local", _PROBE_SCRIPT)
         self.assertNotIn("erp.local", _PROBE_SCRIPT)
         self.assertNotIn("mail.local", _PROBE_SCRIPT)
-        self.assertLessEqual(PROBE_TIMEOUT_SEC, 15)
+        self.assertLessEqual(PROBE_TIMEOUT_SEC, 20)
 
     async def test_probe_gui_modes_and_screen_only_summary(self) -> None:
         for mode, token, expect_policy in (

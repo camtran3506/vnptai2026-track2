@@ -13,7 +13,7 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from openai import AsyncOpenAI
 
-from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph
+from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph, build_system_prompt
 from .models import (
     ModelRoster,
     build_completion_kwargs,
@@ -396,9 +396,7 @@ class VnptAgent(BaselineAgent):
         )
 
         env_probe = await probe_environment(environment)
-        system_prompt = SYSTEM_PROMPT + (
-            GUI_SYSTEM_ADDENDUM if env_probe.gui_mode != "none" else ""
-        )
+        system_prompt = build_system_prompt(env_probe.gui_mode)
         effective_instruction = (
             f"{env_probe.summary_text}\n\n{instruction}"
             if env_probe.summary_text and env_probe.summary_text.strip()
@@ -451,7 +449,14 @@ class VnptAgent(BaselineAgent):
         executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
 
         async def _pre_finish_check() -> tuple[bool, str]:
-            return await verify_expected_outputs(environment, instruction)
+            return await verify_expected_outputs(
+                environment,
+                instruction,
+                readonly_snapshot=env_probe.readonly_snapshot,
+                numbered_series=env_probe.numbered_series,
+                inspected_files=executor.inspected_files,
+                inspected_patterns=executor.inspected_patterns,
+            )
 
         extra_graph_kwargs = _filter_supported_kwargs(
             build_agent_graph,
