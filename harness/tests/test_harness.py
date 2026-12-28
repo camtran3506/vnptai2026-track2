@@ -964,10 +964,10 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 18)
-        self.assertEqual(SAFE_MAX_TPM, 190_000)
+        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_TPM, 180_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.25)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.5)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
@@ -1080,11 +1080,11 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertIsNotNone(dl)
             self.assertIsNotNone(rem_b)
             self.assertGreater(rem_b or 0.0, 500.0)
-        # Turn 0 adds schema_overhead=800 + output_allowance=600; turn 1 omits schema_overhead.
+        # Turn 0 adds schema_overhead=800 + output_allowance=1200; turn 1 omits schema_overhead.
         _, est_turn0, _, _ = calls[0]
         _, est_turn1, _, _ = calls[1]
-        self.assertGreater(est_turn0, 1_400)
-        self.assertLess(est_turn1, 2_500)
+        self.assertGreater(est_turn0, 2_000)
+        self.assertLess(est_turn1, 3_500)
 
     async def test_rate_limit_sticky_failover_and_allow_fallback_false(self) -> None:
         err = _make_http_error(RateLimitError, 429, "Rate limit exceeded", code="IDG_00000429")

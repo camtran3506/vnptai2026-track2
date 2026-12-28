@@ -71,7 +71,7 @@ Rules:
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
 4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
 5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` or `kit_helpers.read_xlsx` / `write_xlsx_cells` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
-6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html`, `kh.extract_pagination_links`, `kh.build_form_mutation`, `kh.http_get`, `kh.http_post`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
+6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html`, `kh.extract_pagination_links`, `kh.build_form_mutation`, `kh.http_get`, `kh.http_post` — auto-loads `/app/.session`, or pass `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
    - Snapshot pre-mutation live ERP/DB/email state to `/tmp/pre_state.json` BEFORE sending any mutation.
@@ -1179,12 +1179,18 @@ def build_agent_graph(
         allow_failover_to_swift: bool,
     ) -> tuple[str, str, str, int | None] | None:
         """Pick an alternate allowed tier with headroom when current tier is rate-limited/waiting."""
-        if current_role == "critic" or audit_patching_active or current_role == "pre_mutation_check":
+        if (
+            current_role == "critic"
+            or audit_patching_active
+            or current_role == "pre_mutation_check"
+            or is_gui_desktop
+            or (escalated and model_tier(current_fid) == "pro")
+        ):
             return None
         if not allow_any_failover:
             return None
 
-        allow_flash = current_role in ("cli_routine", "bulk_ingest") and not is_gui
+        allow_flash = current_role in ("cli_routine", "bulk_ingest") and not is_gui and not escalated
         forbid_swift = (not allow_failover_to_swift) and (model_tier(current_fid) == "pro")
 
         pool_pairs: list[tuple[str, str]] = []
@@ -1795,7 +1801,12 @@ def build_agent_graph(
             acquired_slot = False
             if rate_limiter is not None:
                 reasoning_enabled = active_reasoning not in {"", "off", "false", "0", "none"}
-                output_allowance = 1500 if reasoning_enabled else 600
+                eff_out_cap = (
+                    max(int(active_max_tokens) if active_max_tokens else 8192, 8192)
+                    if reasoning_enabled
+                    else (int(active_max_tokens) if active_max_tokens else 4096)
+                )
+                output_allowance = min(eff_out_cap, 2400 if reasoning_enabled else 1200)
                 schema_overhead = (
                     800 if (active_tool_schemas and state["last_prompt_tokens"] == 0) else 0
                 )
@@ -1806,10 +1817,31 @@ def build_agent_graph(
                 )
                 deadline_ts = started_at + time_budget_sec - 10.0
                 rem_budget = max(0.0, remaining - 10.0)
+                # Bound acquire wait to 12.0s ONLY when an alternate tier is permitted by role policy
+                # and actually has a shorter wait (so rate_limit_wait_switch fires instead of 50s sleeps).
+                acquire_max_wait: float | None = None
+                if current_role in ("cli_routine", "bulk_ingest") and not escalated and not audit_patching_active:
+                    alt_preview = _pick_rate_limit_switch_candidate(
+                        current_fid=active_model_id,
+                        tried_models=tried_models,
+                        est_tokens=est_tokens,
+                        current_role=current_role,
+                        allow_failover_to_swift=role_allow_failover_to_swift,
+                    )
+                    if alt_preview is not None:
+                        alt_fid = alt_preview[0]
+                        if hasattr(rate_limiter, "wait_needed"):
+                            cur_w = float(rate_limiter.wait_needed(active_model_id, est_tokens))
+                            alt_w = float(rate_limiter.wait_needed(alt_fid, est_tokens))
+                            # Only trigger bounded switch when current tier actually faces a long wait (>12s)
+                            # AND the alternate tier is significantly freer (never switch for short 1-2s spacing!).
+                            if cur_w > 12.0 and alt_w + 2.0 < cur_w:
+                                acquire_max_wait = 12.0
                 try:
                     waited_s = await rate_limiter.acquire(
                         active_model_id,
                         est_tokens,
+                        max_wait_sec=acquire_max_wait,
                         deadline=deadline_ts,
                         remaining_budget_sec=rem_budget,
                     )
@@ -2881,10 +2913,15 @@ def build_agent_graph(
                 if getattr(result, "needs_transcribe", False) and not result_is_error:
                     any_needs_transcribe = True
 
-                # Record concise action summary for Critic
+                # Record concise action summary for Critic (keep up to 400 chars for mutations so
+                # probe emails / POST payloads / recipients are never truncated out of Critic view).
                 if name in ("write_file", "edit_file", "run_shell", "gui_act"):
+                    is_mut_entry = name in ("write_file", "edit_file", "gui_act") or (
+                        name == "run_shell" and _is_mutation_shell_command(raw_args)
+                    )
+                    arg_cap = 400 if is_mut_entry else 160
                     worker_action_log.append(
-                        f"step {state['step']}: {name}({raw_args[:140]}) -> {'ERR' if result_is_error else 'OK'}"
+                        f"step {state['step']}: {name}({raw_args[:arg_cap]}) -> {'ERR' if result_is_error else 'OK'}"
                     )
                     if len(worker_action_log) > 40:
                         del worker_action_log[:-40]

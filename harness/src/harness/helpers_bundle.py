@@ -579,6 +579,26 @@ def _decode_http_body(raw: bytes, headers: dict[str, str]) -> str:
         return raw.decode("utf-8", errors="replace")
 
 
+def _resolve_default_cookie(cookie: str | None, headers: dict[str, str] | None) -> str | None:
+    """Auto-attach /app/.session when cookie is None and no Cookie header is set.
+
+    Pass cookie="" to explicitly opt out of sending a session cookie.
+    """
+    if cookie is not None:
+        cleaned = cookie.strip()
+        return cleaned if cleaned else None
+    if headers and any(k.lower() == "cookie" for k in headers):
+        return None
+    session_path = Path("/app/.session")
+    if session_path.is_file():
+        try:
+            sess = read_session(session_path)
+            return sess if sess else None
+        except OSError:
+            return None
+    return None
+
+
 def http_get(
     url: str,
     cookie: str | None = None,
@@ -586,10 +606,11 @@ def http_get(
     headers: dict[str, str] | None = None,
     raise_for_status: bool = True,
 ) -> dict[str, Any]:
-    """Perform an HTTP GET request preserving exact URL case."""
+    """Perform an HTTP GET request preserving exact URL case (auto-loads /app/.session when cookie=None)."""
     req_headers: dict[str, str] = {"User-Agent": "track2-helpers/2.0"}
-    if cookie:
-        req_headers["Cookie"] = cookie.strip()
+    eff_cookie = _resolve_default_cookie(cookie, headers)
+    if eff_cookie:
+        req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
@@ -643,8 +664,9 @@ def http_post(
         "User-Agent": "track2-helpers/2.0",
         "Content-Type": content_type,
     }
-    if cookie:
-        req_headers["Cookie"] = cookie.strip()
+    eff_cookie = _resolve_default_cookie(cookie, headers)
+    if eff_cookie:
+        req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")

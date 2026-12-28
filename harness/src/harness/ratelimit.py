@@ -14,17 +14,31 @@ DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
 # Safe global & per-tier ceilings matching BTC's 20 RPM + 200K TPM split 6:5:4
-# (v-flash 80K / v-swift 66.7K / v-pro 53.3K) with headroom to eliminate 429 storms.
-SAFE_MAX_RPM = 18
-SAFE_MAX_TPM = 190_000
+# with empirical headroom (per-tier RPM + TPM) to eliminate 429 bursts at -n 2..4.
+SAFE_MAX_RPM = 16
+SAFE_MAX_TPM = 180_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 0.25
+SAFE_MIN_INTERVAL_SEC = 0.5
 
 DEFAULT_TIER_TPM_LIMITS: dict[ModelTier, int] = {
-    "flash": 75_000,
-    "swift": 62_000,
-    "pro": 49_000,
-    "other": 55_000,
+    "flash": 72_000,
+    "swift": 54_000,
+    "pro": 44_000,
+    "other": 50_000,
+}
+
+DEFAULT_TIER_RPM_LIMITS: dict[ModelTier, int] = {
+    "flash": 7,
+    "swift": 5,
+    "pro": 4,
+    "other": 5,
+}
+
+DEFAULT_TIER_MIN_INTERVAL_SEC: dict[ModelTier, float] = {
+    "flash": 0.5,
+    "swift": 1.2,
+    "pro": 1.5,
+    "other": 1.0,
 }
 
 _TIER_ENV_OVERRIDES: dict[ModelTier, str] = {
@@ -32,6 +46,13 @@ _TIER_ENV_OVERRIDES: dict[ModelTier, str] = {
     "swift": "VNPT_SWIFT_TPM_LIMIT",
     "pro": "VNPT_PRO_TPM_LIMIT",
     "other": "VNPT_OTHER_TPM_LIMIT",
+}
+
+_TIER_RPM_ENV_OVERRIDES: dict[ModelTier, str] = {
+    "flash": "VNPT_FLASH_RPM_LIMIT",
+    "swift": "VNPT_SWIFT_RPM_LIMIT",
+    "pro": "VNPT_PRO_RPM_LIMIT",
+    "other": "VNPT_OTHER_RPM_LIMIT",
 }
 
 
@@ -75,6 +96,26 @@ def _resolve_tier_tpm_limits(
     return limits
 
 
+def _resolve_tier_rpm_limits(
+    overrides: dict[str, int] | None = None,
+) -> dict[ModelTier, int]:
+    limits: dict[ModelTier, int] = dict(DEFAULT_TIER_RPM_LIMITS)
+    for tier, env_key in _TIER_RPM_ENV_OVERRIDES.items():
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if val > 0:
+                    limits[tier] = val
+            except ValueError:
+                pass
+    if overrides:
+        for k, v in overrides.items():
+            tier_key = k if k in limits else model_tier(k)
+            limits[tier_key] = max(0, int(v))
+    return limits
+
+
 class RateLimiter:
     """Async global + per-model sliding-window RPM/TPM governor.
 
@@ -96,6 +137,7 @@ class RateLimiter:
         min_interval_sec: float = 0.0,
         *,
         tier_tpm_limits: dict[str, int] | None = None,
+        tier_rpm_limits: dict[str, int] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.max_rpm = max(0, int(max_rpm))
@@ -103,6 +145,7 @@ class RateLimiter:
         self.window_sec = max(0.05, float(window_sec))
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.tier_tpm_limits: dict[ModelTier, int] = _resolve_tier_tpm_limits(tier_tpm_limits)
+        self.tier_rpm_limits: dict[ModelTier, int] = _resolve_tier_rpm_limits(tier_rpm_limits)
 
         self._clock = clock or time.monotonic
         self._locks: dict[int, asyncio.Lock] = {}
@@ -143,6 +186,17 @@ class RateLimiter:
         if self.max_tpm > 0 and tier_cap > 0:
             return min(tier_cap, self.max_tpm)
         return tier_cap
+
+    def _tier_rpm_limit_for(self, tier: ModelTier) -> int:
+        tier_rpm = self.tier_rpm_limits.get(tier, DEFAULT_TIER_RPM_LIMITS["other"])
+        if self.max_rpm > 0 and tier_rpm > 0:
+            return min(tier_rpm, self.max_rpm)
+        return tier_rpm
+
+    def _base_interval_for(self, tier: ModelTier) -> float:
+        if self.min_interval_sec <= 0.0:
+            return 0.0
+        return max(self.min_interval_sec, DEFAULT_TIER_MIN_INTERVAL_SEC.get(tier, self.min_interval_sec))
 
     def _required_wait(
         self,
@@ -188,22 +242,27 @@ class RateLimiter:
                         break
                 wait = max(wait, release_at - now)
 
-        # 3. Per-tier TPM limit (allow a single oversized request when tier window is empty)
+        # 3. Per-tier RPM and TPM limits (allow a single oversized TPM request when tier window is empty)
         if tier is not None:
+            tier_ordered = [r for r in ordered if r[2] == tier]
+            tier_rpm = self._tier_rpm_limit_for(tier)
+            if tier_rpm > 0 and len(tier_ordered) >= tier_rpm:
+                overflow = len(tier_ordered) - tier_rpm + 1
+                release_at = float(tier_ordered[overflow - 1][0]) + self.window_sec
+                wait = max(wait, release_at - now)
+
             tier_limit = self._tier_limit_for(tier)
-            if tier_limit > 0:
-                tier_ordered = [r for r in ordered if r[2] == tier]
-                if tier_ordered:
-                    tier_total = sum(int(r[1]) for r in tier_ordered)
-                    if tier_total + est_tokens > tier_limit:
-                        freed = 0
-                        release_at = float(tier_ordered[-1][0]) + self.window_sec
-                        for rec in tier_ordered:
-                            freed += int(rec[1])
-                            release_at = float(rec[0]) + self.window_sec
-                            if tier_total - freed + est_tokens <= tier_limit:
-                                break
-                        wait = max(wait, release_at - now)
+            if tier_limit > 0 and tier_ordered:
+                tier_total = sum(int(r[1]) for r in tier_ordered)
+                if tier_total + est_tokens > tier_limit:
+                    freed = 0
+                    release_at = float(tier_ordered[-1][0]) + self.window_sec
+                    for rec in tier_ordered:
+                        freed += int(rec[1])
+                        release_at = float(rec[0]) + self.window_sec
+                        if tier_total - freed + est_tokens <= tier_limit:
+                            break
+                    wait = max(wait, release_at - now)
 
         return max(0.0, wait)
 
@@ -224,6 +283,11 @@ class RateLimiter:
             return 0
         if self.max_rpm > 0 and len(self._records) >= self.max_rpm:
             return 0
+        tier_rpm = self._tier_rpm_limit_for(tier)
+        if tier_rpm > 0:
+            tier_count = sum(1 for r in self._records.values() if r[2] == tier)
+            if tier_count >= tier_rpm:
+                return 0
 
         caps: list[int] = []
         if self.max_tpm > 0:
@@ -363,7 +427,7 @@ class RateLimiter:
                     slot_id = self._next_slot_id
                     self._next_slot_id += 1
                     self._records[slot_id] = [now, tokens, tier, False]
-                    interval = self._tier_adaptive_interval.get(tier, self.min_interval_sec)
+                    interval = self._tier_adaptive_interval.get(tier, self._base_interval_for(tier))
                     self._tier_next_allowed_at[tier] = max(
                         self._tier_next_allowed_at.get(tier, 0.0),
                         now + interval,
@@ -479,6 +543,9 @@ class RateLimiter:
             target_sid = self._find_unreconciled_slot(tier, reserved_tokens=reserved_tokens)
             if target_sid is not None:
                 rec = self._records[target_sid]
+                # Refresh timestamp to completion time so long v-pro (25-35s) calls never
+                # expire locally while still live in the gateway's 60s rolling window!
+                rec[0] = now
                 rec[1] = actual
                 rec[3] = True
             else:
@@ -611,8 +678,9 @@ class RateLimiter:
             if model_id is not None:
                 tier = model_tier(model_id)
                 self._tier_consecutive_429[tier] = 0
-                cur = self._tier_adaptive_interval.get(tier, self.min_interval_sec)
-                self._tier_adaptive_interval[tier] = max(self.min_interval_sec, cur * 0.85)
+                base_int = self._base_interval_for(tier)
+                cur = self._tier_adaptive_interval.get(tier, base_int)
+                self._tier_adaptive_interval[tier] = max(base_int, cur * 0.85)
             else:
                 self._adaptive_interval = max(self.min_interval_sec, self._adaptive_interval * 0.90)
 

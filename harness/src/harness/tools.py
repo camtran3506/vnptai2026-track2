@@ -2316,6 +2316,47 @@ async def collect_critic_evidence(
     return evidence
 
 
+_DUMMY_PROBE_EMAIL_RE = re.compile(
+    r"(?:test@test\.com|dummy@|fake@|probe@|foo@bar\.com|user@example\.com|@example\.(?:com|org|net))",
+    re.IGNORECASE,
+)
+_DUMMY_PROBE_POST_RE = re.compile(
+    r"(?:\b(?:note|ghi_chu|subject|tieu_de|body|noi_dung)\s*[:=]\s*['\"]?(?:test|probe|dummy|hello|ping)['\"]?(?:\s|&|,|}|$)|"
+    r"['\"](?:note|ghi_chu|subject|tieu_de|body|noi_dung)['\"]\s*:\s*['\"](?:test|probe|dummy|hello|ping)['\"])",
+    re.IGNORECASE,
+)
+
+
+def _check_dummy_probe_mutation(command: str) -> str | None:
+    """Block obvious probe/test email sends or dummy POST mutations (e.g. test@test.com, note=Test)."""
+    if not command or "ALLOW_PROBE_MUTATION=1" in command:
+        return None
+    is_mutation_like = bool(
+        re.search(
+            r"(?:-X\s*POST|--data|\s-d\s|http_post|requests\.post|httpx\.post|smtplib|sendmail|send_message|/compose|/send)",
+            command,
+            re.IGNORECASE,
+        )
+    )
+    if not is_mutation_like:
+        return None
+    m_email = _DUMMY_PROBE_EMAIL_RE.search(command)
+    if m_email:
+        return (
+            f"BLOCKED (dummy-probe guard): Refusing to send a test/probe email to {m_email.group(0)!r}. "
+            "NEVER send probe or test emails to live mail services — inspect the HTML form/session cookie "
+            "(e.g. kh.http_post(..., cookie=kh.read_session())) and send ONLY verified real task emails."
+        )
+    m_post = _DUMMY_PROBE_POST_RE.search(command)
+    if m_post:
+        return (
+            f"BLOCKED (dummy-probe guard): Refusing dummy/test POST payload ({m_post.group(0).strip()!r}). "
+            "NEVER create dummy test orders/records in live services — inspect the form HTML with GET first "
+            "and submit ONLY verified task mutations."
+        )
+    return None
+
+
 class ToolExecutor:
     """Executes the harness tools (core + optional 2 GUI) inside a Harbor Docker container."""
 
@@ -2524,6 +2565,9 @@ class ToolExecutor:
             )
 
     async def _run_shell(self, command: str, timeout_sec: int = 60) -> ToolResult:
+        probe_block = _check_dummy_probe_mutation(command)
+        if probe_block is not None:
+            return ToolResult(text=probe_block, is_error=True)
         is_mail_send, mail_targets, block_msg = self._check_duplicate_email(command)
         if block_msg is not None:
             return ToolResult(text=block_msg, is_error=True)

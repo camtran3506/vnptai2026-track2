@@ -953,10 +953,10 @@ class TestModelsAndRateLimitExtensions(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_RPM, 20)
         self.assertEqual(DEFAULT_MAX_TPM, 200_000)
         self.assertEqual(DEFAULT_WINDOW_SEC, 60.0)
-        self.assertEqual(SAFE_MAX_RPM, 18)
-        self.assertEqual(SAFE_MAX_TPM, 190_000)
+        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_TPM, 180_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.25)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.5)
 
         l1 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=60.0)
         l2 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=61.0)
@@ -1748,7 +1748,7 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             agent = VnptAgent(logs_dir=Path(tmp))
             self.assertEqual(agent.version(), "5.0.0")
-            self.assertEqual(agent._max_tokens, 8192)
+            self.assertEqual(agent._max_tokens, 4096)
             self.assertEqual(agent._max_rpm, SAFE_MAX_RPM)
             self.assertEqual(agent._max_tpm, SAFE_MAX_TPM)
             self.assertTrue(agent._allow_fallback)
@@ -2511,6 +2511,141 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         dumped_tail = json.dumps(comp_tail)
         self.assertIn("LATEST_PROTECTED_TURN", dumped_tail)
         self.assertNotIn("POLICY_GROUP_0", dumped_tail)
+
+    async def test_phase3b_live_fixes_session_cookie_probe_guard_wait_switch_rpm_and_escalated_pro(self) -> None:
+        from harness.helpers_bundle import KIT_HELPERS_SOURCE
+        from harness.tools import _check_dummy_probe_mutation
+
+        # 1a) helpers_bundle auto-loads /app/.session when cookie=None (and allows opt-out via cookie="")
+        ns: dict[str, Any] = {}
+        exec(KIT_HELPERS_SOURCE, ns)
+        with tempfile.TemporaryDirectory() as tmp:
+            sess_file = Path(tmp) / ".session"
+            sess_file.write_text("Cookie: sid=abc123\n", encoding="utf-8")
+            orig_path_cls = ns["Path"]
+
+            class _PatchedPath(type(Path())):
+                def __new__(cls, *args, **kwargs):
+                    if args and str(args[0]) == "/app/.session":
+                        return orig_path_cls(sess_file)
+                    return orig_path_cls(*args, **kwargs)
+
+            ns["Path"] = _PatchedPath
+            self.assertEqual(ns["_resolve_default_cookie"](None, None), "sid=abc123")
+            self.assertIsNone(ns["_resolve_default_cookie"]("", None))
+            self.assertEqual(ns["_resolve_default_cookie"]("sid=custom", None), "sid=custom")
+            self.assertIsNone(ns["_resolve_default_cookie"](None, {"Cookie": "sid=hdr"}))
+
+        # 1b) Dummy probe guard blocks test@test.com and note=Test POSTs, allows real emails/POSTs
+        self.assertIsNotNone(_check_dummy_probe_mutation("curl -X POST http://mail.local/send -d 'to=test@test.com&subject=test'"))
+        self.assertIsNotNone(_check_dummy_probe_mutation("python3 -c \"kh.http_post('http://erp/order', {'note': 'Test'})\""))
+        self.assertIsNone(_check_dummy_probe_mutation("curl -X POST http://mail.local/send -d 'to=hr@company.vn&subject=Lich'"))
+        self.assertIsNone(_check_dummy_probe_mutation("curl -s http://mail.local/inbox"))
+
+        # 2) Per-tier RPM cap prevents 4+ burst calls on v-swift/v-pro and refreshes timestamp on record_usage
+        now = [5000.0]
+        limiter = RateLimiter(
+            max_rpm=16,
+            max_tpm=180_000,
+            window_sec=60.0,
+            min_interval_sec=0.0,
+            clock=lambda: now[0],
+        )
+        for i in range(4):
+            await limiter.acquire("vnptai-hackathon-2026/v-pro", 3_000)
+            now[0] += 1.0
+            await limiter.record_usage("vnptai-hackathon-2026/v-pro", 3_000, reserved_tokens=3_000)
+        # 5th v-pro call within 60s MUST wait (4 RPM cap for pro!) while v-flash has 0s wait!
+        self.assertGreater(limiter.wait_needed("vnptai-hackathon-2026/v-pro", 3_000), 50.0)
+        self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-flash", 3_000), 0.0)
+
+        # 3) Bounded max_wait_sec=12.0 switches cli_routine off saturated v-swift to v-flash instead of 50s sleep!
+        now2 = [6000.0]
+        lim_sw = RateLimiter(
+            max_rpm=16,
+            max_tpm=180_000,
+            window_sec=60.0,
+            min_interval_sec=0.0,
+            clock=lambda: now2[0],
+        )
+        # Saturate v-swift (5 calls -> ~60s wait) while v-flash is idle (0s wait)
+        for _ in range(5):
+            await lim_sw.acquire("vnptai-hackathon-2026/v-swift", 2_000)
+        cm_sw = AsyncMock(side_effect=[_make_response(tool_calls=[_make_finish_tc("f_sw")])])
+        fc_sw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_sw)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_sw = build_agent_graph(
+                client=fc_sw,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=4096,
+                tool_choice="auto",
+                max_steps=5,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                fallback_models=[("vnptai-hackathon-2026/v-swift", "v-swift"), ("vnptai-hackathon-2026/v-pro", "v-pro")],
+                rate_limiter=lim_sw,
+                model_roster=build_model_roster(ENV_MODELS),
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_sw = await g_sw.ainvoke(_initial_state())
+        self.assertEqual(final_sw["stop_reason"], "finish_tool")
+        self.assertEqual(cm_sw.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-flash")
+        self.assertEqual(cm_sw.call_args_list[0].kwargs["tool_choice"], "required")
+
+        # 4) Escalated v-pro NEVER downgrades to v-flash or v-swift on 429 (retries v-pro!)
+        req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
+        err_429 = RateLimitError(
+            "429 pro",
+            response=httpx.Response(429, request=req),
+            body={"error": {"message": "429 pro"}},
+        )
+        dup_tc = _make_tc("ed1", "run_shell", {"command": "echo same"})
+        cm_esc = AsyncMock(
+            side_effect=[
+                _make_response(tool_calls=[dup_tc]),  # call 0: v-swift
+                _make_response(tool_calls=[dup_tc]),  # call 1: v-swift -> escalates to v-pro(low)
+                err_429,  # call 2: escalated v-pro 429 #1
+                err_429,  # call 3: escalated v-pro 429 #2 -> MUST NOT downgrade to v-flash/v-swift!
+                _make_response(tool_calls=[_make_finish_tc("efin")]),  # call 4: still v-pro!
+            ]
+        )
+        fc_esc = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_esc)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_esc = build_agent_graph(
+                client=fc_esc,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=4096,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                fallback_models=[("vnptai-hackathon-2026/v-swift", "v-swift"), ("vnptai-hackathon-2026/v-pro", "v-pro")],
+                model_roster=build_model_roster(ENV_MODELS),
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="low",
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_esc = await g_esc.ainvoke(_initial_state())
+        self.assertEqual(final_esc["stop_reason"], "finish_tool")
+        for idx in (2, 3, 4):
+            self.assertEqual(cm_esc.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
 
 
 if __name__ == "__main__":
