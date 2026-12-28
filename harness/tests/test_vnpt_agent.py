@@ -2362,6 +2362,156 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Alt+Left", prompt_gui_ocr)
         self.assertIn("Soạn thư", prompt_gui_ocr)
 
+    async def test_phase3a_regressions_empty_choices_429_token_limit_critic_warnings_and_pass2_tail(self) -> None:
+        # 1) Empty choices in call_llm raises real InternalServerError (caught & retried, NEVER AttributeError)
+        empty_resp = SimpleNamespace(id="resp-empty", choices=[], usage=None)
+        ok_fin = _make_response(tool_calls=[_make_finish_tc("f_empty")], response_id="resp-ok-after-empty")
+        cm_empty = AsyncMock(side_effect=[empty_resp, ok_fin])
+        fc_empty = SimpleNamespace(
+            base_url="https://api.genai.vnpt.vn/llm/v1",
+            chat=SimpleNamespace(completions=SimpleNamespace(create=cm_empty)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_empty = build_agent_graph(
+                client=fc_empty,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=5,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_empty = await g_empty.ainvoke(_initial_state())
+        self.assertEqual(final_empty["stop_reason"], "finish_tool")
+        self.assertEqual(cm_empty.call_count, 2)
+
+        # 2) HTTP 429 mentioning "token limit" MUST hit the 429 branch (NOT context overflow),
+        #    MUST call limiter.on_rate_limit (no slot leak), and MUST NOT compact history.
+        req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
+        err_429_tok = RateLimitError(
+            "Rate limit reached: token limit exceeded per minute",
+            response=httpx.Response(429, request=req),
+            body={"error": {"message": "Rate limit reached: token limit exceeded per minute", "code": "rate_limit_exceeded"}},
+        )
+        now = [2000.0]
+        limiter = RateLimiter(max_rpm=18, max_tpm=190_000, window_sec=61.0, min_interval_sec=0.0, clock=lambda: now[0])
+        cm_429 = AsyncMock(side_effect=[err_429_tok, _make_response(tool_calls=[_make_finish_tc("f_429")])])
+        fc_429 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_429)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            with patch("harness.graph.compact_messages", wraps=compact_messages) as compact_spy:
+                g_429 = build_agent_graph(
+                    client=fc_429,  # type: ignore[arg-type]
+                    executor=_FakeExecutor(),  # type: ignore[arg-type]
+                    trajectory=traj,
+                    full_model_id="vnptai-hackathon-2026/v-swift",
+                    short_name="v-swift",
+                    reasoning="off",
+                    max_tokens=8192,
+                    tool_choice="auto",
+                    max_steps=5,
+                    time_budget_sec=300,
+                    started_at=time.monotonic() - 260,
+                    fallback_models=[],
+                    rate_limiter=limiter,
+                    request_timeout_sec=30,
+                    backoff_base_sec=0.0,
+                )
+                # Advance fake clock past the per-tier cooldown applied by on_rate_limit during retry
+                orig_on_rl = limiter.on_rate_limit
+                rl_called = []
+
+                async def _wrap_on_rl(*a, **kw):
+                    cd = await orig_on_rl(*a, **kw)
+                    rl_called.append(cd)
+                    now[0] += float(cd or 0.0) + 1.0
+                    return cd
+
+                limiter.on_rate_limit = _wrap_on_rl  # type: ignore[method-assign]
+                final_429 = await g_429.ainvoke(_initial_state())
+
+        self.assertEqual(final_429["stop_reason"], "finish_tool")
+        self.assertEqual(len(rl_called), 1)
+        self.assertFalse(any(c.kwargs.get("force") is True for c in compact_spy.call_args_list))
+
+        # 3) Layer-1 deterministic warnings are forwarded into Layer-2 Critic evidence & instruction falls back to user msg
+        async def _layer1_with_warn() -> tuple[bool, str]:
+            return True, "Deterministic checks passed. Warnings: SENTINEL_OUTPUT: /app/output/answer.json all null."
+
+        cm_crit = AsyncMock(
+            side_effect=[
+                _make_response(tool_calls=[_make_finish_tc("fc1")]),
+                _make_response(content="VERDICT: PASS\nChecked.", finish_reason="stop", response_id="c-warn-1"),
+            ]
+        )
+        fc_crit = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_crit)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_crit = build_agent_graph(
+                client=fc_crit,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=5,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                pre_finish_check=_layer1_with_warn,
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="low",
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            init_crit = _initial_state()
+            init_crit["messages"][1]["content"] = "FALLBACK_USER_INSTRUCTION_CHECK"
+            final_crit = await g_crit.ainvoke(init_crit)
+        self.assertEqual(final_crit["stop_reason"], "finish_tool")
+        critic_user_msg = cm_crit.call_args_list[1].kwargs["messages"][1]["content"]
+        self.assertIn("SENTINEL_OUTPUT", critic_user_msg)
+        self.assertIn("FALLBACK_USER_INSTRUCTION_CHECK", critic_user_msg)
+
+        # 4) compact_messages Pass 2 NEVER drops the protected latest turn `groups[-min_keep:]`
+        msgs_tail: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "task"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "p0", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/files/quy_che.txt"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "p0", "content": "POLICY_GROUP_0 " + ("P" * 5000)},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "p1", "type": "function", "function": {"name": "run_shell", "arguments": '{"command":"echo latest"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "p1", "content": "LATEST_PROTECTED_TURN " + ("L" * 5000)},
+        ]
+        comp_tail, did_c = compact_messages(
+            msgs_tail,
+            context_limit=64_000,
+            last_prompt_tokens=60_000,
+            force=True,
+        )
+        self.assertTrue(did_c)
+        dumped_tail = json.dumps(comp_tail)
+        self.assertIn("LATEST_PROTECTED_TURN", dumped_tail)
+        self.assertNotIn("POLICY_GROUP_0", dumped_tail)
+
 
 if __name__ == "__main__":
     unittest.main()

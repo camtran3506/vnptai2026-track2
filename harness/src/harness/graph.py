@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable, TypedDict
 
+import httpx
 from openai import (
     APIConnectionError,
     APIError,
@@ -329,12 +330,28 @@ def _is_model_unavailable_error(status_code: int | None, error_code: str | None,
 
 
 def _is_context_error(status_code: int | None, error_code: str | None, msg: str) -> bool:
+    if status_code == 429:
+        return False
     msg_l = msg.lower()
     if any(hint in msg_l for hint in _CONTEXT_ERROR_HINTS):
         return True
     if status_code == 400 and (error_code or "").lower() == "bad_request":
         return True
     return False
+
+
+def _make_empty_choices_error(client: Any, message: str) -> InternalServerError:
+    """Build a valid InternalServerError with a real httpx.Response (openai>=3.x requires response.request)."""
+    raw_url = str(getattr(client, "base_url", "") or "http://localhost").rstrip("/")
+    if not raw_url.startswith(("http://", "https://")):
+        raw_url = "http://localhost"
+    req = httpx.Request("POST", f"{raw_url}/chat/completions")
+    resp = httpx.Response(500, request=req)
+    return InternalServerError(
+        message,
+        response=resp,
+        body={"error": {"code": "empty_choices", "message": "Empty choices"}},
+    )
 
 
 def _is_multimodal_tool_error(msg: str) -> bool:
@@ -1273,6 +1290,7 @@ def build_agent_graph(
         finish_summary: str,
         *,
         layer1_already_ran: bool,
+        layer1_report: str = "",
     ) -> tuple[bool, str, dict[str, Any] | None]:
         """Run 1 compact fresh-context v-pro(low) Critic call.
 
@@ -1285,6 +1303,15 @@ def build_agent_graph(
         if rem_now < _CRITIC_MIN_REMAINING_SEC:
             return True, "", None
 
+        critic_instruction = effective_instruction
+        if not critic_instruction:
+            for msg in messages:
+                if msg.get("role") == "user":
+                    raw_c = msg.get("content")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        critic_instruction = raw_c.strip()
+                        break
+
         # Collect compact container evidence in one fast exec (if real environment exists)
         env_obj = getattr(executor, "_env", None)
         if env_obj is not None and hasattr(env_obj, "exec"):
@@ -1292,7 +1319,7 @@ def build_agent_graph(
                 evidence = await collect_critic_evidence(
                     env_obj,
                     probe=env_probe,
-                    instruction=effective_instruction,
+                    instruction=critic_instruction,
                     inspected_files=getattr(executor, "inspected_files", None),
                     inspected_patterns=getattr(executor, "inspected_patterns", None),
                     run_layer1=not layer1_already_ran,
@@ -1311,6 +1338,9 @@ def build_agent_graph(
                 "uninspected_series": {},
             }
 
+        if layer1_already_ran and layer1_report and not str(evidence.get("layer1_report") or "").strip():
+            evidence["layer1_report"] = layer1_report
+
         # On GUI tasks, ensure we have the latest screenshot for visual Critic verification
         gui_shot_for_critic = latest_gui_screenshot
         if is_gui and not gui_shot_for_critic:
@@ -1323,7 +1353,7 @@ def build_agent_graph(
 
         pinned_policy = extract_pinned_policy_context(messages, max_chars=12_000)
         critic_user_content = _format_critic_user_message(
-            instruction=effective_instruction,
+            instruction=critic_instruction,
             finish_summary=finish_summary,
             pinned_policy=pinned_policy,
             evidence=evidence,
@@ -1388,11 +1418,7 @@ def build_agent_graph(
                     **critic_req_kwargs,
                 )
                 if not getattr(critic_response, "choices", None):
-                    raise InternalServerError(
-                        "Critic returned empty choices.",
-                        response=None,  # type: ignore[arg-type]
-                        body={"error": {"code": "empty_choices", "message": "Empty choices"}},
-                    )
+                    raise _make_empty_choices_error(client, "Critic returned empty choices.")
                 if rate_limiter is not None:
                     u = getattr(critic_response, "usage", None)
                     used = int(getattr(u, "total_tokens", 0) or 0)
@@ -1557,7 +1583,7 @@ def build_agent_graph(
     async def call_llm(state: AgentState) -> dict[str, Any]:
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
-        nonlocal next_turn_role_hint
+        nonlocal gui_pinned_pro, next_turn_role_hint
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -1892,11 +1918,7 @@ def build_agent_graph(
                     **req_kwargs,
                 )
                 if not getattr(response, "choices", None):
-                    raise InternalServerError(
-                        "Gateway returned response with empty choices.",
-                        response=None,  # type: ignore[arg-type]
-                        body={"error": {"code": "empty_choices", "message": "Empty choices"}},
-                    )
+                    raise _make_empty_choices_error(client, "Gateway returned response with empty choices.")
                 if rate_limiter is not None:
                     u = getattr(response, "usage", None)
                     used = int(getattr(u, "total_tokens", 0) or 0)
@@ -1938,8 +1960,8 @@ def build_agent_graph(
                         "stop_reason": "auth_error",
                     }
 
-                # 2. Context overflow (400 bad_request or context error on 400/500).
-                if _is_context_error(status_code, error_code, error_message):
+                # 2. Context overflow (400 bad_request or context error on 400/500 — NEVER on HTTP 429).
+                if not is_rate_limit and _is_context_error(status_code, error_code, error_message):
                     context_limit = get_context_limit(active_short_name)
                     if not compacted_once:
                         compacted, did_compact = compact_messages(
@@ -2002,8 +2024,8 @@ def build_agent_graph(
                         "stop_reason": "bad_request",
                     }
 
-                # 3. Multimodal tool content rejected (400 or 500).
-                if not multimodal_fallback_once and _is_multimodal_tool_error(error_message):
+                # 3. Multimodal tool content rejected (400 or 500 — NEVER on HTTP 429).
+                if not is_rate_limit and not multimodal_fallback_once and _is_multimodal_tool_error(error_message):
                     converted, did_convert = convert_multimodal_tool_messages(messages)
                     multimodal_fallback_once = True
                     if did_convert:
@@ -2020,8 +2042,8 @@ def build_agent_graph(
                         )
                         continue
 
-                # 4. Invalid / unsupported parameter (400 invalid_request or HTTP 500 per PDF §3.7).
-                if _is_param_error(status_code, error_code, error_message):
+                # 4. Invalid / unsupported parameter (400 invalid_request or HTTP 500 per PDF §3.7 — NEVER on HTTP 429).
+                if not is_rate_limit and _is_param_error(status_code, error_code, error_message):
                     relaxed = False
                     if active_tool_choice == "required" and (
                         "tool_choice" in msg_l or not tool_choice_relaxed
@@ -2809,6 +2831,7 @@ def build_agent_graph(
                             messages,
                             finish_summary,
                             layer1_already_ran=layer1_ran,
+                            layer1_report=layer1_diag,
                         )
                         if c_log is not None:
                             pending_critic_logs.append(c_log)

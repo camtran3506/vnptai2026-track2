@@ -756,13 +756,13 @@ def compact_messages(
     while len(groups) > min_keep and ((force and dropped == 0) or _estimate_chars(rebuilt) > target_chars):
         droppable_end = len(groups) - min_keep
         drop_idx: int | None = None
-        # First prefer dropping oldest non-protected group at index >= 1
-        for idx in range(1, droppable_end + 1):
-            if idx < len(groups) - min_keep + 1 and not _group_has_protected_policy(groups[idx]):
+        # First prefer dropping oldest non-protected group strictly before the protected tail `groups[-min_keep:]`
+        for idx in range(1, droppable_end):
+            if not _group_has_protected_policy(groups[idx]):
                 drop_idx = idx
                 break
         if drop_idx is None:
-            if len(groups) > min_keep + 1:
+            if droppable_end > 1:
                 drop_idx = 1
             else:
                 drop_idx = 0
