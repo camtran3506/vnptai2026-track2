@@ -2824,14 +2824,14 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
                 and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
             )
 
-        # CLI mode at 11K prompt tokens does NOT trigger Tier 2 (28K cap untouched)
-        cli_comp, _ = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=11_000, gui_mode=False)
+        # CLI mode at 14K prompt tokens does NOT trigger Tier 2 (28K cap untouched)
+        cli_comp, _ = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=14_000, gui_mode=False)
         self.assertEqual(_count_images(cli_comp), 2)  # CLI keeps latest 2 images
 
-        # GUI mode at 11K prompt tokens (> GUI_SOFT_PROMPT_TOKEN_LIMIT=9500) compacts tightly:
-        gui_comp, did_gui_compact = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=11_000, gui_mode=True)
+        # GUI mode at 14K prompt tokens (> GUI_SOFT_PROMPT_TOKEN_LIMIT=13_000) compacts tightly:
+        gui_comp, did_gui_compact = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=14_000, gui_mode=True)
         self.assertTrue(did_gui_compact)
-        self.assertEqual(GUI_SOFT_PROMPT_TOKEN_LIMIT, 9_500)
+        self.assertEqual(GUI_SOFT_PROMPT_TOKEN_LIMIT, 13_000)
         # Keeps at most 1 screenshot image
         self.assertLessEqual(_count_images(gui_comp), 1)
         # Pinned policy read survives GUI compaction!
@@ -2840,16 +2840,15 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         # Compacted GUI message size is significantly smaller than raw messages
         self.assertLess(len(gui_dumped), len(json.dumps(msgs)) * 0.75)
 
-        # 2) On gui_desktop, step 0 & GUI screenshot turns use v-pro(low), while pure local-file
-        #    non-GUI turns (e.g. read_file /app/files/policy.txt -> write /app/output/answer.json) offload to v-swift!
+        # 2) On gui_desktop, ALL turns stay 100% on v-pro(low) (never offloading to v-swift mid-task!)
         roster = build_model_roster(ENV_MODELS)
         responses = [
-            _make_response(tool_calls=[_make_tc("gd0", "read_file", {"path": "/app/files/policy.txt"})]),  # call 0: v-pro(low)
-            _make_response(tool_calls=[_make_tc("gd1", "gui_screenshot", {"grid": True})]),  # call 1: pure local read -> offloaded to v-swift!
-            _make_response(tool_calls=[_make_tc("gd2", "gui_act", {"actions": [{"type": "click", "x": 200, "y": 200}]})]),  # call 2: has screenshot -> v-pro(low)!
-            _make_response(tool_calls=[_make_tc("gd3", "gui_screenshot", {"grid": False})]),  # call 3: GUI turn -> v-pro(low)!
-            _make_response(tool_calls=[_make_tc("gd4", "write_file", {"path": "/app/output/answer.json", "content": '{"ok":true}'})]),  # call 4: GUI turn -> v-pro(low)!
-            _make_response(tool_calls=[_make_finish_tc("gd5")]),  # call 5: after pure write_file (no image) -> offloaded to v-swift!
+            _make_response(tool_calls=[_make_tc("gd0", "read_file", {"path": "/app/files/policy.txt"})]),
+            _make_response(tool_calls=[_make_tc("gd1", "gui_screenshot", {"grid": True})]),
+            _make_response(tool_calls=[_make_tc("gd2", "gui_act", {"actions": [{"type": "click", "x": 200, "y": 200}]})]),
+            _make_response(tool_calls=[_make_tc("gd3", "gui_screenshot", {"grid": False})]),
+            _make_response(tool_calls=[_make_tc("gd4", "write_file", {"path": "/app/output/answer.json", "content": '{"ok":true}'})]),
+            _make_response(tool_calls=[_make_finish_tc("gd5")]),
         ]
         cm_gd = AsyncMock(side_effect=responses)
         fc_gd = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_gd)))
@@ -2893,12 +2892,7 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(final_gd["stop_reason"], "finish_tool")
         models = [c.kwargs["model"] for c in cm_gd.call_args_list]
-        self.assertEqual(models[0], "vnptai-hackathon-2026/v-pro")    # step 0 -> v-pro(low)
-        self.assertEqual(models[1], "vnptai-hackathon-2026/v-swift")  # after local read_file -> offloaded!
-        self.assertEqual(models[2], "vnptai-hackathon-2026/v-pro")    # after gui_screenshot -> v-pro(low)
-        self.assertEqual(models[3], "vnptai-hackathon-2026/v-pro")    # after gui_act -> v-pro(low)
-        self.assertEqual(models[4], "vnptai-hackathon-2026/v-pro")    # after gui_screenshot -> v-pro(low)
-        self.assertEqual(models[5], "vnptai-hackathon-2026/v-swift")  # after local write_file -> offloaded!
+        self.assertTrue(all(m == "vnptai-hackathon-2026/v-pro" for m in models))
 
 
 if __name__ == "__main__":

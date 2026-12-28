@@ -1314,11 +1314,7 @@ def build_agent_graph(
         if audit_patching_active:
             return "pre_mutation_check", False
         if is_gui_desktop:
-            # On gui_desktop, offload pure local-file follow-up turns (no GUI screenshot in last turn,
-            # e.g. reading /app/files/* or writing /app/output/answer.json after GUI verification)
-            # to v-swift/v-flash so v-pro's 52K TPM budget is reserved strictly for screenshot/GUI turns!
-            if last_turn_was_local_non_gui and not last_turn_had_image and not escalated and roster.swift is not None:
-                return "cli_routine", True
+            # Keep gui_desktop 100% on v-pro(low) from step 0 (zero v-swift blind clicks/hallucinations).
             return "gui_grounding", (roster.pro is not None)
         if is_gui_x11:
             return "gui_grounding", False
