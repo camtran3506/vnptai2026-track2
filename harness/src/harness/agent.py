@@ -1,6 +1,7 @@
 """Harbor BaseAgent subclass running a single VNPT model efficiently."""
 from __future__ import annotations
 
+import inspect
 import os
 import time
 from pathlib import Path
@@ -12,9 +13,11 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 from openai import AsyncOpenAI
 
-from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph
+from .graph import GUI_SYSTEM_ADDENDUM, SYSTEM_PROMPT, AgentState, build_agent_graph, build_system_prompt
 from .models import (
+    ModelRoster,
     build_completion_kwargs,
+    build_model_roster,
     default_tool_choice_for_model,
     get_fallback_models,
     normalize_reasoning,
@@ -25,6 +28,7 @@ from .probe import probe_environment
 from .ratelimit import (
     DEFAULT_MAX_RPM,
     DEFAULT_MAX_TPM,
+    DEFAULT_TIER_TPM_LIMITS,
     SAFE_MAX_RPM,
     SAFE_MAX_TPM,
     SAFE_MIN_INTERVAL_SEC,
@@ -33,6 +37,17 @@ from .ratelimit import (
 )
 from .tools import ToolExecutor, get_tool_schemas, verify_expected_outputs
 from .trajectory import DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, TrajectoryLogger
+
+
+def _filter_supported_kwargs(fn: Any, optional_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return only optional kwargs accepted by `fn` (or all if `fn` accepts **kwargs)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(optional_kwargs)
+    return {k: v for k, v in optional_kwargs.items() if k in params}
 
 
 def _as_int(value: Any, default: int) -> int:
@@ -256,17 +271,21 @@ class VnptAgent(BaselineAgent):
         max_steps: int | str | None = None,
         tool_choice: str | None = None,
         max_tokens: int | str | None = 8192,
-        time_budget_sec: int | str = 540,
+        time_budget_sec: int | str = 560,
         request_timeout_sec: int | str = 100,
         max_rpm: int | str = SAFE_MAX_RPM,
         max_tpm: int | str = SAFE_MAX_TPM,
-        soft_prompt_token_limit: int | str = 22_000,
+        soft_prompt_token_limit: int | str = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
         allow_fallback: bool | str = True,
         escalate_after_steps: int | str | None = None,
         escalate_after_sec: float | str | None = None,
+        tier_tpm_limits: dict[str, int] | None = None,
         **kwargs: Any,
     ) -> None:
         self._reasoning_explicit = reasoning is not None and str(reasoning).strip() != ""
+        self._tier_tpm_limits: dict[str, int] | None = (
+            dict(tier_tpm_limits) if tier_tpm_limits is not None else None
+        )
         parsed_esc_steps = _as_optional_int(escalate_after_steps)
         self._escalate_after_steps: int | None = (
             parsed_esc_steps if (parsed_esc_steps is not None and parsed_esc_steps > 0) else None
@@ -298,7 +317,7 @@ class VnptAgent(BaselineAgent):
         return "vnpt-agent"
 
     def version(self) -> str | None:
-        return "4.2.0"
+        return "5.0.0"
 
     async def run(
         self,
@@ -314,7 +333,7 @@ class VnptAgent(BaselineAgent):
             )
 
         env_models_raw = os.environ.get("VNPTAI_MODELS")
-        model_map = resolve_model_map(
+        roster: ModelRoster = build_model_roster(
             env_models_raw=env_models_raw,
             fallback_model_id=self.model_connection.model_id,
         )
@@ -326,9 +345,8 @@ class VnptAgent(BaselineAgent):
                 fallback_model_id=self.model_connection.model_id,
             )
             effective_reasoning = self._reasoning
-        elif "v-swift" in model_map:
-            full_model_id = model_map["v-swift"]
-            short_name = "v-swift"
+        elif roster.swift is not None:
+            full_model_id, short_name = roster.swift
             effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
         else:
             full_model_id, short_name = resolve_model(
@@ -338,13 +356,11 @@ class VnptAgent(BaselineAgent):
             )
             effective_reasoning = self._reasoning if self._reasoning_explicit else "off"
 
-        escalation_model: tuple[str, str] | None = (
-            (model_map["v-pro"], "v-pro") if "v-pro" in model_map else None
-        )
+        primary_model: tuple[str, str] = (full_model_id, short_name)
+        flash_model: tuple[str, str] | None = roster.flash
+        escalation_model: tuple[str, str] | None = roster.escalation
         escalation_reasoning = "low"
-        long_context_model: tuple[str, str] | None = (
-            (model_map["v-flash"], "v-flash") if "v-flash" in model_map else None
-        )
+        long_context_model: tuple[str, str] | None = roster.long_context
 
         effective_tool_choice = default_tool_choice_for_model(
             short_name,
@@ -352,17 +368,10 @@ class VnptAgent(BaselineAgent):
         )
         if self._allow_fallback:
             # Keep routine/timeout fallbacks strictly within high-capability models
-            # (v-swift 120B <-> v-pro 400B); v-flash (35B) is reserved strictly for
-            # long_context_model overflow fallback only. Include full_model_id so an
-            # escalated v-pro turn can always fall back to fast v-swift on timeout.
-            non_flash_fallbacks: list[tuple[str, str]] = []
-            for pref in ("v-swift", "v-pro"):
-                if pref in model_map:
-                    non_flash_fallbacks.append((model_map[pref], pref))
-            for fid, sn in get_fallback_models(full_model_id, env_models_raw):
-                if sn != "v-flash" and (fid, sn) not in non_flash_fallbacks:
-                    non_flash_fallbacks.append((fid, sn))
-            fallback_models = non_flash_fallbacks
+            # (v-swift 120B <-> v-pro 400B); flash_model is wired explicitly so the
+            # graph router can offload routine/high-TPM steps with tool_choice="required"
+            # without accidentally downgrading transient timeout fallbacks.
+            fallback_models = roster.non_flash_pairs()
         else:
             fallback_models = []
         build_completion_kwargs(
@@ -380,15 +389,14 @@ class VnptAgent(BaselineAgent):
                 max_tpm=self._max_tpm,
                 window_sec=SAFE_WINDOW_SEC,
                 min_interval_sec=SAFE_MIN_INTERVAL_SEC,
+                tier_tpm_limits=self._tier_tpm_limits,
             )
             if (self._max_rpm > 0 or self._max_tpm > 0)
             else None
         )
 
         env_probe = await probe_environment(environment)
-        system_prompt = SYSTEM_PROMPT + (
-            GUI_SYSTEM_ADDENDUM if env_probe.gui_mode != "none" else ""
-        )
+        system_prompt = build_system_prompt(env_probe.gui_mode)
         effective_instruction = (
             f"{env_probe.summary_text}\n\n{instruction}"
             if env_probe.summary_text and env_probe.summary_text.strip()
@@ -417,11 +425,18 @@ class VnptAgent(BaselineAgent):
                 "time_budget_sec": self._time_budget_sec,
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
+                "tier_tpm_limits": (
+                    dict(rate_limiter.tier_tpm_limits)
+                    if rate_limiter is not None
+                    else dict(DEFAULT_TIER_TPM_LIMITS)
+                ),
                 "window_sec": SAFE_WINDOW_SEC,
                 "min_interval_sec": SAFE_MIN_INTERVAL_SEC,
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "allow_fallback": self._allow_fallback,
                 "gui_mode": env_probe.gui_mode,
+                "primary_model": primary_model[0],
+                "flash_model": flash_model[0] if flash_model else None,
                 "escalation_model": escalation_model[0] if escalation_model else None,
                 "escalate_after_steps": self._escalate_after_steps,
                 "escalate_after_sec": self._escalate_after_sec,
@@ -434,7 +449,25 @@ class VnptAgent(BaselineAgent):
         executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
 
         async def _pre_finish_check() -> tuple[bool, str]:
-            return await verify_expected_outputs(environment, instruction)
+            return await verify_expected_outputs(
+                environment,
+                instruction,
+                readonly_snapshot=env_probe.readonly_snapshot,
+                numbered_series=env_probe.numbered_series,
+                inspected_files=executor.inspected_files,
+                inspected_patterns=executor.inspected_patterns,
+            )
+
+        extra_graph_kwargs = _filter_supported_kwargs(
+            build_agent_graph,
+            {
+                "primary_model": primary_model,
+                "flash_model": flash_model,
+                "model_roster": roster,
+                "env_probe": env_probe,
+                "instruction": instruction,
+            },
+        )
 
         loop = build_agent_graph(
             client=client,
@@ -462,6 +495,7 @@ class VnptAgent(BaselineAgent):
             long_context_model=long_context_model,
             tool_choice_explicit=bool(self._requested_tool_choice),
             gui_mode=env_probe.gui_mode,
+            **extra_graph_kwargs,
         )
 
         initial_state: AgentState = {
@@ -504,6 +538,8 @@ class VnptAgent(BaselineAgent):
                 "min_interval_sec": SAFE_MIN_INTERVAL_SEC,
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "gui_mode": env_probe.gui_mode,
+                "primary_model": primary_model[0],
+                "flash_model": flash_model[0] if flash_model else None,
                 "escalation_model": escalation_model[0] if escalation_model else None,
                 "long_context_model": long_context_model[0] if long_context_model else None,
             }

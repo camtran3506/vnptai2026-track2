@@ -32,6 +32,8 @@ import argparse
 import hashlib
 import shutil
 import sys
+import tempfile
+import urllib.request
 from pathlib import Path
 
 # Allow running script directly from repo root or harness/.
@@ -158,12 +160,34 @@ def _extract_dict_from_yml(yml_path: Path, out_txt: Path, *, list_key: str = "ch
     print(f"[GEN] {out_txt.name} ({len(items)} entries)")
 
 
+def _download_one(repo_id: str, hf_name: str, target: Path) -> None:
+    try:
+        from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+    except ImportError:
+        hf_hub_download = None
+
+    if hf_hub_download is not None:
+        cached = Path(hf_hub_download(repo_id=repo_id, filename=hf_name))
+        shutil.copy2(cached, target)
+        return
+
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{hf_name}"
+    req = urllib.request.Request(url, headers={"User-Agent": "vnpt-track2-harness/1.0"})
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".dl_", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp_path.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1 << 20)
+        tmp_path.replace(target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _download_spec_list(
     dest: Path,
     specs: list[tuple[str, str, str, str | None]],
 ) -> None:
-    from huggingface_hub import hf_hub_download
-
     dest.mkdir(parents=True, exist_ok=True)
     for local_name, repo_id, hf_name, expected_sha in specs:
         target = dest / local_name
@@ -172,8 +196,7 @@ def _download_spec_list(
                 print(f"[OK] {local_name} already present")
                 continue
         print(f"[DL] {repo_id}/{hf_name} -> {target.name} ...")
-        cached = Path(hf_hub_download(repo_id=repo_id, filename=hf_name))
-        shutil.copy2(cached, target)
+        _download_one(repo_id, hf_name, target)
         target.chmod(0o644)
         actual_sha = _sha256_file(target)
         if expected_sha is not None and actual_sha != expected_sha:

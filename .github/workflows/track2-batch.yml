@@ -98,6 +98,13 @@ jobs:
           pip install ./kit
           pip install -e ./harness
 
+      - name: Download and verify offline OCR models
+        shell: bash
+        run: |
+          set -euo pipefail
+          python harness/scripts/download_ocr_models.py --dest harness/ocr_models
+          python -c "from harness.ocr import is_ocr_available, get_ocr_engine; assert is_ocr_available(), 'OCR unavailable'; eng = get_ocr_engine(); assert eng is not None, 'OCR engine failed to load'; print('OCR ready:', eng.models_dir)"
+
       - name: Write kit/.env.team from GitHub Secrets
         env:
           VNPTAI_API_KEY: ${{ secrets.VNPTAI_API_KEY }}

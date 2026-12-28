@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import html as html_lib
+import importlib.util
 import logging
 import math
 import os
@@ -45,6 +46,14 @@ from .htr_convtext import (
 )
 
 logger = logging.getLogger(__name__)
+
+_REQUIRED_OCR_MODULES: tuple[str, ...] = (
+    "onnxruntime",
+    "rapidocr_onnxruntime",
+    "cv2",
+    "numpy",
+    "pypdfium2",
+)
 
 # Core filenames inside models_dir.
 DET_MODEL_FILE = "ppocrv5_mobile_det.onnx"
@@ -381,8 +390,9 @@ def resolve_ocr_models_dir() -> Path | None:
         [
             Path("/harness/ocr_models"),
             harness_root / "ocr_models",
-            here.parent.parent / "ocr_models",
             repo_root / "st_osv" / "ocr_models",
+            here.parent / "ocr_models",
+            here.parent.parent / "ocr_models",
             here.parent / "models",
         ]
     )
@@ -390,6 +400,35 @@ def resolve_ocr_models_dir() -> Path | None:
         if _dir_has_all_models(cand):
             return cand
     return None
+
+
+def _is_ocr_disabled_by_env() -> bool:
+    for env_key in ("VNPT_DISABLE_LOCAL_OCR", "ST_OSV_DISABLE_LOCAL_OCR"):
+        if os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
+def is_ocr_available() -> bool:
+    """Return True iff offline CPU Hybrid OCR is enabled, runtime deps are installed, and models exist.
+
+    Fast and side-effect-free (does not load ONNX/PyTorch sessions).
+    """
+    if _is_ocr_disabled_by_env():
+        return False
+    if _ENGINE_INSTANCE is not None:
+        return True
+    if _ENGINE_INIT_FAILED:
+        return False
+    if resolve_ocr_models_dir() is None:
+        return False
+    for mod_name in _REQUIRED_OCR_MODULES:
+        try:
+            if importlib.util.find_spec(mod_name) is None:
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+    return True
 
 
 def _resolve_num_threads() -> int:
@@ -1988,9 +2027,8 @@ def get_ocr_engine() -> LocalOCREngine | None:
     """Return the lazy-initialized process-wide LocalOCREngine, or None if unavailable/disabled."""
     global _ENGINE_INSTANCE, _ENGINE_INIT_FAILED
 
-    for env_key in ("VNPT_DISABLE_LOCAL_OCR", "ST_OSV_DISABLE_LOCAL_OCR"):
-        if os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes"):
-            return None
+    if _is_ocr_disabled_by_env():
+        return None
     if _ENGINE_INSTANCE is not None:
         return _ENGINE_INSTANCE
     if _ENGINE_INIT_FAILED:
@@ -2248,6 +2286,7 @@ __all__ = [
     "OCRResult",
     "LocalOCREngine",
     "resolve_ocr_models_dir",
+    "is_ocr_available",
     "resolve_ocr_workers",
     "load_paddle_character_dict",
     "decode_ctc_greedy",

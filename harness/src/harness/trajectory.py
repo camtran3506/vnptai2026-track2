@@ -14,12 +14,36 @@ from typing import Any
 MAX_REASONING_LOG_CHARS = 8_000
 MAX_TOOL_ARGS_LOG_CHARS = 4_000
 MAX_TOOL_RESULT_LOG_CHARS = 4_000
-OLD_TOOL_RESULT_COMPACT_CHARS = 600
-ROLLING_TOOL_RESULT_THRESHOLD = 1_800
-ROLLING_TOOL_RESULT_KEEP_CHARS = 600
-DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 18_000
+OLD_TOOL_RESULT_COMPACT_CHARS = 800
+ROLLING_TOOL_RESULT_THRESHOLD = 4_000
+ROLLING_TOOL_RESULT_KEEP_CHARS = 2_000
+POLICY_TOOL_RESULT_THRESHOLD = 8_000
+POLICY_TOOL_RESULT_KEEP_CHARS = 8_000
+POLICY_TIER2_COMPACT_CHARS = 4_000
+DEFAULT_KEEP_RECENT_GROUPS = 4
+DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 28_000
+GUI_SOFT_PROMPT_TOKEN_LIMIT = 13_000
+GUI_KEEP_RECENT_IMAGES = 1
+GUI_KEEP_RECENT_GROUPS = 4
 
 _TMP_PATH_HINT_RE = re.compile(r"/tmp/[A-Za-z0-9_./-]+\.(?:json|txt|md|csv|py|log|pdf)\b")
+_APP_FILES_PATH_RE = re.compile(r"/app/files/[^\s`'\"(),;:\]}>]+", re.IGNORECASE)
+_POLICY_KEYWORD_RE = re.compile(
+    r"(?:"
+    r"policy|quy[_ -]?che|quy\s+chế|the[_ -]?le|thể\s+lệ|"
+    r"phu[_ -]?luc|phụ\s+lục|huong[_ -]?dan|hướng\s+dẫn|"
+    r"dieu[_ -]?le|điều\s+lệ|quy[_ -]?dinh|quy\s+định|"
+    r"chinh[_ -]?sach|chính\s+sách|bo[_ -]?sung|bổ\s+sung|"
+    r"thong[_ -]?bao|thông\s+báo|pre[_ -]?state|instruction|"
+    r"facts\.md|addendum|amendment|rules\b|readme\b"
+    r")",
+    re.IGNORECASE,
+)
+_POLICY_READ_TOOLS = frozenset({"read_file", "inspect_pdf", "ocr_files", "run_shell"})
+_READ_PATH_HEADER_RE = re.compile(
+    r"^(?:File:\s*|inspect_pdf\(|ocr_files\()([^\s),]+)",
+    re.IGNORECASE,
+)
 
 
 def _now_iso() -> str:
@@ -428,26 +452,260 @@ def _truncate_tool_message(
     return False
 
 
+def _extract_tool_text(msg: dict[str, Any]) -> str:
+    content = msg.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        return "\n".join(p for p in parts if p)
+    return ""
+
+
+def _tool_calls_by_id(group: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    mapping: dict[str, dict[str, Any]] = {}
+    for msg in group:
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            for tc in msg["tool_calls"]:
+                if isinstance(tc, dict) and tc.get("id"):
+                    mapping[str(tc["id"])] = tc
+    return mapping
+
+
+def _extract_source_label(msg: dict[str, Any], tool_call: dict[str, Any] | None = None) -> str:
+    """Return best-effort source path or label for a tool message."""
+    if tool_call is not None:
+        fn = tool_call.get("function") or {}
+        raw_args = fn.get("arguments") or ""
+        try:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) else {}
+        except Exception:
+            parsed = {}
+        if isinstance(parsed, dict):
+            path = parsed.get("path")
+            if isinstance(path, str) and path.strip():
+                return path.strip()
+            paths = parsed.get("paths")
+            if isinstance(paths, list) and paths:
+                clean_paths = [str(p).strip() for p in paths if isinstance(p, str) and p.strip()]
+                if clean_paths:
+                    return ", ".join(clean_paths[:3]) + (f" (+{len(clean_paths) - 3})" if len(clean_paths) > 3 else "")
+            cmd = parsed.get("command")
+            if isinstance(cmd, str):
+                m_app = _APP_FILES_PATH_RE.search(cmd)
+                if m_app:
+                    return m_app.group(0)
+                m_tmp = _TMP_PATH_HINT_RE.search(cmd)
+                if m_tmp:
+                    return m_tmp.group(0)
+
+    text = _extract_tool_text(msg)
+    head = text[:500]
+    m_hdr = _READ_PATH_HEADER_RE.search(head)
+    if m_hdr:
+        return m_hdr.group(1).strip("'\"")
+    m_app = _APP_FILES_PATH_RE.search(head)
+    if m_app:
+        return m_app.group(0)
+    return ""
+
+
+def is_protected_policy_message(
+    msg: dict[str, Any],
+    tool_call: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when a tool result contains policy, instruction, /app/files/, or state context.
+
+    Protected messages are preserved up to POLICY_TOOL_RESULT_KEEP_CHARS (8,000 chars)
+    during Tier 1 rolling compaction and prioritized over ordinary dumps in Tier 2.
+    """
+    if msg.get("role") != "tool":
+        return False
+
+    tool_name = ""
+    raw_args = ""
+    if tool_call is not None:
+        fn = tool_call.get("function") or {}
+        tool_name = str(fn.get("name") or "").strip().lower()
+        raw_args = str(fn.get("arguments") or "")
+        if tool_name and tool_name not in _POLICY_READ_TOOLS:
+            return False
+
+    text = _extract_tool_text(msg)
+    if not text.strip():
+        return False
+    head = text[:800]
+
+    # Check tool arguments first (paths, commands referencing /app/files/ or policy/state files)
+    if raw_args:
+        if "/app/files/" in raw_args or _POLICY_KEYWORD_RE.search(raw_args):
+            return True
+
+    # Check tool output header / leading text
+    if "/app/files/" in head or _POLICY_KEYWORD_RE.search(head):
+        return True
+
+    return False
+
+
+def _group_has_protected_policy(group: list[dict[str, Any]]) -> bool:
+    tc_map = _tool_calls_by_id(group)
+    for msg in group:
+        if msg.get("role") == "tool":
+            tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if is_protected_policy_message(msg, tc):
+                return True
+    return False
+
+
+def extract_pinned_policy_context(
+    messages: list[dict[str, Any]],
+    max_chars: int = 16_000,
+) -> str:
+    """Extract uncompacted policy, /app/files/, and state-note excerpts from conversation history.
+
+    Intended for feeding a fresh-context Layer-2 Adversarial Critic directly with
+    policy/rule/state context without dragging in bulky raw shell/HTML noise.
+    Never emits base64 image data URIs and strictly respects `max_chars`.
+    """
+    if not messages or max_chars <= 0:
+        return ""
+
+    groups = _group_turns(messages[2:] if len(messages) > 2 else messages)
+    # Ordered map of source_key -> (display_label, best_text)
+    collected: dict[str, tuple[str, str]] = {}
+    anon_idx = 0
+
+    for group in groups:
+        tc_map = _tool_calls_by_id(group)
+        for msg in group:
+            if msg.get("role") != "tool":
+                continue
+            tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if not is_protected_policy_message(msg, tc):
+                continue
+            raw_text = _extract_tool_text(msg).strip()
+            if not raw_text:
+                continue
+            # Ensure no inline data URI leaks into critic context.
+            clean_text = re.sub(
+                r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+",
+                "[image_data_uri omitted]",
+                raw_text,
+            )
+            label = _extract_source_label(msg, tc)
+            if label:
+                key = label.lower()
+            else:
+                anon_idx += 1
+                label = f"policy_excerpt_{anon_idx}"
+                key = f"{label}:{clean_text[:80]}"
+
+            prev = collected.get(key)
+            if prev is None or len(clean_text) > len(prev[1]):
+                collected[key] = (label, clean_text)
+
+    if not collected:
+        return ""
+
+    entries = list(collected.values())
+    total_len = sum(len(lbl) + len(txt) + 24 for lbl, txt in entries)
+    sections: list[str] = []
+
+    if total_len <= max_chars:
+        for lbl, txt in entries:
+            sections.append(f"--- [Source: {lbl}] ---\n{txt}")
+        out = "\n\n".join(sections)
+        return out[:max_chars]
+
+    # Budget proportionally across entries so every policy document keeps representation.
+    overhead_per_entry = 40
+    avail = max(120, max_chars - overhead_per_entry * len(entries))
+    raw_sum = max(1, sum(len(txt) for _, txt in entries))
+    used = 0
+    for idx, (lbl, txt) in enumerate(entries):
+        header = f"--- [Source: {lbl}] ---\n"
+        remaining_budget = max_chars - used - (2 if sections else 0)
+        if remaining_budget <= len(header) + 40:
+            break
+        share = max(200, int(avail * (len(txt) / raw_sum)))
+        # Never exceed remaining budget
+        entries_left = len(entries) - idx - 1
+        reserve_for_rest = min(entries_left * 240, max(0, remaining_budget // 2))
+        per_entry_cap = max(80, min(share, remaining_budget - len(header) - reserve_for_rest))
+        body = _truncate_text_head_tail(txt, per_entry_cap) if len(txt) > per_entry_cap else txt
+        block = header + body
+        if used + len(block) + (2 if sections else 0) > max_chars:
+            trim = max_chars - used - (2 if sections else 0)
+            if trim <= len(header) + 20:
+                break
+            block = header + _truncate_text_head_tail(txt, trim - len(header))
+        sections.append(block)
+        used += len(block) + (2 if len(sections) > 1 else 0)
+
+    out = "\n\n".join(sections)
+    if len(out) > max_chars:
+        return out[:max_chars]
+    return out
+
+
+def _summarize_old_gui_tool_message(msg: dict[str, Any], tc: dict[str, Any] | None) -> bool:
+    """Compact an older gui_act/gui_screenshot tool result into a 1-line summary (saves ~150-400 chars/turn)."""
+    if msg.get("role") != "tool" or not isinstance(tc, dict):
+        return False
+    fn = tc.get("function") or {}
+    tname = str(fn.get("name") or "")
+    if tname not in ("gui_act", "gui_screenshot"):
+        return False
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        text = raw_content
+    elif isinstance(raw_content, list):
+        text = " ".join(
+            str(p.get("text") or "")
+            for p in raw_content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+    else:
+        return False
+    if len(text) <= 140 and isinstance(raw_content, str):
+        return False
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), text.strip())
+    summary = first_line[:135] + ("..." if len(first_line) > 135 else "")
+    msg["content"] = summary
+    return True
+
+
 def compact_messages(
     messages: list[dict[str, Any]],
     context_limit: int,
     last_prompt_tokens: int = 0,
     *,
     force: bool = False,
-    keep_recent_groups: int = 3,
+    keep_recent_groups: int = DEFAULT_KEEP_RECENT_GROUPS,
     reserve_output_tokens: int = 4096,
     soft_token_limit: int | None = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
+    gui_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
-    """Compact conversation history with rolling observation masking and token ceilings.
+    """Compact conversation history with policy-aware rolling masking and token ceilings.
 
     Tier 1 (always runs when len(groups) > 1):
-    - Strips images from all turn groups except the latest 1 group.
-    - Trims older (> keep_recent_groups) oversized tool outputs (> 4,000 chars) down to
-      2,000 chars using head+tail truncation so full policy PDFs/rules stay intact.
+    - Strips images from all turn groups except the latest 2 groups.
+    - Trims older (> keep_recent_groups=4) ordinary oversized tool outputs (> 4,000 chars)
+      down to 2,000 chars using head+tail truncation with /tmp/* path hints preserved.
+    - Protects policy/instruction/state/files reads (`/app/files/*`, quy_che, the_le,
+      phu_luc, huong_dan, dieu_le, pre_state, facts.md) up to 8,000 chars so policy
+      clauses are never destroyed by rolling compaction.
 
-    Tier 2 (runs when force=True or above soft/hard token ceiling):
-    - Compacts older tool outputs down to 500 chars.
-    - Drops oldest complete atomic turn groups to stay within budget.
+    Tier 2 (runs when force=True or above soft/hard token ceiling, default 28,000):
+    - Compacts older ordinary tool outputs down to 800 chars, while keeping protected
+      policy/state reads at up to 4,000 chars.
+    - Drops oldest non-protected atomic turn groups first (pinning group 0 and protected
+      policy groups as long as possible) to stay within budget.
     - Applies last-resort truncation if still oversized or force=True made no change.
 
     Guarantees:
@@ -464,24 +722,42 @@ def compact_messages(
 
     changed = False
 
-    # Tier 1: Rolling observation masking (always keeps prompt lean for TPM scoring).
-    # Keep images from the latest 2 turn groups so a single targeted crop does not wipe out
-    # the preceding full-page view.
-    if len(groups) > 2:
-        for g in groups[:-2]:
+    # Tier 1: Rolling observation masking (preserves policy/files reads at 8,000 chars).
+    # In GUI mode, keep only the latest 1 screenshot group (each 1280x720 screenshot costs ~900-1100
+    # image tokens!) and summarize older gui_act/gui_screenshot tool outputs beyond the last 4 turns
+    # into 1-line action summaries so GUI prompts stay lean (~8-9.5K tokens instead of 15K+).
+    keep_img_groups = GUI_KEEP_RECENT_IMAGES if gui_mode else 2
+    if len(groups) > keep_img_groups:
+        for g in groups[:-keep_img_groups]:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
 
-    rolling_cutoff = max(0, len(groups) - max(1, keep_recent_groups))
+    eff_keep_recent = min(keep_recent_groups, GUI_KEEP_RECENT_GROUPS) if gui_mode else keep_recent_groups
+    rolling_cutoff = max(0, len(groups) - max(1, eff_keep_recent))
     for g in groups[:rolling_cutoff]:
+        tc_map = _tool_calls_by_id(g)
         for msg in g:
-            if _truncate_tool_message(
-                msg,
-                limit=ROLLING_TOOL_RESULT_KEEP_CHARS,
-                min_len_to_compact=ROLLING_TOOL_RESULT_THRESHOLD,
-            ):
+            if msg.get("role") != "tool":
+                continue
+            tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if gui_mode and _summarize_old_gui_tool_message(msg, tc):
                 changed = True
+                continue
+            if is_protected_policy_message(msg, tc):
+                if _truncate_tool_message(
+                    msg,
+                    limit=POLICY_TOOL_RESULT_KEEP_CHARS,
+                    min_len_to_compact=POLICY_TOOL_RESULT_THRESHOLD,
+                ):
+                    changed = True
+            else:
+                if _truncate_tool_message(
+                    msg,
+                    limit=ROLLING_TOOL_RESULT_KEEP_CHARS,
+                    min_len_to_compact=ROLLING_TOOL_RESULT_THRESHOLD,
+                ):
+                    changed = True
 
     # Compute current token pressure using original message sizes vs last_prompt_tokens.
     effective_limit = max(4096, context_limit - max(0, reserve_output_tokens))
@@ -509,7 +785,10 @@ def compact_messages(
     tier1_tokens = int(_estimate_chars(tier1_rebuilt) / observed_cpt)
 
     if soft_token_limit is not None and soft_token_limit > 0:
-        soft_limit = min(int(soft_token_limit), int(effective_limit * 0.65))
+        eff_soft_cap = min(int(soft_token_limit), GUI_SOFT_PROMPT_TOKEN_LIMIT) if gui_mode else int(soft_token_limit)
+        soft_limit = min(eff_soft_cap, int(effective_limit * 0.65))
+    elif gui_mode:
+        soft_limit = min(GUI_SOFT_PROMPT_TOKEN_LIMIT, int(effective_limit * 0.65))
     else:
         soft_limit = int(effective_limit * 0.72)
 
@@ -520,29 +799,61 @@ def compact_messages(
         return tier1_rebuilt, True
 
     # Tier 2: Aggressive compaction under soft/hard token ceiling.
-    target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
-    target_chars = int(target_tokens * observed_cpt)
+    if gui_mode and not force:
+        target_tokens = int(soft_limit * 0.65)
+        # In GUI mode, observed_cpt from last_prompt_tokens includes ~1K image tokens + tool schemas;
+        # cap observed_cpt at 2.5 so Tier 2 drops enough older GUI turns to bring real prompts <= ~8-9K tokens!
+        target_chars = int(target_tokens * min(observed_cpt, 2.5))
+    else:
+        target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
+        target_chars = int(target_tokens * observed_cpt)
 
-    # Pass 1: truncate tool outputs in groups older than the latest 2 groups.
+    # Pass 1: truncate tool outputs (and older verbose assistant prose in GUI mode)
     tier2_cutoff = max(0, len(groups) - 2)
     for g in groups[:tier2_cutoff]:
+        tc_map = _tool_calls_by_id(g)
         for msg in g:
-            if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
+            if gui_mode and msg.get("role") == "assistant" and isinstance(msg.get("content"), str) and len(msg["content"]) > 240:
+                msg["content"] = msg["content"][:220] + "... [compacted]"
+                changed = True
+                continue
+            if msg.get("role") != "tool":
+                continue
+            tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if gui_mode and _summarize_old_gui_tool_message(msg, tc):
+                changed = True
+                continue
+            lim = POLICY_TIER2_COMPACT_CHARS if is_protected_policy_message(msg, tc) else OLD_TOOL_RESULT_COMPACT_CHARS
+            if _truncate_tool_message(msg, limit=lim):
                 changed = True
 
-    # Pass 2: drop oldest complete turn groups while pinning group 0 (initial recon /
-    # policy PDFs) as long as possible; only drop group 0 if len(groups) == min_keep + 1.
+    # Pass 2: drop oldest complete turn groups while pinning group 0 AND protected policy
+    # groups as long as possible; only drop protected/group-0 groups when no ordinary
+    # droppable groups remain.
     rebuilt = _rebuild(with_note=False)
     dropped = 0
     pinned_first = False
     min_keep = 1 if force else min(2, len(groups))
     while len(groups) > min_keep and ((force and dropped == 0) or _estimate_chars(rebuilt) > target_chars):
-        if len(groups) > min_keep + 1:
-            groups.pop(1)
-            pinned_first = True
-        else:
+        droppable_end = len(groups) - min_keep
+        drop_idx: int | None = None
+        # First prefer dropping oldest non-protected group strictly before the protected tail `groups[-min_keep:]`
+        for idx in range(1, droppable_end):
+            if not _group_has_protected_policy(groups[idx]):
+                drop_idx = idx
+                break
+        if drop_idx is None:
+            if droppable_end > 1:
+                drop_idx = 1
+            else:
+                drop_idx = 0
+
+        if drop_idx == 0:
             groups.pop(0)
             pinned_first = False
+        else:
+            groups.pop(drop_idx)
+            pinned_first = True
         dropped += 1
         changed = True
         rebuilt = _rebuild(with_note=True, pinned_first=pinned_first)
