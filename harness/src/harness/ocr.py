@@ -778,15 +778,22 @@ def classify_crop_handwriting(
 
         # 1. Blue/ballpoint ink chromaticity (strong fill-in handwriting cue on scanned forms).
         if crop_bgr.ndim == 3 and crop_bgr.shape[2] >= 3:
+            ink_bool = ink_mask > 0
             b = crop_bgr[:, :, 0].astype(np.int16)
             g = crop_bgr[:, :, 1].astype(np.int16)
             r = crop_bgr[:, :, 2].astype(np.int16)
-            blue_mask = (b >= 75) & ((b - r) >= 25) & ((b - g) >= 10)
-            blue_ratio = float(np.sum(blue_mask)) / float(max(1, ink_pixels))
-            if blue_ratio >= 0.25:
-                score += 0.65
-            elif blue_ratio >= 0.12:
-                score += 0.40
+            mean_b_minus_r = float(np.mean(b[ink_bool] - r[ink_bool]))
+            mean_b_minus_g = float(np.mean(b[ink_bool] - g[ink_bool]))
+            blue_ink_mask = ink_bool & (b >= 75) & ((b - r) >= 25) & ((b - g) >= 10)
+            red_ink_mask = ink_bool & ((r - b) >= 25)
+            blue_ratio = float(np.sum(blue_ink_mask)) / float(max(1, ink_pixels))
+            red_ratio = float(np.sum(red_ink_mask)) / float(max(1, ink_pixels))
+            # Require genuine net blue ballpoint ink (reject balanced RGB subpixel anti-aliasing on black print).
+            if mean_b_minus_r >= 12.0 and mean_b_minus_g >= 8.0 and blue_ratio > red_ratio * 2.0:
+                if blue_ratio >= 0.25:
+                    score += 0.65
+                elif blue_ratio >= 0.12:
+                    score += 0.40
 
         # 2. Stroke-width coefficient of variation via distance transform.
         dist = cv2.distanceTransform(ink_mask, cv2.DIST_L2, 3)

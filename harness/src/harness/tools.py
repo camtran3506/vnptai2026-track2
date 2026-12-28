@@ -2629,7 +2629,13 @@ class ToolExecutor:
             return ToolResult(text=block_msg, is_error=True)
 
         clamped = max(1, min(timeout_sec, 180))
-        res = await self._env.exec(command=command, timeout_sec=clamped)
+        exec_command = command
+        if (
+            ("python" in command or "kit_helpers" in command)
+            and "PYTHONPATH=" not in command
+        ):
+            exec_command = f'export PYTHONPATH="/tmp/work${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
+        res = await self._env.exec(command=exec_command, timeout_sec=clamped)
         stdout = res.stdout or ""
         stderr = res.stderr or ""
 

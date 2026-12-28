@@ -601,6 +601,17 @@ def _resolve_default_cookie(cookie: str | None, headers: dict[str, str] | None) 
     return None
 
 
+def _normalize_url(url: str) -> str:
+    """Percent-encode non-ASCII/space characters in path, query, and fragment preserving ASCII case."""
+    parts = urllib.parse.urlsplit(str(url))
+    safe_path = "/%:@!$&'()*+,;=-._~"
+    safe_qf = "/%:@!$&'()*+,;=?-._~"
+    path = urllib.parse.quote(parts.path, safe=safe_path)
+    query = urllib.parse.quote(parts.query, safe=safe_qf)
+    fragment = urllib.parse.quote(parts.fragment, safe=safe_qf)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
+
+
 def http_get(
     url: str,
     cookie: str | None = None,
@@ -609,13 +620,14 @@ def http_get(
     raise_for_status: bool = True,
 ) -> dict[str, Any]:
     """Perform an HTTP GET request preserving exact URL case (auto-loads /app/.session when cookie=None)."""
+    norm_url = _normalize_url(url)
     req_headers: dict[str, str] = {"User-Agent": "track2-helpers/2.0"}
     eff_cookie = _resolve_default_cookie(cookie, headers)
     if eff_cookie:
         req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    req = urllib.request.Request(norm_url, headers=req_headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -635,7 +647,7 @@ def http_get(
             raise RuntimeError(f"HTTP GET {exc.code} for {url}: {body[:300]}") from exc
         return {
             "status": int(exc.code),
-            "url": exc.geturl() or url,
+            "url": exc.geturl() or norm_url,
             "headers": resp_headers,
             "body": body,
         }
@@ -644,34 +656,59 @@ def http_get(
 def http_post(
     url: str,
     data: Any = None,
-    content_type: str = "application/x-www-form-urlencoded",
+    content_type: str | None = None,
     cookie: str | None = None,
     timeout: int = 20,
     headers: dict[str, str] | None = None,
     raise_for_status: bool = True,
+    json_data: Any = None,
 ) -> dict[str, Any]:
     """Perform an HTTP POST request with UTF-8 form or JSON body encoding."""
+    norm_url = _normalize_url(url)
+    if json_data is not None and data is None:
+        data = json_data
+
+    header_ct: str | None = None
+    if headers:
+        for hk, hv in headers.items():
+            if hk.lower() == "content-type":
+                header_ct = str(hv)
+                break
+
+    if header_ct is not None:
+        eff_ct = header_ct
+    elif content_type is not None:
+        eff_ct = content_type
+    elif (
+        json_data is not None
+        or "/api/" in norm_url.lower()
+        or isinstance(data, list)
+        or (isinstance(data, dict) and any(isinstance(v, (dict, list)) for v in data.values()))
+    ):
+        eff_ct = "application/json; charset=utf-8"
+    else:
+        eff_ct = "application/x-www-form-urlencoded"
+
     if data is None:
         payload = b""
     elif isinstance(data, (bytes, bytearray)):
         payload = bytes(data)
-    elif "json" in content_type.lower() and not isinstance(data, str):
+    elif "json" in eff_ct.lower() and not isinstance(data, str):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     elif isinstance(data, dict):
         payload = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
     else:
         payload = str(data).encode("utf-8")
 
-    req_headers: dict[str, str] = {
-        "User-Agent": "track2-helpers/2.0",
-        "Content-Type": content_type,
-    }
+    req_headers: dict[str, str] = {"User-Agent": "track2-helpers/2.0"}
+    if header_ct is None:
+        req_headers["Content-Type"] = eff_ct
     eff_cookie = _resolve_default_cookie(cookie, headers)
     if eff_cookie:
         req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
+    req = urllib.request.Request(norm_url, data=payload, headers=req_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -691,7 +728,7 @@ def http_post(
             raise RuntimeError(f"HTTP POST {exc.code} for {url}: {body[:300]}") from exc
         return {
             "status": int(exc.code),
-            "url": exc.geturl() or url,
+            "url": exc.geturl() or norm_url,
             "headers": resp_headers,
             "body": body,
         }

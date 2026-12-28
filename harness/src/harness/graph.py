@@ -200,6 +200,8 @@ _BULK_INGEST_TOOL_CHARS_THRESHOLD = 6_000
 _STICKY_FAILOVER_MIN_STEPS = 3
 _STICKY_FAILOVER_COOLDOWN_SEC = 45.0
 _GUI_X11_DEESCALATE_PROGRESS_STEPS = 4
+_NON_GUI_DEESCALATE_PROGRESS_STEPS = 3
+_AUDIT_PATCHING_MAX_STEPS = 4
 _CONSECUTIVE_TOOL_ERRORS_ESCALATE = 3
 _REPEATED_ERROR_SIG_ESCALATE = 3
 _GUI_NEAR_CLICK_RADIUS_PX = 12
@@ -946,6 +948,7 @@ def build_agent_graph(
     # Two-layer pre-finish Critic state
     critic_cycles = 0
     audit_patching_active = False
+    audit_patching_steps = 0
     audit_vision_crops_used = 0
     critic_enabled = (
         effective_escalation_model is not None
@@ -983,6 +986,7 @@ def build_agent_graph(
     last_turn_had_image = False
     last_turn_was_local_non_gui = False
     next_turn_role_hint: StepRole | None = None
+    last_llm_model_id: str = full_model_id
     worker_action_log: list[str] = []
     last_inline_calc_script: str = ""
 
@@ -1236,21 +1240,26 @@ def build_agent_graph(
         est_tokens: int,
         current_role: StepRole,
         allow_failover_to_swift: bool,
+        forbid_flash: bool = False,
     ) -> tuple[str, str, str, int | None] | None:
         """Pick an alternate allowed tier with headroom when current tier is rate-limited/waiting."""
-        if (
-            current_role == "critic"
-            or audit_patching_active
-            or current_role == "pre_mutation_check"
-            or is_gui_desktop
-            or (escalated and model_tier(current_fid) == "pro")
-        ):
-            return None
-        if not allow_any_failover:
+        if current_role == "critic" or not allow_any_failover:
             return None
 
-        allow_flash = current_role in ("cli_routine", "bulk_ingest") and not is_gui and not escalated
-        forbid_swift = (not allow_failover_to_swift) and (model_tier(current_fid) == "pro")
+        # NEVER switch directly from v-pro to v-flash, and never switch vision_boost,
+        # GUI, escalated, audit_patching, logic_synthesis, or pre_mutation_check to v-flash.
+        allow_flash = (
+            not forbid_flash
+            and current_role in ("cli_routine", "bulk_ingest")
+            and not is_gui
+            and not escalated
+            and not audit_patching_active
+            and model_tier(current_fid) != "pro"
+        )
+        # Allow v-swift as a congestion relief valve for v-pro on all non-Critic turns.
+        forbid_swift = (current_role == "critic") or (
+            not allow_failover_to_swift and model_tier(current_fid) != "pro"
+        )
 
         pool_pairs: list[tuple[str, str]] = []
         seen_ids: set[str] = {current_fid} | set(tried_models)
@@ -1269,11 +1278,13 @@ def build_agent_graph(
             seen_ids.add(fid)
             pool_pairs.append((fid, sn))
 
-        # Prefer flash offload first on routine/bulk_ingest when available; otherwise fallbacks
+        # Prefer flash offload first on routine/bulk_ingest when available; otherwise v-swift/fallbacks.
         if allow_flash and effective_flash_model is not None and (
             model_roster is not None or flash_model is not None
         ):
             _push(effective_flash_model)
+        if model_tier(current_fid) == "pro" and not forbid_swift and roster.swift is not None:
+            _push(roster.swift)
         for pair in fallbacks:
             _push(pair)
         if not pool_pairs and allow_flash:
@@ -1653,7 +1664,7 @@ def build_agent_graph(
     async def call_llm(state: AgentState) -> dict[str, Any]:
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
-        nonlocal gui_pinned_pro, next_turn_role_hint
+        nonlocal gui_pinned_pro, next_turn_role_hint, last_llm_model_id
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -1707,13 +1718,12 @@ def build_agent_graph(
             estimate_messages_tokens(messages, state["last_prompt_tokens"]),
         )
         current_role, apply_role_router = _classify_step_role(state, messages, est_prompt_tokens)
-        role_allow_failover_to_swift = current_role not in ("critic", "pre_mutation_check", "gui_grounding")
-        if audit_patching_active:
-            role_allow_failover_to_swift = False
+        role_allow_failover_to_swift = current_role != "critic"
+        is_vision_boost_turn = False
         # Clear single-turn role hint once consumed
         next_turn_role_hint = None
 
-        # Priority 1: Active audit patching stays strictly on v-pro(low)
+        # Priority 1: Active audit patching defaults to v-pro(low) with v-swift relief on congestion
         if audit_patching_active and effective_escalation_model is not None:
             esc_fid, esc_short = effective_escalation_model
             active_model_id = esc_fid
@@ -1721,14 +1731,14 @@ def build_agent_graph(
             active_reasoning = _adapt_reasoning_for_model(esc_short, "low")
             active_max_tokens = max(int(active_max_tokens) if active_max_tokens else 12288, 12288)
             active_tool_choice = _next_tool_choice_for(esc_short, active_tool_choice)
+            role_allow_failover_to_swift = True
             persisted_model_id = active_model_id
             persisted_short_name = active_short_name
             persisted_reasoning = active_reasoning
             persisted_max_tokens = active_max_tokens
             persisted_tool_choice = active_tool_choice
 
-        # Priority 2: gui_desktop routes proactively to v-pro(low) for step 0 & all GUI/screenshot turns,
-        # while allowing pure local-file non-GUI turns (current_role == "cli_routine") to offload off v-pro!
+        # Priority 2: gui_desktop prefers v-pro(low), relieving to v-swift(off) when v-pro is congested (>10s)
         elif is_gui_desktop and current_role == "gui_grounding" and roster.pro is not None:
             role_cfg, role_opts = select_model_for_role(
                 "gui_grounding",
@@ -1741,26 +1751,33 @@ def build_agent_graph(
             )
             active_model_id = role_cfg.model_id
             active_short_name = role_cfg.short_name
-            # Keep higher reasoning if already escalated, otherwise low
-            if _reasoning_rank(active_short_name, active_reasoning) < _reasoning_rank(active_short_name, "low"):
-                active_reasoning = role_opts["reasoning"]
-            active_max_tokens = max(
-                int(active_max_tokens) if active_max_tokens else 12288,
-                int(role_opts["max_tokens"]),
-                12288,
-            )
-            active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
             role_allow_failover_to_swift = role_cfg.allow_failover_to_swift
-            gui_pinned_pro = True
-            persisted_model_id = active_model_id
-            persisted_short_name = active_short_name
-            persisted_reasoning = active_reasoning
-            persisted_max_tokens = active_max_tokens
-            persisted_tool_choice = active_tool_choice
+            if model_tier(role_cfg.model_id) == "pro":
+                # Keep higher reasoning if already escalated, otherwise low
+                if _reasoning_rank(active_short_name, active_reasoning) < _reasoning_rank(active_short_name, "low"):
+                    active_reasoning = role_opts["reasoning"]
+                active_max_tokens = max(
+                    int(active_max_tokens) if active_max_tokens else 12288,
+                    int(role_opts["max_tokens"]),
+                    12288,
+                )
+                active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
+                persisted_model_id = active_model_id
+                persisted_short_name = active_short_name
+                persisted_reasoning = active_reasoning
+                persisted_max_tokens = active_max_tokens
+                persisted_tool_choice = active_tool_choice
+            else:
+                active_reasoning = role_opts["reasoning"]
+                active_max_tokens = int(role_opts["max_tokens"])
+                active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
+                transient_step_override = True
 
         # Priority 3: 1-step vision boost for single non-/tmp/ view_image on v-swift
         elif vision_boost_next_step:
             vision_boost_next_step = False
+            is_vision_boost_turn = True
+            role_allow_failover_to_swift = True
             if effective_escalation_model is not None and active_model_id != effective_escalation_model[0]:
                 esc_fid, esc_short = effective_escalation_model
                 trajectory.record_error(
@@ -1871,7 +1888,7 @@ def build_agent_graph(
                     if reasoning_enabled
                     else (int(active_max_tokens) if active_max_tokens else 4096)
                 )
-                output_allowance = min(eff_out_cap, 2400 if reasoning_enabled else 1200)
+                output_allowance = min(eff_out_cap, 1200 if reasoning_enabled else 600)
                 schema_overhead = (
                     800 if (active_tool_schemas and state["last_prompt_tokens"] == 0) else 0
                 )
@@ -1882,26 +1899,33 @@ def build_agent_graph(
                 )
                 deadline_ts = started_at + time_budget_sec - 10.0
                 rem_budget = max(0.0, remaining - 10.0)
-                # Bound acquire wait to 12.0s ONLY when an alternate tier is permitted by role policy
-                # and actually has a shorter wait (so rate_limit_wait_switch fires instead of 50s sleeps).
+                # Bound acquire wait on ALL non-Critic turns when an allowed alternate tier is
+                # significantly freer (12s for routine/GUI, 18s for vision_boost/escalated/audit/pro roles).
                 acquire_max_wait: float | None = None
-                if current_role in ("cli_routine", "bulk_ingest") and not escalated and not audit_patching_active:
+                if current_role != "critic":
+                    is_routine_switch = (
+                        current_role in ("cli_routine", "bulk_ingest")
+                        and not is_gui
+                        and not is_vision_boost_turn
+                        and not escalated
+                        and not audit_patching_active
+                    )
+                    wait_cap = 12.0 if (is_gui or is_routine_switch) else 18.0
                     alt_preview = _pick_rate_limit_switch_candidate(
                         current_fid=active_model_id,
                         tried_models=tried_models,
                         est_tokens=est_tokens,
                         current_role=current_role,
                         allow_failover_to_swift=role_allow_failover_to_swift,
+                        forbid_flash=is_vision_boost_turn,
                     )
                     if alt_preview is not None:
                         alt_fid = alt_preview[0]
                         if hasattr(rate_limiter, "wait_needed"):
                             cur_w = float(rate_limiter.wait_needed(active_model_id, est_tokens))
                             alt_w = float(rate_limiter.wait_needed(alt_fid, est_tokens))
-                            # Only trigger bounded switch when current tier actually faces a long wait (>12s)
-                            # AND the alternate tier is significantly freer (never switch for short 1-2s spacing!).
-                            if cur_w > 12.0 and alt_w + 2.0 < cur_w:
-                                acquire_max_wait = 12.0
+                            if cur_w > wait_cap and alt_w + 2.0 < cur_w:
+                                acquire_max_wait = wait_cap
                 try:
                     waited_s = await rate_limiter.acquire(
                         active_model_id,
@@ -1918,6 +1942,7 @@ def build_agent_graph(
                         est_tokens=est_tokens,
                         current_role=current_role,
                         allow_failover_to_swift=role_allow_failover_to_swift,
+                        forbid_flash=is_vision_boost_turn,
                     )
                     if switched is not None:
                         next_fid, next_short, next_r, next_mt = switched
@@ -1929,14 +1954,22 @@ def build_agent_graph(
                         active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
                         drop_extra_body = False
                         tried_models.add(active_model_id)
-                        transient_step_override = False
-                        _set_sticky_failover(
-                            active_model_id,
-                            active_short_name,
-                            state["step"],
-                            r_override=active_reasoning,
-                            mt_override=active_max_tokens,
+                        transient_step_override = True
+                        is_routine_switch = (
+                            current_role in ("cli_routine", "bulk_ingest")
+                            and not is_gui
+                            and not is_vision_boost_turn
+                            and not escalated
+                            and not audit_patching_active
                         )
+                        if is_routine_switch:
+                            _set_sticky_failover(
+                                active_model_id,
+                                active_short_name,
+                                state["step"],
+                                r_override=active_reasoning,
+                                mt_override=active_max_tokens,
+                            )
                         trajectory.record_error(
                             step=state["step"],
                             model=prev_fid,
@@ -2016,6 +2049,7 @@ def build_agent_graph(
                 )
                 if not getattr(response, "choices", None):
                     raise _make_empty_choices_error(client, "Gateway returned response with empty choices.")
+                last_llm_model_id = active_model_id
                 if rate_limiter is not None:
                     u = getattr(response, "usage", None)
                     used = int(getattr(u, "total_tokens", 0) or 0)
@@ -2763,8 +2797,9 @@ def build_agent_graph(
         nonlocal warned_180, warned_90, warned_45, consecutive_dup_steps
         nonlocal consecutive_unchanged_gui_steps, consecutive_tool_errors
         nonlocal finish_rejections, unverified_mutation, unverified_mutation_kind, post_write_nudged
-        nonlocal critic_cycles, audit_patching_active, audit_vision_crops_used
+        nonlocal critic_cycles, audit_patching_active, audit_patching_steps, audit_vision_crops_used
         nonlocal warned_tmp_many_images, vision_boost_next_step
+        nonlocal consecutive_dup_steps, consecutive_tool_errors
         nonlocal pro_progress_steps, gui_interactive_progress_steps
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars
@@ -2950,10 +2985,12 @@ def build_agent_graph(
                             critic_comp_tokens_added += int(c_u.get("completion_tokens", 0) or 0)
                         if c_passed:
                             audit_patching_active = False
+                            audit_patching_steps = 0
                             finished = True
                         else:
                             critic_cycles += 1
                             audit_patching_active = True
+                            audit_patching_steps = 0
                             audit_vision_crops_used = 0
                             result_is_error = False
                             result_text = (
@@ -3188,19 +3225,56 @@ def build_agent_graph(
             turn_all_local_non_gui and not turn_had_image and non_finish_calls > 0 and non_finish_errors == 0
         )
 
+        def _recover_from_flash_or_escalate(
+            reason: str,
+            *,
+            target_override: str | None = None,
+        ) -> dict[str, Any]:
+            nonlocal consecutive_dup_steps, consecutive_tool_errors
+            active_fid_cur = last_llm_model_id or state.get("active_model_id") or full_model_id
+            if model_tier(active_fid_cur) == "flash" and base_tier == "swift":
+                _clear_sticky_failover()
+                consecutive_dup_steps = 0
+                consecutive_tool_errors = 0
+                recent_call_sigs.clear()
+                recent_step_error_sigs.clear()
+                next_tc = _next_tool_choice_for(
+                    base_short_name, state.get("active_tool_choice") or tool_choice
+                )
+                trajectory.record_error(
+                    step=state["step"],
+                    model=active_fid_cur,
+                    error_type=f"deescalate:flash_{reason}",
+                    message=f"v-flash hit {reason} -> returning to {base_model_id} before escalating to v-pro",
+                )
+                return {
+                    "active_model_id": base_model_id,
+                    "active_short_name": base_short_name,
+                    "reasoning_override": base_reasoning,
+                    "active_tool_choice": next_tc,
+                    "max_tokens_override": max_tokens,
+                }
+            return _try_escalate(
+                state,
+                reason,
+                state["step"],
+                target_override=target_override,
+                temporary=(not is_gui_desktop),
+            )
+
         next_step = state["step"] + 1
         repeat_stop = False
         if not finished:
+            if audit_patching_active and non_finish_calls > 0:
+                audit_patching_steps += 1
+                if audit_patching_steps >= _AUDIT_PATCHING_MAX_STEPS:
+                    audit_patching_active = False
+                    audit_patching_steps = 0
             if non_finish_calls > 0:
                 if non_finish_errors == non_finish_calls:
                     consecutive_tool_errors += 1
                     if consecutive_tool_errors >= _CONSECUTIVE_TOOL_ERRORS_ESCALATE:
-                        esc = _try_escalate(
-                            state,
-                            "consecutive_tool_errors",
-                            state["step"],
-                            temporary=is_gui_x11,
-                        )
+                        esc = _recover_from_flash_or_escalate("consecutive_tool_errors")
                         if esc:
                             esc_updates.update(esc)
                 else:
@@ -3214,13 +3288,7 @@ def build_agent_graph(
                     and not esc_updates
                     and recent_step_error_sigs.count(step_error_sig) >= _REPEATED_ERROR_SIG_ESCALATE
                 ):
-                    esc = _try_escalate(
-                        state,
-                        "repeated_error",
-                        state["step"],
-                        target_override="low",
-                        temporary=is_gui_x11,
-                    )
+                    esc = _recover_from_flash_or_escalate("repeated_error", target_override="low")
                     if esc:
                         esc_updates.update(esc)
                     recent_step_error_sigs.clear()
@@ -3274,12 +3342,15 @@ def build_agent_graph(
                         "identical commands/clicks; either change your approach/coordinates to fix remaining issues, "
                         "or if outputs are written and verified, call finish immediately.]",
                     )
-                    esc = _try_escalate(
-                        state,
-                        "gui_abab_loop" if (is_gui and is_abab) else "duplicate_call",
-                        state["step"],
-                        temporary=is_gui_x11,
-                    )
+                    if is_gui:
+                        esc = _try_escalate(
+                            state,
+                            "gui_abab_loop" if is_abab else "duplicate_call",
+                            state["step"],
+                            temporary=is_gui_x11,
+                        )
+                    else:
+                        esc = _recover_from_flash_or_escalate("duplicate_call")
                     if esc:
                         esc_updates.update(esc)
             else:
@@ -3329,11 +3400,11 @@ def build_agent_graph(
                         and not is_abab
                     ):
                         pro_progress_steps += 1
-                        if pro_progress_steps >= 2:
-                            deesc = _deescalate_to_base(state, "error_resolved", state["step"])
+                        if pro_progress_steps >= _NON_GUI_DEESCALATE_PROGRESS_STEPS:
+                            deesc = _deescalate_to_base(state, "pro_unstuck", state["step"])
                             if deesc:
                                 esc_updates.update(deesc)
-                    else:
+                    elif non_finish_errors > 0 or is_exact_dup or is_abab:
                         pro_progress_steps = 0
 
         if not finished and not repeat_stop and effective_escalation_model is not None and not esc_updates:

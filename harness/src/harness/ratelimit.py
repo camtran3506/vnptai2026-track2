@@ -543,9 +543,8 @@ class RateLimiter:
             target_sid = self._find_unreconciled_slot(tier, reserved_tokens=reserved_tokens)
             if target_sid is not None:
                 rec = self._records[target_sid]
-                # Shift timestamp modestly (<= +10s) to absorb gateway completion lag without
-                # causing 2-task double-61s starvation loops on 40s v-pro calls!
-                rec[0] = min(now, float(rec[0]) + 10.0)
+                # Preserve original request-start timestamp so the sliding window stays 61s
+                # instead of inflating to 71s and starving concurrent v-pro calls.
                 rec[1] = actual
                 rec[3] = True
             else:

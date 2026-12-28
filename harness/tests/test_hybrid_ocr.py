@@ -193,6 +193,19 @@ def test_classify_crop_handwriting_printed_vs_blue_cursive() -> None:
     assert score_b >= 0.50
 
 
+def test_classify_crop_handwriting_rejects_subpixel_antialiased_black_print() -> None:
+    # Simulate pypdfium2 RGB subpixel fringes on black printed glyphs (balanced blue/red edges)
+    crop = np.full((34, 240, 3), 255, dtype=np.uint8)
+    for i in range(10):
+        x0 = 12 + i * 22
+        crop[8:26, x0 : x0 + 2] = (180, 120, 80)   # left blue fringe
+        crop[8:26, x0 + 2 : x0 + 8] = (20, 20, 20)  # black glyph stem
+        crop[8:26, x0 + 8 : x0 + 10] = (80, 120, 180)  # right red fringe
+    is_hw, score = classify_crop_handwriting(crop, doc_handwritten_hint=False)
+    assert not is_hw
+    assert score < 0.50
+
+
 def test_optional_preprocessors_ori_layout_slanet() -> None:
     img = np.full((600, 900, 3), 240, dtype=np.uint8)
 

@@ -1117,15 +1117,16 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(create_mock.call_args_list[idx].kwargs["reasoning_effort"], "low")
 
     async def test_duplicate_call_persists_on_non_gui_and_deescalates_on_gui_x11_after_4_steps(self) -> None:
-        # 1) Non-GUI (gui_mode="none"): duplicate_call escalates to v-pro (low) with temporary=False
-        #    and stays on v-pro (low) even after 2+ clean steps.
+        # 1) Non-GUI (gui_mode="none"): duplicate_call escalates to v-pro (low) with temporary=True
+        #    and de-escalates back to v-swift after 3 clean progress steps (no permanent v-pro trap!).
         dup_tc = _make_tc("d1", "run_shell", {"command": "curl -s http://shop/erp"})
         responses = [
             _make_response(tool_calls=[dup_tc]),  # call 0: v-swift
-            _make_response(tool_calls=[dup_tc]),  # call 1: v-swift -> duplicate escalates to v-pro low (persistent)
-            _make_response(tool_calls=[_make_tc("d2", "run_shell", {"command": "python3 /tmp/fix1.py"})]),  # call 2: v-pro
-            _make_response(tool_calls=[_make_tc("d3", "run_shell", {"command": "python3 /tmp/fix2.py"})]),  # call 3: v-pro
-            _make_response(tool_calls=[_make_finish_tc("d4")]),  # call 4: still on v-pro low!
+            _make_response(tool_calls=[dup_tc]),  # call 1: v-swift -> duplicate escalates to v-pro low
+            _make_response(tool_calls=[_make_tc("d2", "run_shell", {"command": "python3 /tmp/fix1.py"})]),  # call 2: v-pro (progress 1/3)
+            _make_response(tool_calls=[_make_tc("d3", "run_shell", {"command": "python3 /tmp/fix2.py"})]),  # call 3: v-pro (progress 2/3)
+            _make_response(tool_calls=[_make_tc("d4", "run_shell", {"command": "python3 /tmp/fix3.py"})]),  # call 4: v-pro (progress 3/3 -> de-escalate!)
+            _make_response(tool_calls=[_make_finish_tc("d5")]),  # call 5: back on v-swift!
         ]
         create_mock = AsyncMock(side_effect=responses)
         fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
@@ -1159,7 +1160,8 @@ class TestGraphExtensions(unittest.IsolatedAsyncioTestCase):
         for idx in (2, 3, 4):
             self.assertEqual(create_mock.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
             self.assertEqual(create_mock.call_args_list[idx].kwargs["reasoning_effort"], "low")
-        self.assertFalse(any(str(s.get("error_type") or "").startswith("deescalate:") for s in traj_data["steps"]))
+        self.assertEqual(create_mock.call_args_list[5].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertTrue(any(s.get("error_type") == "deescalate:pro_unstuck" for s in traj_data["steps"]))
 
         # 2) GUI X11 (gui_mode="gui_x11"): duplicate_call escalates to v-pro(low), gui_screenshot NEVER
         #    counts as progress, and requires >=4 consecutive interactive gui_act progress steps to de-escalate!
@@ -2601,7 +2603,7 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cm_sw.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-flash")
         self.assertEqual(cm_sw.call_args_list[0].kwargs["tool_choice"], "required")
 
-        # 4) Escalated v-pro NEVER downgrades to v-flash or v-swift on 429 (retries v-pro!)
+        # 4) Escalated v-pro retries v-pro on 1st 429, then relieves to v-swift (NEVER v-flash!) on 2nd 429
         req = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
         err_429 = RateLimitError(
             "429 pro",
@@ -2613,9 +2615,9 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
             side_effect=[
                 _make_response(tool_calls=[dup_tc]),  # call 0: v-swift
                 _make_response(tool_calls=[dup_tc]),  # call 1: v-swift -> escalates to v-pro(low)
-                err_429,  # call 2: escalated v-pro 429 #1
-                err_429,  # call 3: escalated v-pro 429 #2 -> MUST NOT downgrade to v-flash/v-swift!
-                _make_response(tool_calls=[_make_finish_tc("efin")]),  # call 4: still v-pro!
+                err_429,  # call 2: escalated v-pro 429 #1 -> retries v-pro
+                err_429,  # call 3: escalated v-pro 429 #2 -> relieves to v-swift (never v-flash!)
+                _make_response(tool_calls=[_make_finish_tc("efin")]),  # call 4: relieved to v-swift!
             ]
         )
         fc_esc = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_esc)))
@@ -2644,8 +2646,10 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
             )
             final_esc = await g_esc.ainvoke(_initial_state())
         self.assertEqual(final_esc["stop_reason"], "finish_tool")
-        for idx in (2, 3, 4):
-            self.assertEqual(cm_esc.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(cm_esc.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(cm_esc.call_args_list[3].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+        self.assertEqual(cm_esc.call_args_list[4].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertNotIn("v-flash", [c.kwargs["model"].split("/")[-1] for c in cm_esc.call_args_list])
 
         # 5) finish_reason=="length" with valid JSON missing required write_file 'content' is treated as truncated,
         #    NOT executed and NOT triggering duplicate_call; bumps max_tokens to 16384 and retries cleanly!
@@ -2893,6 +2897,191 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final_gd["stop_reason"], "finish_tool")
         models = [c.kwargs["model"] for c in cm_gd.call_args_list]
         self.assertTrue(all(m == "vnptai-hackathon-2026/v-pro" for m in models))
+
+    async def test_vision_boost_never_downgrades_to_flash_on_pro_congestion(self) -> None:
+        roster = build_model_roster(ENV_MODELS)
+        now = [1000.0]
+        limiter = RateLimiter(
+            max_rpm=18,
+            max_tpm=185_000,
+            window_sec=61.0,
+            min_interval_sec=0.0,
+            clock=lambda: now[0],
+        )
+
+        view_app_tc = _make_tc("va1", "view_image", {"path": "/app/hoa_don.png"})
+        responses = [
+            _make_response(tool_calls=[view_app_tc]),
+            _make_response(tool_calls=[_make_finish_tc("vf1")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        def _exec_fn(name: str, args_json: str) -> ToolResult:
+            _ = args_json
+            if name == "finish":
+                return ToolResult(text="done", is_finish=True)
+            # Congest v-pro so wait is >18s (>25s) right before the vision_boost turn.
+            limiter._records[777] = [now[0], 50_000, "pro", True]
+            return ToolResult(text="receipt loaded", image_path="/app/hoa_don.png")
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("harness.graph.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            logs_dir = Path(tmp)
+            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(result_fn=_exec_fn),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=6,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                rate_limiter=limiter,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                fallback_models=roster.non_flash_pairs(),
+            )
+            final = await graph.ainvoke(_initial_state())
+            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        # Vision boost turn switched from congested v-pro to v-swift, NEVER v-flash!
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertNotIn("v-flash", [c.kwargs["model"].split("/")[-1] for c in create_mock.call_args_list])
+        switch_events = [s for s in traj_data["steps"] if s.get("error_type") == "rate_limit_wait_switch"]
+        self.assertEqual(len(switch_events), 1)
+        self.assertIn("v-swift", switch_events[0]["error_message"])
+        self.assertNotIn("v-flash", switch_events[0]["error_message"])
+
+    async def test_flash_duplicate_call_returns_to_swift_instead_of_locking_pro(self) -> None:
+        roster = build_model_roster(ENV_MODELS)
+        now = [2000.0]
+        limiter = RateLimiter(
+            max_rpm=18,
+            max_tpm=185_000,
+            window_sec=61.0,
+            min_interval_sec=0.0,
+            clock=lambda: now[0],
+        )
+        # Saturate v-swift temporarily at step 0 so step 0 offloads to v-flash.
+        limiter._records[555] = [now[0], 56_000, "swift", True]
+        dup_tc = _make_tc("fd1", "run_shell", {"command": "echo repeat"})
+        responses = [
+            _make_response(tool_calls=[dup_tc]),  # call 0: v-flash
+            _make_response(tool_calls=[dup_tc]),  # call 1: v-flash -> duplicate returns to v-swift (NOT v-pro!)
+            _make_response(tool_calls=[_make_finish_tc("ff1")]),  # call 2: v-swift
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        run_cnt = [0]
+
+        def _exec_fn(name: str, args_json: str) -> ToolResult:
+            _ = args_json
+            if name == "finish":
+                return ToolResult(text="done", is_finish=True)
+            run_cnt[0] += 1
+            # Clear v-swift congestion only after the 2nd (duplicate) v-flash call.
+            if run_cnt[0] >= 2:
+                limiter._records.pop(555, None)
+            return ToolResult(text="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            traj = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(result_fn=_exec_fn),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=6,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                rate_limiter=limiter,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                fallback_models=roster.non_flash_pairs(),
+            )
+            final = await graph.ainvoke(_initial_state())
+            traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-flash")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-flash")
+        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertTrue(
+            any(s.get("error_type") == "deescalate:flash_duplicate_call" for s in traj_data["steps"])
+        )
+        self.assertFalse(any(str(s.get("error_type") or "").startswith("escalate:") for s in traj_data["steps"]))
+
+    async def test_gui_desktop_relieves_to_swift_when_pro_congested(self) -> None:
+        roster = build_model_roster(ENV_MODELS)
+        now = [3000.0]
+        limiter = RateLimiter(
+            max_rpm=18,
+            max_tpm=185_000,
+            window_sec=61.0,
+            min_interval_sec=0.0,
+            clock=lambda: now[0],
+        )
+        # Congest v-pro (>10s wait) while v-swift is completely free.
+        limiter._records[888] = [now[0], 50_000, "pro", True]
+
+        responses = [
+            _make_response(tool_calls=[_make_tc("g0", "gui_screenshot", {"grid": True})]),
+            _make_response(tool_calls=[_make_finish_tc("g1")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=6,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                rate_limiter=limiter,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                fallback_models=roster.non_flash_pairs(),
+                gui_mode="gui_desktop",
+            )
+            final = await graph.ainvoke(_initial_state())
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
 
 
 if __name__ == "__main__":

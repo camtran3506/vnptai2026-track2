@@ -560,3 +560,71 @@ def test_collect_critic_evidence_gathers_code_facts_prestate_outputs_and_layer1(
     assert any("[Sheet: Tong hop]" in v for v in ev["output_previews"].values())
     assert "/app/files/doc_*.pdf" in ev["uninspected_series"]
     assert len(ev["uninspected_series"]["/app/files/doc_*.pdf"]) == 2
+
+
+def test_helpers_http_post_json_iri_and_run_shell_pythonpath(tmp_path: Path) -> None:
+    import urllib.request
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    mod_path = tmp_path / "kit_helpers_http.py"
+    mod_path.write_text(KIT_HELPERS_SOURCE, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("kit_helpers_http_test", mod_path)
+    assert spec and spec.loader
+    kh = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kh)
+
+    # 1. Vietnamese non-ASCII URL encodes cleanly without UnicodeEncodeError
+    norm = kh._normalize_url("http://shop.local:8080/api/v1/từ-chối?ten=Nguyễn Văn A")
+    norm.encode("ascii")
+    assert "%E1%BB%AB" in norm and "Nguyễn" not in norm
+
+    # 2. http_post auto-encodes JSON for /api/ endpoints & respects explicit Content-Type header
+    captured_reqs: list[urllib.request.Request] = []
+
+    class _FakeResp:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return b'{"ok":true}'
+
+        def geturl(self):
+            return captured_reqs[-1].full_url
+
+    def _fake_urlopen(req, timeout=20):
+        _ = timeout
+        captured_reqs.append(req)
+        return _FakeResp()
+
+    with patch.object(urllib.request, "urlopen", side_effect=_fake_urlopen):
+        res_api = kh.http_post("http://shop.local:8080/api/v1/orders", {"sku": "SP-1", "qty": 2})
+        assert res_api["status"] == 200
+        assert "application/json" in captured_reqs[-1].get_header("Content-type").lower()
+        assert json.loads(captured_reqs[-1].data.decode("utf-8")) == {"sku": "SP-1", "qty": 2}
+
+        res_hdr = kh.http_post(
+            "http://shop.local:8080/submit",
+            {"note": "Đơn hàng"},
+            headers={"Content-Type": "application/json"},
+        )
+        assert res_hdr["status"] == 200
+        assert json.loads(captured_reqs[-1].data.decode("utf-8")) == {"note": "Đơn hàng"}
+
+        res_get = kh.http_get("http://shop.local:8080/từ-khóa?q=điện thoại")
+        assert res_get["status"] == 200
+        captured_reqs[-1].full_url.encode("ascii")
+
+    # 3. _run_shell prepends PYTHONPATH=/tmp/work for Python commands (without breaking non-Python cmds)
+    env = _LocalHostEnv(tmp_path)
+    executor = ToolExecutor(env)  # type: ignore[arg-type]
+    asyncio.run(executor.execute("run_shell", json.dumps({"command": "python3 -c 'import kit_helpers'"})))
+    assert env.exec_calls[-1].startswith('export PYTHONPATH="/tmp/work${PYTHONPATH:+:$PYTHONPATH}"\npython3')
+    asyncio.run(executor.execute("run_shell", json.dumps({"command": "echo plain"})))
+    assert env.exec_calls[-1] == "echo plain"

@@ -99,14 +99,14 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-flash", 25_000), 0.0)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-pro", 25_000), 0.0)
 
-        # Reconcile actual usage downwards at completion time -> caps timestamp shift to +10s & restores headroom!
+        # Reconcile actual usage downwards at completion time -> preserves request-start timestamp & restores headroom!
         now[0] = 1025.0
         await limiter.record_usage("round2-org/eval-v-swift", 10_000, reserved_tokens=48_000)
         self.assertEqual(limiter.available_headroom("round2-org/eval-v-swift"), 48_000)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-swift", 20_000), 0.0)
-        # Verify capped timestamp shift (min(now, rec[0] + 10.0) = 1010.0) prevents 2-task starvation!
+        # Preserve original request-start timestamp (1000.0) so the sliding window stays 61s, not 71s.
         rec = next(iter(limiter._records.values()))
-        self.assertEqual(rec[0], 1010.0)
+        self.assertEqual(rec[0], 1000.0)
 
     async def test_per_model_429_cooldown_never_locks_out_other_tiers(self) -> None:
         now = [500.0]
@@ -318,22 +318,29 @@ class TestDynamicRosterAndRoleRouter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(opts["tool_choice"], "required")
         self.assertIn("swift_tight", opts["routing_reason"])
 
-        # 5. gui_grounding -> v-pro(low), NEVER 1-step de-escalate
+        # 5. gui_grounding -> v-pro(low) when healthy, relieves to v-swift when v-pro wait > 10s
         cfg, opts = select_model_for_role("gui_grounding", roster, limiter, est_tokens=8_000)
         self.assertEqual(cfg.model_id, "round2-org/eval-v-pro")
         self.assertEqual(opts["reasoning_effort"], "low")
-        self.assertFalse(cfg.allow_deescalate)
-        self.assertFalse(cfg.allow_failover_to_swift)
+        self.assertTrue(cfg.allow_deescalate)
+        self.assertTrue(cfg.allow_failover_to_swift)
 
-        # 6. logic_synthesis & pre_mutation_check -> v-pro(low), waits over degrading even when pro is congested!
-        await limiter.acquire("round2-org/eval-v-pro", 45_000)
+        # 6. logic_synthesis & pre_mutation_check -> v-pro(low) when healthy, relieves to v-swift when v-pro congested
+        now[0] = 200.0  # clear swift congestion
         for role in ("logic_synthesis", "pre_mutation_check"):
             cfg, opts = select_model_for_role(role, roster, limiter, est_tokens=8_000)
             self.assertEqual(cfg.model_id, "round2-org/eval-v-pro")
             self.assertEqual(opts["reasoning_effort"], "low")
             self.assertTrue(cfg.prefer_wait_over_degrade)
-            self.assertFalse(cfg.allow_failover_to_swift)
-            self.assertGreater(opts["wait_needed_sec"], 50.0)
+            self.assertTrue(cfg.allow_failover_to_swift)
+
+        # Congest v-pro (>15s wait) while v-swift is free -> gui_grounding, logic_synthesis, pre_mutation_check relieve to v-swift
+        await limiter.acquire("round2-org/eval-v-pro", 45_000)
+        for role in ("gui_grounding", "logic_synthesis", "pre_mutation_check"):
+            cfg, opts = select_model_for_role(role, roster, limiter, est_tokens=8_000)
+            self.assertEqual(cfg.model_id, "round2-org/eval-v-swift")
+            self.assertEqual(opts["reasoning"], "off")
+            self.assertIn("pro_congested_fallback_swift", opts["routing_reason"])
 
         # 7. critic -> strictly v-pro(low|medium), NEVER fails over to v-swift even when pro is cooling down!
         await limiter.on_rate_limit("round2-org/eval-v-pro", retry_after=10.0)
