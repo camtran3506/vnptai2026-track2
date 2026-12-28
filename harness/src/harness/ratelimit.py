@@ -14,30 +14,30 @@ DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
 # Safe global & per-tier ceilings matching BTC's 20 RPM + 200K TPM split 6:5:4
-# with empirical headroom (per-tier RPM + TPM) to eliminate 429 bursts at -n 2..4.
-SAFE_MAX_RPM = 16
-SAFE_MAX_TPM = 180_000
+# with empirical headroom so single GUI tasks on v-pro never starve at 4 steps/min.
+SAFE_MAX_RPM = 18
+SAFE_MAX_TPM = 185_000
 SAFE_WINDOW_SEC = 61.0
-SAFE_MIN_INTERVAL_SEC = 0.5
+SAFE_MIN_INTERVAL_SEC = 0.4
 
 DEFAULT_TIER_TPM_LIMITS: dict[ModelTier, int] = {
     "flash": 72_000,
     "swift": 58_000,
-    "pro": 50_000,
+    "pro": 52_000,
     "other": 50_000,
 }
 
 DEFAULT_TIER_RPM_LIMITS: dict[ModelTier, int] = {
-    "flash": 7,
-    "swift": 5,
-    "pro": 4,
-    "other": 5,
+    "flash": 10,
+    "swift": 7,
+    "pro": 8,
+    "other": 7,
 }
 
 DEFAULT_TIER_MIN_INTERVAL_SEC: dict[ModelTier, float] = {
-    "flash": 0.5,
-    "swift": 1.2,
-    "pro": 1.5,
+    "flash": 0.4,
+    "swift": 1.0,
+    "pro": 1.0,
     "other": 1.0,
 }
 

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import httpx
-from openai import BadRequestError, InternalServerError, RateLimitError
+from openai import AuthenticationError, BadRequestError, InternalServerError, RateLimitError
 from PIL import Image
 
 from harness import VnptAgent
@@ -953,10 +953,10 @@ class TestModelsAndRateLimitExtensions(unittest.TestCase):
         self.assertEqual(DEFAULT_MAX_RPM, 20)
         self.assertEqual(DEFAULT_MAX_TPM, 200_000)
         self.assertEqual(DEFAULT_WINDOW_SEC, 60.0)
-        self.assertEqual(SAFE_MAX_RPM, 16)
-        self.assertEqual(SAFE_MAX_TPM, 180_000)
+        self.assertEqual(SAFE_MAX_RPM, 18)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.5)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.4)
 
         l1 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=60.0)
         l2 = get_rate_limiter("https://api.genai.vnpt.vn/llm/v1", "k1", max_rpm=16, max_tpm=185_000, window_sec=61.0)
@@ -2542,34 +2542,34 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(_check_dummy_probe_mutation("curl -X POST http://mail.local/send -d 'to=hr@company.vn&subject=Lich'"))
         self.assertIsNone(_check_dummy_probe_mutation("curl -s http://mail.local/inbox"))
 
-        # 2) Per-tier RPM cap prevents 4+ burst calls on v-swift/v-pro and refreshes timestamp on record_usage
+        # 2) Per-tier RPM cap (pro: 8 RPM, swift: 7 RPM) allows fast GUI progress without 4-RPM starvation
         now = [5000.0]
         limiter = RateLimiter(
-            max_rpm=16,
-            max_tpm=180_000,
+            max_rpm=18,
+            max_tpm=185_000,
             window_sec=60.0,
             min_interval_sec=0.0,
             clock=lambda: now[0],
         )
-        for i in range(4):
+        for i in range(8):
             await limiter.acquire("vnptai-hackathon-2026/v-pro", 3_000)
             now[0] += 1.0
             await limiter.record_usage("vnptai-hackathon-2026/v-pro", 3_000, reserved_tokens=3_000)
-        # 5th v-pro call within 60s MUST wait (4 RPM cap for pro!) while v-flash has 0s wait!
-        self.assertGreater(limiter.wait_needed("vnptai-hackathon-2026/v-pro", 3_000), 50.0)
+        # 9th v-pro call within 60s MUST wait (8 RPM cap for pro!) while v-flash has 0s wait!
+        self.assertGreater(limiter.wait_needed("vnptai-hackathon-2026/v-pro", 3_000), 40.0)
         self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-flash", 3_000), 0.0)
 
         # 3) Bounded max_wait_sec=12.0 switches cli_routine off saturated v-swift to v-flash instead of 50s sleep!
         now2 = [6000.0]
         lim_sw = RateLimiter(
-            max_rpm=16,
-            max_tpm=180_000,
+            max_rpm=18,
+            max_tpm=185_000,
             window_sec=60.0,
             min_interval_sec=0.0,
             clock=lambda: now2[0],
         )
-        # Saturate v-swift (5 calls -> ~60s wait) while v-flash is idle (0s wait)
-        for _ in range(5):
+        # Saturate v-swift (7 calls -> ~60s wait) while v-flash is idle (0s wait)
+        for _ in range(7):
             await lim_sw.acquire("vnptai-hackathon-2026/v-swift", 2_000)
         cm_sw = AsyncMock(side_effect=[_make_response(tool_calls=[_make_finish_tc("f_sw")])])
         fc_sw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_sw)))
@@ -2688,6 +2688,92 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(links_alias, ["http://erp.local:8080/list?page=2"])
         self.assertIn("dict['status','url','headers','body']", SYSTEM_PROMPT)
         self.assertIn("crashes mid-loop", SYSTEM_PROMPT)
+
+        # 7) Transient upstream LiteLLM 401 ("Incorrect API key provided: none") retries & recovers (NEVER auth_error!)
+        req_401 = httpx.Request("POST", "https://api.genai.vnpt.vn/llm/v1/chat/completions")
+        litellm_401 = AuthenticationError(
+            "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: none.",
+            response=httpx.Response(401, request=req_401),
+            body={
+                "error": {
+                    "code": "authentication_error",
+                    "message": "litellm.AuthenticationError: AuthenticationError: OpenAIException - Incorrect API key provided: none.",
+                }
+            },
+        )
+        cm_401 = AsyncMock(
+            side_effect=[
+                litellm_401,
+                _make_response(tool_calls=[_make_finish_tc("f_401_ok")]),
+            ]
+        )
+        fc_401 = SimpleNamespace(
+            base_url="https://api.genai.vnpt.vn/llm/v1",
+            chat=SimpleNamespace(completions=SimpleNamespace(create=cm_401)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_401 = build_agent_graph(
+                client=fc_401,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=5,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_401 = await g_401.ainvoke(_initial_state())
+        self.assertEqual(final_401["stop_reason"], "finish_tool")
+        self.assertEqual(cm_401.call_count, 2)
+
+        # 8) Inline heredoc calc script is captured as fallback evidence["solve_py"] for Layer-2 Critic
+        heredoc_cmd = (
+            "python3 <<'PY'\n"
+            "import json\n"
+            "# INLINE_CALC_MARKER_999\n"
+            "total = 512333000 - 1325000\n"
+            "with open('/app/output/answer.json', 'w') as f:\n"
+            "    json.dump({'total': total}, f)\n"
+            "print('wrote /app/output/answer.json', total)\n"
+            "PY"
+        )
+        cm_hd = AsyncMock(
+            side_effect=[
+                _make_response(tool_calls=[_make_tc("hd1", "run_shell", {"command": heredoc_cmd})]),
+                _make_response(tool_calls=[_make_finish_tc("hd_fin")]),
+                _make_response(content="VERDICT: PASS\nCode audited.", finish_reason="stop", response_id="c-hd-1"),
+            ]
+        )
+        fc_hd = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_hd)))
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_hd = build_agent_graph(
+                client=fc_hd,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=6,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="low",
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_hd = await g_hd.ainvoke(_initial_state())
+        self.assertEqual(final_hd["stop_reason"], "finish_tool")
+        critic_prompt_hd = cm_hd.call_args_list[2].kwargs["messages"][1]["content"]
+        self.assertIn("INLINE_CALC_MARKER_999", critic_prompt_hd)
 
 
 if __name__ == "__main__":

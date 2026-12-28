@@ -964,10 +964,10 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 16)
-        self.assertEqual(SAFE_MAX_TPM, 180_000)
+        self.assertEqual(SAFE_MAX_RPM, 18)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.5)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.4)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)

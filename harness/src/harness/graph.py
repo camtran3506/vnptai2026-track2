@@ -75,7 +75,7 @@ Rules:
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
    - Snapshot pre-mutation live ERP/DB/email state to `/tmp/pre_state.json` BEFORE sending any mutation.
-   - Compute ALL mutations AND `/app/output/*` (e.g. `answer.json`) in ONE clean `/tmp/solve.py` (using dynamic header lookup, `ws.max_column`, and aggregate invariant assertions) BEFORE any irreversible POST/DB write or email send; patch `/tmp/solve.py` with `edit_file`.
+   - Compute ALL mutations AND `/app/output/*` (e.g. `answer.json`) in ONE clean `/tmp/solve.py` file (NOT throwaway inline heredocs — write `/tmp/solve.py` via `write_file`, using dynamic header lookup, `ws.max_column`, and aggregate invariant assertions, then execute `python3 /tmp/solve.py` and patch with `edit_file`) BEFORE any irreversible POST/DB write or email send.
    - If an email/mutation script crashes mid-loop, ALWAYS inspect outbox/live state first and skip already-sent/already-mutated items before retrying!
    - NEVER recompute diffs from post-mutation ERP views. NEVER send probe/test emails, NEVER create dummy test orders, and NEVER send a 2nd/duplicate/correction email to the same recipient (check the outbox/DB/list page first). NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...`.
 8. Early output & verification gate: write valid required output files BEFORE `remaining < 90s` so you never time out with empty outputs. ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/value semantics (`<mã>` codes vs filenames, relative vs absolute paths, types/encoding), and satisfies every policy clause (cutoff dates, exclusions, tie-breakers, reason codes).
@@ -307,8 +307,47 @@ def _extract_error_info(exc: Exception) -> tuple[int | None, str | None, str, st
     return status_code, error_code, error_message, response_id
 
 
-def _is_auth_or_key_error(status_code: int | None, error_code: str | None, msg: str) -> bool:
+_UPSTREAM_TRANSIENT_401_HINTS = (
+    "litellm",
+    "openaiexception",
+    "provided: none",
+    "incorrect api key provided: none",
+)
+
+
+def _is_transient_upstream_401(
+    status_code: int | None,
+    error_code: str | None,
+    msg: str,
+    *,
+    step: int = 0,
+) -> bool:
+    """Detect transient upstream LiteLLM/gateway 401 hiccups (not a bad team virtual key)."""
+    if status_code != 401:
+        return False
+    code_l = (error_code or "").lower()
+    msg_l = msg.lower()
+    # Explicit team-key / policy rejections remain fatal auth errors.
+    if code_l == "policy_service_error" or (error_code == "IDG-00000418" and "virtual key" in msg_l):
+        return False
+    if any(hint in msg_l for hint in _UPSTREAM_TRANSIENT_401_HINTS):
+        return True
+    # Earlier turns already succeeded with the same key -> mid-trial 401 is an upstream hiccup.
+    if step > 0:
+        return True
+    return False
+
+
+def _is_auth_or_key_error(
+    status_code: int | None,
+    error_code: str | None,
+    msg: str,
+    *,
+    step: int = 0,
+) -> bool:
     if status_code is not None and status_code >= 500:
+        return False
+    if _is_transient_upstream_401(status_code, error_code, msg, step=step):
         return False
     code_l = (error_code or "").lower()
     msg_l = msg.lower()
@@ -942,6 +981,7 @@ def build_agent_graph(
     last_turn_had_image = False
     next_turn_role_hint: StepRole | None = None
     worker_action_log: list[str] = []
+    last_inline_calc_script: str = ""
 
     switched_long_context = False
     tool_choice_relaxed_global = False
@@ -1362,6 +1402,8 @@ def build_agent_graph(
 
         if layer1_already_ran and layer1_report and not str(evidence.get("layer1_report") or "").strip():
             evidence["layer1_report"] = layer1_report
+        if not str(evidence.get("solve_py") or "").strip() and last_inline_calc_script:
+            evidence["solve_py"] = last_inline_calc_script
 
         # On GUI tasks, ensure we have the latest screenshot for visual Critic verification
         gui_shot_for_critic = latest_gui_screenshot
@@ -1989,7 +2031,8 @@ def build_agent_graph(
                     await rate_limiter.release(active_model_id, reserved_tokens=est_tokens)
 
                 # 1. Authentication / virtual key failure: stop cleanly, do not retry.
-                if _is_auth_or_key_error(status_code, error_code, error_message):
+                # (Transient upstream LiteLLM 401s or mid-trial 401s fall through to #6b transient retry/failover.)
+                if _is_auth_or_key_error(status_code, error_code, error_message, step=state["step"]):
                     trajectory.record_error(
                         step=state["step"],
                         model=active_model_id,
@@ -2344,10 +2387,15 @@ def build_agent_graph(
                         "stop_reason": stop,
                     }
 
-                # 6b. Other transient errors (500/503, timeout, connection error).
-                is_transient = isinstance(
-                    exc, (InternalServerError, APITimeoutError, APIConnectionError)
-                ) or (status_code is not None and status_code >= 500)
+                # 6b. Other transient errors (500/503, timeout, connection error, transient upstream 401).
+                is_upstream_401 = _is_transient_upstream_401(
+                    status_code, error_code, error_message, step=state["step"]
+                )
+                is_transient = (
+                    is_upstream_401
+                    or isinstance(exc, (InternalServerError, APITimeoutError, APIConnectionError))
+                    or (status_code is not None and status_code >= 500)
+                )
                 if is_transient:
                     is_timeout = isinstance(exc, APITimeoutError)
                     lowered_r: str | None = None
@@ -2465,8 +2513,13 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    if state["step"] == 0 and _is_harbor_retryable_infra_error(exc):
+                    if state["step"] == 0 and (_is_harbor_retryable_infra_error(exc) or is_upstream_401):
                         trajectory.set_stop_reason("infra_error")
+                        if is_upstream_401:
+                            raise _make_empty_choices_error(
+                                client,
+                                f"Transient upstream 401 on step 0: {error_message}",
+                            ) from exc
                         raise exc
                     if remaining <= min_retry_rem:
                         stop = "time_budget"
@@ -2709,6 +2762,7 @@ def build_agent_graph(
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, next_turn_role_hint
+        nonlocal last_inline_calc_script
 
         messages = list(state["messages"])
         last = messages[-1]
@@ -2976,6 +3030,14 @@ def build_agent_graph(
                         elif unverified_mutation and unverified_mutation_kind == "service" and _is_live_verification_shell_command(cmd_str):
                             unverified_mutation = False
                             unverified_mutation_kind = None
+                        # Capture nontrivial inline Python/heredoc calc scripts as fallback Critic evidence
+                        if len(cmd_str) > 200 and (
+                            "python3 <<" in cmd_str
+                            or "python3 - <<" in cmd_str
+                            or "python3 -c" in cmd_str
+                            or "/app/output/" in cmd_str
+                        ):
+                            last_inline_calc_script = f"# [captured inline shell step {state['step']}]\n{cmd_str[:7000]}"
                         # Detect policy/data reads, form inspection, or script prep for proactive role routing
                         # (strictly 1-shot on the specific transition step, NOT every subsequent read turn!)
                         if "/app/files" in cmd_str or "http://" in cmd_str or "https://" in cmd_str or ".xlsx" in cmd_str or ".pdf" in cmd_str:
@@ -3006,6 +3068,8 @@ def build_agent_graph(
                             next_turn_role_hint = "pre_mutation_check"
                         elif "/tmp/facts.md" in path_arg and seen_policy_or_data_reads >= 2:
                             next_turn_role_hint = "logic_synthesis"
+                        if path_arg.endswith(".py") and len(content_arg) > 100:
+                            last_inline_calc_script = f"# [written {path_arg} at step {state['step']}]\n{content_arg[:7000]}"
                     elif name in ("read_file", "inspect_pdf", "ocr_files"):
                         # Note: read_file NEVER clears an ERP/DB/GUI unverified_mutation!
                         seen_policy_or_data_reads += 1

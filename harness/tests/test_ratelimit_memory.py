@@ -65,16 +65,16 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
     def test_default_6_5_4_constants(self) -> None:
         from harness.ratelimit import DEFAULT_TIER_RPM_LIMITS
 
-        self.assertEqual(SAFE_MAX_RPM, 16)
-        self.assertEqual(SAFE_MAX_TPM, 180_000)
+        self.assertEqual(SAFE_MAX_RPM, 18)
+        self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
         self.assertEqual(DEFAULT_TIER_TPM_LIMITS["flash"], 72_000)
         self.assertEqual(DEFAULT_TIER_TPM_LIMITS["swift"], 58_000)
-        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["pro"], 50_000)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["pro"], 52_000)
         self.assertEqual(DEFAULT_TIER_TPM_LIMITS["other"], 50_000)
-        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["flash"], 7)
-        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["swift"], 5)
-        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["pro"], 4)
+        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["flash"], 10)
+        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["swift"], 7)
+        self.assertEqual(DEFAULT_TIER_RPM_LIMITS["pro"], 8)
 
     async def test_per_model_tpm_isolation_and_headroom(self) -> None:
         now = [1000.0]
@@ -93,9 +93,9 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         # Another 20K on v-swift requires waiting ~60s!
         self.assertGreater(limiter.wait_needed("round2-org/eval-v-swift", 20_000), 59.0)
 
-        # Meanwhile v-flash (72K cap) and v-pro (50K cap) STILL have full immediate headroom!
+        # Meanwhile v-flash (72K cap) and v-pro (52K cap) STILL have full immediate headroom!
         self.assertEqual(limiter.available_headroom("round2-org/eval-v-flash"), 72_000)
-        self.assertEqual(limiter.available_headroom("round2-org/eval-v-pro"), 50_000)
+        self.assertEqual(limiter.available_headroom("round2-org/eval-v-pro"), 52_000)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-flash", 25_000), 0.0)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-pro", 25_000), 0.0)
 
@@ -129,7 +129,7 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-flash", 5_000), 0.0)
         self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-pro", 5_000), 0.0)
         self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-flash"), 72_000)
-        self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-pro"), 50_000)
+        self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-pro"), 52_000)
 
         # Rejected 429 reservation was zeroed so global TPM was not polluted.
         self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-flash"), 72_000)
@@ -638,7 +638,7 @@ class TestVnptAgentWiring(unittest.IsolatedAsyncioTestCase):
             traj = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
             self.assertEqual(traj["metadata"]["flash_model"], "round2-org/eval-v-flash")
             self.assertEqual(traj["metadata"]["time_budget_sec"], 560)
-            self.assertEqual(traj["metadata"]["tier_tpm_limits"]["pro"], 50_000)
+            self.assertEqual(traj["metadata"]["tier_tpm_limits"]["pro"], 52_000)
 
 
 if __name__ == "__main__":
