@@ -34,8 +34,10 @@ from .gui import (
 from .ocr import (
     OCRResult,
     get_ocr_engine,
+    ocr_image_async,
     ocr_pdf_async,
     render_pdf_pages_bgr,
+    render_pdf_pages_local,
     resolve_ocr_workers,
 )
 
@@ -415,11 +417,69 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
-def get_tool_schemas(gui_mode: str = "none") -> list[dict[str, Any]]:
-    """Return core tool schemas, plus GUI tools only when gui_mode != 'none'."""
+OCR_VERIFY_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "ocr_verify",
+        "description": (
+            "Blind-read up to 4 cropped normalized regions [x0, y0, x1, y1] (0-1000 scale) "
+            "or an auto-trimmed full page from an image/PDF in an isolated VLM call to verify "
+            "handwritten text, tilted receipt digits, or arithmetic mismatches. Returns JSON "
+            "{status, model, vlm, calls_used, max_calls} text without adding images to chat history."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute container path to the image or PDF file.",
+                },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        "Specific field or text to read verbatim from the image. "
+                        "Do not include guessed or local-OCR values in question."
+                    ),
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "1-based PDF page number (default 1; ignored for images).",
+                },
+                "regions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "items": {
+                        "type": "array",
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "items": {"type": "number"},
+                    },
+                    "description": (
+                        "Optional 1-4 normalized [x0, y0, x1, y1] boxes in 0-1000 coordinates "
+                        "with 0 <= x0 < x1 <= 1000 and 0 <= y0 < y1 <= 1000."
+                    ),
+                },
+            },
+            "required": ["path", "question"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def get_tool_schemas(
+    gui_mode: str = "none",
+    *,
+    enable_ocr_verify: bool = False,
+) -> list[dict[str, Any]]:
+    """Return core tool schemas, plus optional ocr_verify and GUI tools when enabled."""
+    schemas = list(TOOL_SCHEMAS)
+    if enable_ocr_verify:
+        schemas.append(OCR_VERIFY_TOOL_SCHEMA)
     if gui_mode and gui_mode != "none":
-        return list(TOOL_SCHEMAS) + list(GUI_TOOL_SCHEMAS)
-    return list(TOOL_SCHEMAS)
+        schemas.extend(GUI_TOOL_SCHEMAS)
+    return schemas
 
 
 @dataclass
@@ -469,6 +529,7 @@ _ALLOWED_TOOL_PARAMS: dict[str, set[str]] = {
     "view_image": {"path", "paths", "max_side", "crop", "grid"},
     "inspect_pdf": {"path", "paths", "pages", "dpi", "force_render"},
     "ocr_files": {"paths", "max_pages_per_pdf"},
+    "ocr_verify": {"path", "question", "page", "regions"},
     "gui_screenshot": {"crop", "grid", "max_side"},
     "gui_act": {"actions", "wait_after_ms", "crop", "grid", "max_side"},
     "finish": {"summary"},
@@ -725,6 +786,37 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
                     None,
                     f"Error: ocr_files 'max_pages_per_pdf' must be an integer between 1 and {MAX_OCR_MAX_PAGES_PER_PDF}.",
                 )
+    elif tool_name == "ocr_verify":
+        path = args.get("path")
+        if not isinstance(path, str) or not path.strip():
+            return None, "Error: ocr_verify 'path' must be a non-empty string."
+        question = args.get("question")
+        if not isinstance(question, str) or not question.strip():
+            return None, "Error: ocr_verify 'question' must be a non-empty string."
+        if "page" in args and args["page"] is not None:
+            page = args["page"]
+            if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+                return None, "Error: ocr_verify 'page' must be an integer >= 1."
+        if "regions" in args and args["regions"] is not None:
+            regions = args["regions"]
+            if not isinstance(regions, list) or not regions or len(regions) > 4:
+                return None, "Error: ocr_verify 'regions' must be a list of 1-4 [x0, y0, x1, y1] boxes."
+            for idx, box in enumerate(regions, start=1):
+                if (
+                    not isinstance(box, list)
+                    or len(box) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in box)
+                ):
+                    return (
+                        None,
+                        f"Error: ocr_verify region #{idx} must be a 4-number list [x0, y0, x1, y1].",
+                    )
+                x0, y0, x1, y1 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+                if not (0.0 <= x0 < x1 <= 1000.0 and 0.0 <= y0 < y1 <= 1000.0):
+                    return (
+                        None,
+                        f"Error: ocr_verify region #{idx} must satisfy 0 <= x0 < x1 <= 1000 and 0 <= y0 < y1 <= 1000.",
+                    )
     elif tool_name == "gui_screenshot":
         if "max_side" in args and args["max_side"] is not None:
             if not isinstance(args["max_side"], int) or isinstance(args["max_side"], bool):
@@ -1447,10 +1539,17 @@ async def verify_expected_outputs(environment: BaseEnvironment, instruction: str
 class ToolExecutor:
     """Executes the harness tools (6 core + optional 2 GUI) inside a Harbor Docker container."""
 
-    def __init__(self, environment: BaseEnvironment, gui_mode: str = "none") -> None:
+    def __init__(
+        self,
+        environment: BaseEnvironment,
+        gui_mode: str = "none",
+        *,
+        ocr_verifier: Any | None = None,
+    ) -> None:
         self._env = environment
         self._gui_mode = gui_mode
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
+        self._ocr_verifier = ocr_verifier
         self._ocr_batch_seq = 0
 
     async def _upload_ocr_dump(
@@ -1570,6 +1669,13 @@ class ToolExecutor:
                 return await self._ocr_files(
                     paths=args["paths"],
                     max_pages_per_pdf=int(args.get("max_pages_per_pdf") or DEFAULT_OCR_MAX_PAGES_PER_PDF),
+                )
+            if tool_name == "ocr_verify":
+                return await self._ocr_verify(
+                    path=args["path"],
+                    question=args["question"],
+                    page=int(args.get("page") or 1),
+                    regions=args.get("regions"),
                 )
             if tool_name == "gui_screenshot":
                 if self._gui is None:
@@ -2898,6 +3004,92 @@ class ToolExecutor:
             image_data_uri=image_data_uri,
             image_path=grid_key if image_data_uri else None,
         )
+
+    async def _ocr_verify(
+        self,
+        *,
+        path: str,
+        question: str,
+        page: int = 1,
+        regions: list[list[float | int]] | None = None,
+    ) -> ToolResult:
+        """Run isolated blind-read OCR verification and return text-only JSON."""
+        if self._ocr_verifier is None:
+            return ToolResult(
+                text=json.dumps(
+                    {
+                        "status": "disabled",
+                        "path": path,
+                        "page": page,
+                        "question": question,
+                        "vlm": None,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                is_error=True,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="vnpt_ocr_verify_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            ext = posixpath.splitext(path)[1].lower()
+            safe_ext = ext if ext and len(ext) <= 8 else ".bin"
+            local_src = tmp_dir / f"source{safe_ext}"
+            await self._env.download_file(source_path=path, target_path=local_src)
+
+            image_path = local_src
+            if ext == ".pdf":
+                try:
+                    rendered = await asyncio.to_thread(
+                        render_pdf_pages_local,
+                        local_src,
+                        tmp_dir / "pages",
+                        dpi=150,
+                        pages=[page],
+                    )
+                except Exception:
+                    rendered = []
+                if rendered:
+                    image_path = rendered[0][1]
+                else:
+                    # Container fallback if pypdfium2 is unavailable or fails locally.
+                    remote_prefix = f"/tmp/vnpt_ocrv_{os.getpid()}_{time.monotonic_ns()}"
+                    cmd = (
+                        f"pdftoppm -png -r 150 -f {int(page)} -l {int(page)} "
+                        f"{shlex.quote(path)} {shlex.quote(remote_prefix)} && "
+                        f"ls -1 {shlex.quote(remote_prefix)}*.png 2>/dev/null | head -n 1"
+                    )
+                    image_path = tmp_dir / f"page_{page}.png"
+                    try:
+                        res = await self._env.exec(command=cmd, timeout_sec=30)
+                        remote_png = (res.stdout or "").strip().splitlines()
+                        if not remote_png:
+                            return ToolResult(
+                                text=f"Error: failed to render PDF page {page} of {path} for ocr_verify.",
+                                is_error=True,
+                            )
+                        await self._env.download_file(
+                            source_path=remote_png[0].strip(),
+                            target_path=image_path,
+                        )
+                    finally:
+                        await self._env.exec(
+                            command=f"rm -f {shlex.quote(remote_prefix)}*.png",
+                            timeout_sec=10,
+                        )
+
+            result = await self._ocr_verifier.verify(
+                local_image_path=image_path,
+                display_path=path,
+                page=page,
+                question=question,
+                regions=regions,
+            )
+            return ToolResult(
+                text=json.dumps(result, ensure_ascii=False, indent=2),
+                image_data_uri=None,
+                is_error=False,
+            )
 
     async def _ocr_files(
         self,

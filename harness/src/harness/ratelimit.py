@@ -121,6 +121,24 @@ class RateLimiter:
             await asyncio.sleep(sleep_for)
             slept += sleep_for
 
+    async def try_acquire(self, est_tokens: int) -> int | None:
+        """Non-blocking slot reservation for optional auxiliary calls.
+
+        Returns a slot_id immediately if budget and spacing allow right now,
+        otherwise returns None without sleeping or forcing a send.
+        """
+        tokens = max(1, int(est_tokens))
+        async with self._lock:
+            now = self._clock()
+            self._prune(now)
+            if self._required_wait(now, tokens) > 0.0:
+                return None
+            slot_id = self._next_slot_id
+            self._next_slot_id += 1
+            self._records[slot_id] = [now, tokens]
+            self._next_allowed_at = max(self._next_allowed_at, now + self._adaptive_interval)
+            return slot_id
+
     async def record_usage(self, slot_id: int, actual_tokens: int) -> None:
         """Replace a slot's estimated token reservation with actual usage.
 

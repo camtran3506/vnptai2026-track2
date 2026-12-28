@@ -220,6 +220,46 @@ class TrajectoryLogger:
         self._data["metadata"]["updated_at"] = _now_iso()
         self._flush()
 
+    def record_aux_call(
+        self,
+        *,
+        kind: str,
+        model: str,
+        response_id: str | None,
+        usage: dict[str, int] | None,
+        detail: str = "",
+    ) -> None:
+        """Record an isolated auxiliary model call without inflating step count.
+
+        Adds token usage to trajectory totals while keeping base64 images out of logs.
+        """
+        prompt_t = int((usage or {}).get("prompt_tokens") or 0)
+        comp_t = int((usage or {}).get("completion_tokens") or 0)
+        total_t = int((usage or {}).get("total_tokens") or (prompt_t + comp_t))
+
+        aux_calls = self._data.setdefault("aux_calls", [])
+        aux_calls.append(
+            {
+                "timestamp": _now_iso(),
+                "kind": _cap_text(_sanitize_for_log(kind, self._secrets), 80),
+                "model": _sanitize_for_log(str(model), self._secrets),
+                "response_id": response_id,
+                "usage": {
+                    "prompt_tokens": prompt_t,
+                    "completion_tokens": comp_t,
+                    "total_tokens": total_t,
+                },
+                "detail": _cap_text(_sanitize_for_log(detail or "", self._secrets), 1000),
+            }
+        )
+
+        totals = self._data["totals"]
+        totals["prompt_tokens"] += prompt_t
+        totals["completion_tokens"] += comp_t
+        totals["total_tokens"] += total_t
+        self._data["metadata"]["updated_at"] = _now_iso()
+        self._flush()
+
     def set_stop_reason(self, reason: str) -> None:
         self._data["stop_reason"] = reason
         self._data["metadata"]["updated_at"] = _now_iso()

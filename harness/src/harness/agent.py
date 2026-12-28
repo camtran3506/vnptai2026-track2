@@ -21,6 +21,12 @@ from .models import (
     resolve_model,
     resolve_model_map,
 )
+from .ocr_verifier import (
+    DEFAULT_OCR_VERIFY_MAX_CALLS,
+    DEFAULT_OCR_VERIFY_MIN_REMAINING_SEC,
+    OCR_VERIFY_ADDENDUM,
+    OCRVerifier,
+)
 from .probe import probe_environment
 from .ratelimit import (
     DEFAULT_MAX_RPM,
@@ -223,8 +229,15 @@ class BaselineAgent(BaseAgent):
         try:
             final_state = await loop.ainvoke(initial_state)
 
-            context.n_input_tokens = int(final_state.get("total_prompt_tokens", 0))
-            context.n_output_tokens = int(final_state.get("total_completion_tokens", 0))
+            totals = trajectory.totals
+            context.n_input_tokens = max(
+                int(final_state.get("total_prompt_tokens", 0)),
+                int(totals.get("prompt_tokens", 0)),
+            )
+            context.n_output_tokens = max(
+                int(final_state.get("total_completion_tokens", 0)),
+                int(totals.get("completion_tokens", 0)),
+            )
             context.metadata = {
                 **(context.metadata or {}),
                 "model": final_state.get("active_model_id", full_model_id),
@@ -264,6 +277,10 @@ class VnptAgent(BaselineAgent):
         allow_fallback: bool | str = True,
         escalate_after_steps: int | str | None = None,
         escalate_after_sec: float | str | None = None,
+        enable_ocr_verify: bool | str = False,
+        ocr_verify_model: str | None = None,
+        ocr_verify_max_calls: int | str = DEFAULT_OCR_VERIFY_MAX_CALLS,
+        ocr_verify_min_remaining_sec: float | str = DEFAULT_OCR_VERIFY_MIN_REMAINING_SEC,
         **kwargs: Any,
     ) -> None:
         self._reasoning_explicit = reasoning is not None and str(reasoning).strip() != ""
@@ -276,6 +293,16 @@ class VnptAgent(BaselineAgent):
         else:
             parsed_esc_sec = float(escalate_after_sec)
             self._escalate_after_sec = parsed_esc_sec if parsed_esc_sec > 0 else None
+        if isinstance(enable_ocr_verify, bool):
+            self._enable_ocr_verify = enable_ocr_verify
+        else:
+            self._enable_ocr_verify = _truthy(str(enable_ocr_verify))
+        self._ocr_verify_model = (ocr_verify_model or "").strip() or None
+        self._ocr_verify_max_calls = max(0, _as_int(ocr_verify_max_calls, DEFAULT_OCR_VERIFY_MAX_CALLS))
+        if ocr_verify_min_remaining_sec is None or ocr_verify_min_remaining_sec == "":
+            self._ocr_verify_min_remaining_sec = DEFAULT_OCR_VERIFY_MIN_REMAINING_SEC
+        else:
+            self._ocr_verify_min_remaining_sec = max(0.0, float(ocr_verify_min_remaining_sec))
         super().__init__(
             logs_dir=logs_dir,
             model_name=model_name,
@@ -389,12 +416,17 @@ class VnptAgent(BaselineAgent):
         system_prompt = SYSTEM_PROMPT + (
             GUI_SYSTEM_ADDENDUM if env_probe.gui_mode != "none" else ""
         )
+        if self._enable_ocr_verify:
+            system_prompt += OCR_VERIFY_ADDENDUM
         effective_instruction = (
             f"{env_probe.summary_text}\n\n{instruction}"
             if env_probe.summary_text and env_probe.summary_text.strip()
             else instruction
         )
-        tool_schemas = get_tool_schemas(env_probe.gui_mode)
+        tool_schemas = get_tool_schemas(
+            env_probe.gui_mode,
+            enable_ocr_verify=self._enable_ocr_verify,
+        )
 
         client = AsyncOpenAI(
             base_url=base_url,
@@ -426,12 +458,38 @@ class VnptAgent(BaselineAgent):
                 "escalate_after_steps": self._escalate_after_steps,
                 "escalate_after_sec": self._escalate_after_sec,
                 "long_context_model": long_context_model[0] if long_context_model else None,
+                "enable_ocr_verify": self._enable_ocr_verify,
+                "ocr_verify_model": self._ocr_verify_model if self._enable_ocr_verify else None,
+                "ocr_verify_max_calls": self._ocr_verify_max_calls if self._enable_ocr_verify else None,
+                "ocr_verify_min_remaining_sec": (
+                    self._ocr_verify_min_remaining_sec if self._enable_ocr_verify else None
+                ),
                 "env_probe_tools_count": len(env_probe.available_tools),
             },
             secrets=[api_key],
         )
 
-        executor = ToolExecutor(environment, gui_mode=env_probe.gui_mode)
+        started_at = time.monotonic()
+        ocr_verifier = (
+            OCRVerifier(
+                client=client,
+                model_map=model_map,
+                rate_limiter=rate_limiter,
+                trajectory=trajectory,
+                started_at=started_at,
+                time_budget_sec=self._time_budget_sec,
+                preferred_model=self._ocr_verify_model,
+                max_calls=self._ocr_verify_max_calls,
+                min_remaining_sec=self._ocr_verify_min_remaining_sec,
+            )
+            if self._enable_ocr_verify
+            else None
+        )
+        executor = ToolExecutor(
+            environment,
+            gui_mode=env_probe.gui_mode,
+            ocr_verifier=ocr_verifier,
+        )
 
         async def _pre_finish_check() -> tuple[bool, str]:
             return await verify_expected_outputs(environment, instruction)
@@ -447,7 +505,7 @@ class VnptAgent(BaselineAgent):
             tool_choice=effective_tool_choice,
             max_steps=self._max_steps,
             time_budget_sec=self._time_budget_sec,
-            started_at=time.monotonic(),
+            started_at=started_at,
             fallback_models=fallback_models,
             request_timeout_sec=self._request_timeout_sec,
             rate_limiter=rate_limiter,
@@ -489,8 +547,15 @@ class VnptAgent(BaselineAgent):
         try:
             final_state = await loop.ainvoke(initial_state)
 
-            context.n_input_tokens = int(final_state.get("total_prompt_tokens", 0))
-            context.n_output_tokens = int(final_state.get("total_completion_tokens", 0))
+            totals = trajectory.totals
+            context.n_input_tokens = max(
+                int(final_state.get("total_prompt_tokens", 0)),
+                int(totals.get("prompt_tokens", 0)),
+            )
+            context.n_output_tokens = max(
+                int(final_state.get("total_completion_tokens", 0)),
+                int(totals.get("completion_tokens", 0)),
+            )
             context.metadata = {
                 **(context.metadata or {}),
                 "model": final_state.get("active_model_id", full_model_id),
