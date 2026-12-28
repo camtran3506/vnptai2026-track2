@@ -5,9 +5,11 @@ from __future__ import annotations
 KIT_HELPERS_CONTAINER_PATH = "/tmp/work/kit_helpers.py"
 KIT_HELPERS_SUMMARY = (
     "/tmp/work/kit_helpers.py (sys.path.insert(0,'/tmp/work'); import kit_helpers as kh: "
-    "read_xlsx, write_xlsx_cells, parse_html, extract_pagination_links, build_form_mutation, "
-    "read_session, http_get, http_post, parse_date, parse_vnd, norm_phone, "
-    "detect_vietnamese_encoding, decode_vietnamese_bytes, check_mojibake, save_json, save_csv)"
+    "http_get(url)->dict['status','url','headers','body'], "
+    "http_post(url,data)->dict['status','url','headers','body'] (both auto-attach /app/.session!), "
+    "parse_html(html,base_url=...), extract_pagination_links(html,base_url=...), "
+    "build_form_mutation, read_session, read_xlsx, write_xlsx_cells, parse_date, parse_vnd, "
+    "norm_phone, detect_vietnamese_encoding, decode_vietnamese_bytes, check_mojibake, save_json, save_csv)"
 )
 
 KIT_HELPERS_SOURCE = r'''"""kit_helpers.py — Pure Python 3.12 stdlib helpers for Track 2 container execution."""
@@ -952,9 +954,15 @@ class _StructuredHTMLParser(HTMLParser):
             self._cur_button["text_parts"].append(data)
 
 
-def extract_pagination_links(html_text: str, base_url: str = "") -> list[str]:
+def extract_pagination_links(
+    html_text: str,
+    base_url: str = "",
+    *,
+    base: str = "",
+) -> list[str]:
     """Extract ordered unique pagination URLs from HTML (handles single/double quotes & query params)."""
-    parsed = parse_html(html_text, base_url=base_url)
+    eff_base = base_url or base
+    parsed = parse_html(html_text, base_url=eff_base)
     return list(parsed["pagination_links"])
 
 

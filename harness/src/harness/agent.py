@@ -270,7 +270,7 @@ class VnptAgent(BaselineAgent):
         reasoning: str | None = None,
         max_steps: int | str | None = None,
         tool_choice: str | None = None,
-        max_tokens: int | str | None = 4096,
+        max_tokens: int | str | None = 8192,
         time_budget_sec: int | str = 560,
         request_timeout_sec: int | str = 100,
         max_rpm: int | str = SAFE_MAX_RPM,

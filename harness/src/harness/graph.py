@@ -56,7 +56,7 @@ from .trajectory import (
 SYSTEM_PROMPT = """You are an autonomous agent in a Linux Docker container.
 
 Tools:
-- run_shell(command, timeout_sec): bash (Python, PDF/Office/CSV/JSON CLI tools). Pre-deployed pure-stdlib helpers live at `/tmp/work/kit_helpers.py` (`read_xlsx`, `write_xlsx_cells`, `parse_html`, `extract_pagination_links`, `build_form_mutation`, `read_session`, `http_get`, `http_post`, `parse_date`, `parse_vnd`, `norm_phone`, `detect_vietnamese_encoding`, `decode_vietnamese_bytes`, `check_mojibake`, `save_json`, `save_csv`) — import `sys.path.insert(0, '/tmp/work'); import kit_helpers as kh` instead of rewriting brittle parsers!
+- run_shell(command, timeout_sec): bash (Python, PDF/Office/CSV/JSON CLI tools). Pre-deployed pure-stdlib helpers live at `/tmp/work/kit_helpers.py` — import `sys.path.insert(0, '/tmp/work'); import kit_helpers as kh` instead of rewriting brittle parsers! Exact key signatures: `kh.http_get(url) -> dict['status','url','headers','body']`, `kh.http_post(url, data) -> dict['status','url','headers','body']` (both auto-attach `/app/.session` cookie; NEVER unpack as 2-tuple!), `kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.read_session`, `kh.read_xlsx`, `kh.write_xlsx_cells`, `kh.parse_date`, `kh.parse_vnd`, `kh.norm_phone`, `kh.detect_vietnamese_encoding`, `kh.decode_vietnamese_bytes`, `kh.check_mojibake`, `kh.save_json`, `kh.save_csv`.
 - read_file(path, start_line, end_line): read UTF-8 text, and natively extract ALL sheets of `.xlsx`/`.xlsm` and all paragraphs/tables of `.docx` (no `openpyxl` needed for reading!).
 - write_file(path, content): write UTF-8 file (creates parent dirs).
 - edit_file(path, old_text, new_text): replace one unique snippet in a UTF-8 file.
@@ -71,11 +71,12 @@ Rules:
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
 4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
 5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` or `kit_helpers.read_xlsx` / `write_xlsx_cells` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
-6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html`, `kh.extract_pagination_links`, `kh.build_form_mutation`, `kh.http_get`, `kh.http_post` — auto-loads `/app/.session`, or pass `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
+6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
    - Snapshot pre-mutation live ERP/DB/email state to `/tmp/pre_state.json` BEFORE sending any mutation.
    - Compute ALL mutations AND `/app/output/*` (e.g. `answer.json`) in ONE clean `/tmp/solve.py` (using dynamic header lookup, `ws.max_column`, and aggregate invariant assertions) BEFORE any irreversible POST/DB write or email send; patch `/tmp/solve.py` with `edit_file`.
+   - If an email/mutation script crashes mid-loop, ALWAYS inspect outbox/live state first and skip already-sent/already-mutated items before retrying!
    - NEVER recompute diffs from post-mutation ERP views. NEVER send probe/test emails, NEVER create dummy test orders, and NEVER send a 2nd/duplicate/correction email to the same recipient (check the outbox/DB/list page first). NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...`.
 8. Early output & verification gate: write valid required output files BEFORE `remaining < 90s` so you never time out with empty outputs. ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/value semantics (`<mã>` codes vs filenames, relative vs absolute paths, types/encoding), and satisfies every policy clause (cutoff dates, exclusions, tie-breakers, reason codes).
 """
@@ -424,8 +425,18 @@ def _compute_rate_limit_wait(
 
 
 def _has_invalid_tool_call_json(tool_calls: list[dict[str, Any]]) -> bool:
+    """Return True if any tool_call has malformed JSON OR is missing required args due to length truncation."""
+    _REQUIRED_TOOL_ARGS: dict[str, tuple[str, ...]] = {
+        "write_file": ("path", "content"),
+        "edit_file": ("path", "old_text", "new_text"),
+        "run_shell": ("command",),
+        "read_file": ("path",),
+        "finish": ("summary",),
+    }
     for tc in tool_calls:
-        raw = (tc.get("function") or {}).get("arguments")
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw = fn.get("arguments")
         if not isinstance(raw, str):
             return True
         try:
@@ -434,6 +445,11 @@ def _has_invalid_tool_call_json(tool_calls: list[dict[str, Any]]) -> bool:
             return True
         if not isinstance(parsed, dict):
             return True
+        req_keys = _REQUIRED_TOOL_ARGS.get(name)
+        if req_keys:
+            for k in req_keys:
+                if k not in parsed or parsed[k] is None:
+                    return True
     return False
 
 
@@ -2961,16 +2977,18 @@ def build_agent_graph(
                             unverified_mutation = False
                             unverified_mutation_kind = None
                         # Detect policy/data reads, form inspection, or script prep for proactive role routing
+                        # (strictly 1-shot on the specific transition step, NOT every subsequent read turn!)
                         if "/app/files" in cmd_str or "http://" in cmd_str or "https://" in cmd_str or ".xlsx" in cmd_str or ".pdf" in cmd_str:
                             seen_policy_or_data_reads += 1
-                        if _FORM_INSPECT_RE.search(cmd_str) or _FORM_INSPECT_RE.search(result_text[:2000]):
-                            if seen_policy_or_data_reads >= 2:
-                                next_turn_role_hint = "pre_mutation_check"
-                                turn_readonly_ingest = False
-                        if _SOLVE_OR_MUTATION_SCRIPT_RE.search(cmd_str):
+                        if (
+                            "/tmp/solve.py" in cmd_str
+                            and _is_mutation_shell_command(cmd_str)
+                            and seen_policy_or_data_reads >= 1
+                        ):
                             turn_readonly_ingest = False
-                            if seen_policy_or_data_reads >= 1:
-                                next_turn_role_hint = "pre_mutation_check"
+                            next_turn_role_hint = "pre_mutation_check"
+                        elif _SOLVE_OR_MUTATION_SCRIPT_RE.search(cmd_str):
+                            turn_readonly_ingest = False
                     elif name in ("write_file", "edit_file"):
                         turn_readonly_ingest = False
                         path_arg = ""
@@ -2991,9 +3009,12 @@ def build_agent_graph(
                     elif name in ("read_file", "inspect_pdf", "ocr_files"):
                         # Note: read_file NEVER clears an ERP/DB/GUI unverified_mutation!
                         seen_policy_or_data_reads += 1
-                        if is_protected_policy_message({"role": "tool", "content": result_text[:2000]}, tc):
-                            if high_policy_complexity and seen_policy_or_data_reads >= 3:
-                                next_turn_role_hint = "logic_synthesis"
+                        if (
+                            high_policy_complexity
+                            and seen_policy_or_data_reads == 3
+                            and is_protected_policy_message({"role": "tool", "content": result_text[:2000]}, tc)
+                        ):
+                            next_turn_role_hint = "logic_synthesis"
 
                 if name == "gui_act":
                     gui_act_called = True

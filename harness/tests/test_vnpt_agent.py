@@ -1748,7 +1748,7 @@ class TestVnptAgentContract(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             agent = VnptAgent(logs_dir=Path(tmp))
             self.assertEqual(agent.version(), "5.0.0")
-            self.assertEqual(agent._max_tokens, 4096)
+            self.assertEqual(agent._max_tokens, 8192)
             self.assertEqual(agent._max_rpm, SAFE_MAX_RPM)
             self.assertEqual(agent._max_tpm, SAFE_MAX_TPM)
             self.assertTrue(agent._allow_fallback)
@@ -2646,6 +2646,48 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final_esc["stop_reason"], "finish_tool")
         for idx in (2, 3, 4):
             self.assertEqual(cm_esc.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+
+        # 5) finish_reason=="length" with valid JSON missing required write_file 'content' is treated as truncated,
+        #    NOT executed and NOT triggering duplicate_call; bumps max_tokens to 16384 and retries cleanly!
+        trunc_wf = _make_tc("wf_trunc", "write_file", {"path": "/tmp/solve.py"})  # missing 'content'!
+        ok_wf = _make_tc("wf_ok", "write_file", {"path": "/tmp/solve.py", "content": "print(1)"})
+        cm_tr = AsyncMock(
+            side_effect=[
+                _make_response(tool_calls=[trunc_wf], finish_reason="length"),
+                _make_response(tool_calls=[ok_wf], finish_reason="tool_calls"),
+                _make_response(tool_calls=[_make_finish_tc("fin_tr")], finish_reason="tool_calls"),
+            ]
+        )
+        fc_tr = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_tr)))
+        exec_tr = _FakeExecutor()
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_tr = build_agent_graph(
+                client=fc_tr,  # type: ignore[arg-type]
+                executor=exec_tr,  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=8,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_tr = await g_tr.ainvoke(_initial_state())
+        self.assertEqual(final_tr["stop_reason"], "finish_tool")
+        # Truncated write_file was NEVER executed, and retry bumped max_tokens to 16384!
+        self.assertEqual([name for name, _ in exec_tr.calls], ["write_file", "finish"])
+        self.assertEqual(cm_tr.call_args_list[1].kwargs["max_tokens"], 16384)
+
+        # 6) extract_pagination_links accepts backward-compatible base= alias & SYSTEM_PROMPT documents dict return
+        links_alias = ns["extract_pagination_links"]('<a href="/list?page=2">2</a>', base="http://erp.local:8080")
+        self.assertEqual(links_alias, ["http://erp.local:8080/list?page=2"])
+        self.assertIn("dict['status','url','headers','body']", SYSTEM_PROMPT)
+        self.assertIn("crashes mid-loop", SYSTEM_PROMPT)
 
 
 if __name__ == "__main__":

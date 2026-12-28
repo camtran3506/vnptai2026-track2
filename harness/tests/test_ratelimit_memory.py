@@ -69,8 +69,8 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(SAFE_MAX_TPM, 180_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
         self.assertEqual(DEFAULT_TIER_TPM_LIMITS["flash"], 72_000)
-        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["swift"], 54_000)
-        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["pro"], 44_000)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["swift"], 58_000)
+        self.assertEqual(DEFAULT_TIER_TPM_LIMITS["pro"], 50_000)
         self.assertEqual(DEFAULT_TIER_TPM_LIMITS["other"], 50_000)
         self.assertEqual(DEFAULT_TIER_RPM_LIMITS["flash"], 7)
         self.assertEqual(DEFAULT_TIER_RPM_LIMITS["swift"], 5)
@@ -86,27 +86,27 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
             clock=lambda: now[0],
         )
 
-        # Saturate v-swift (54K cap) with 44K tokens.
-        w1 = await limiter.acquire("round2-org/eval-v-swift", 44_000)
+        # Saturate v-swift (58K cap) with 48K tokens.
+        w1 = await limiter.acquire("round2-org/eval-v-swift", 48_000)
         self.assertEqual(w1, 0.0)
         self.assertEqual(limiter.available_headroom("round2-org/eval-v-swift"), 10_000)
         # Another 20K on v-swift requires waiting ~60s!
         self.assertGreater(limiter.wait_needed("round2-org/eval-v-swift", 20_000), 59.0)
 
-        # Meanwhile v-flash (72K cap) and v-pro (44K cap) STILL have full immediate headroom!
+        # Meanwhile v-flash (72K cap) and v-pro (50K cap) STILL have full immediate headroom!
         self.assertEqual(limiter.available_headroom("round2-org/eval-v-flash"), 72_000)
-        self.assertEqual(limiter.available_headroom("round2-org/eval-v-pro"), 44_000)
+        self.assertEqual(limiter.available_headroom("round2-org/eval-v-pro"), 50_000)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-flash", 25_000), 0.0)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-pro", 25_000), 0.0)
 
-        # Reconcile actual usage downwards at completion time -> updates timestamp & restores v-swift headroom!
+        # Reconcile actual usage downwards at completion time -> caps timestamp shift to +10s & restores headroom!
         now[0] = 1025.0
-        await limiter.record_usage("round2-org/eval-v-swift", 10_000, reserved_tokens=44_000)
-        self.assertEqual(limiter.available_headroom("round2-org/eval-v-swift"), 44_000)
+        await limiter.record_usage("round2-org/eval-v-swift", 10_000, reserved_tokens=48_000)
+        self.assertEqual(limiter.available_headroom("round2-org/eval-v-swift"), 48_000)
         self.assertEqual(limiter.wait_needed("round2-org/eval-v-swift", 20_000), 0.0)
-        # Verify completion-time timestamp refresh prevents long v-pro calls expiring early!
+        # Verify capped timestamp shift (min(now, rec[0] + 10.0) = 1010.0) prevents 2-task starvation!
         rec = next(iter(limiter._records.values()))
-        self.assertEqual(rec[0], 1025.0)
+        self.assertEqual(rec[0], 1010.0)
 
     async def test_per_model_429_cooldown_never_locks_out_other_tiers(self) -> None:
         now = [500.0]
@@ -129,7 +129,7 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-flash", 5_000), 0.0)
         self.assertEqual(limiter.wait_needed("vnptai-hackathon-2026/v-pro", 5_000), 0.0)
         self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-flash"), 72_000)
-        self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-pro"), 44_000)
+        self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-pro"), 50_000)
 
         # Rejected 429 reservation was zeroed so global TPM was not polluted.
         self.assertEqual(limiter.available_headroom("vnptai-hackathon-2026/v-flash"), 72_000)
@@ -230,9 +230,9 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         now = [500.0]
         limiter = RateLimiter(max_rpm=16, max_tpm=180_000, window_sec=60.0, clock=lambda: now[0])
         await limiter.acquire("org/v-swift", 40_000)
-        self.assertEqual(limiter.available_headroom("org/v-swift"), 14_000)
+        self.assertEqual(limiter.available_headroom("org/v-swift"), 18_000)
         await limiter.release("org/v-swift", reserved_tokens=40_000)
-        self.assertEqual(limiter.available_headroom("org/v-swift"), 54_000)
+        self.assertEqual(limiter.available_headroom("org/v-swift"), 58_000)
 
     def test_get_rate_limiter_key_and_tier_isolation(self) -> None:
         l1 = get_rate_limiter("https://gw.local/v1", "secret-key-1", max_rpm=18, max_tpm=190_000)
@@ -638,7 +638,7 @@ class TestVnptAgentWiring(unittest.IsolatedAsyncioTestCase):
             traj = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
             self.assertEqual(traj["metadata"]["flash_model"], "round2-org/eval-v-flash")
             self.assertEqual(traj["metadata"]["time_budget_sec"], 560)
-            self.assertEqual(traj["metadata"]["tier_tpm_limits"]["pro"], 44_000)
+            self.assertEqual(traj["metadata"]["tier_tpm_limits"]["pro"], 50_000)
 
 
 if __name__ == "__main__":

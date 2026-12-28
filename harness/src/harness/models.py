@@ -595,7 +595,7 @@ def select_model_for_role(
     elif reasoning not in _OFF_VALUES:
         eff_max_tokens = max(int(max_tokens) if max_tokens is not None else 8192, 8192)
     elif eff_max_tokens is None:
-        eff_max_tokens = 4096
+        eff_max_tokens = 8192
 
     completion_kwargs = build_completion_kwargs(
         short_name=sn,

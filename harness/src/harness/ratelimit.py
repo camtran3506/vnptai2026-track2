@@ -22,8 +22,8 @@ SAFE_MIN_INTERVAL_SEC = 0.5
 
 DEFAULT_TIER_TPM_LIMITS: dict[ModelTier, int] = {
     "flash": 72_000,
-    "swift": 54_000,
-    "pro": 44_000,
+    "swift": 58_000,
+    "pro": 50_000,
     "other": 50_000,
 }
 
@@ -543,9 +543,9 @@ class RateLimiter:
             target_sid = self._find_unreconciled_slot(tier, reserved_tokens=reserved_tokens)
             if target_sid is not None:
                 rec = self._records[target_sid]
-                # Refresh timestamp to completion time so long v-pro (25-35s) calls never
-                # expire locally while still live in the gateway's 60s rolling window!
-                rec[0] = now
+                # Shift timestamp modestly (<= +10s) to absorb gateway completion lag without
+                # causing 2-task double-61s starvation loops on 40s v-pro calls!
+                rec[0] = min(now, float(rec[0]) + 10.0)
                 rec[1] = actual
                 rec[3] = True
             else:
