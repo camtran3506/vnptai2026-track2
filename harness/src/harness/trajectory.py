@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -231,7 +232,35 @@ class TrajectoryLogger:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
-            os.replace(tmp_name, self._path)
+            last_err: OSError | None = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_name, self._path)
+                    return
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+                except OSError as exc:
+                    # Windows sharing violation (WinError 32) / transient lock.
+                    if getattr(exc, "winerror", None) in (5, 32):
+                        last_err = exc
+                        time.sleep(0.02 * (attempt + 1))
+                    else:
+                        raise
+            # Fallback: remove temp file and write directly in case atomic replace is blocked.
+            Path(tmp_name).unlink(missing_ok=True)
+            for attempt in range(3):
+                try:
+                    self._path.write_text(payload, encoding="utf-8")
+                    return
+                except OSError as exc:
+                    if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32):
+                        last_err = exc
+                        time.sleep(0.05 * (attempt + 1))
+                    else:
+                        raise
+            if last_err is not None:
+                raise last_err
         except Exception:
             Path(tmp_name).unlink(missing_ok=True)
             raise

@@ -1,25 +1,30 @@
-"""Offline CPU-only Vietnamese OCR module for harness.
+"""Offline CPU Hybrid OCR module (Pipeline 1 — Option 1) for harness.
 
-Uses a single ONNX Runtime stack (no PyTorch, no PaddlePaddle, no network calls):
-- Text detector: PaddlePaddle/PP-OCRv5_mobile_det_onnx (4.6 MB, Apache 2.0)
-- Text recognizer: KV-cached INT8-weight VietOCR vgg_transformer
-  (encoder_w8.onnx + decoder_init_w8.onnx + decoder_step_w8.onnx + vocab.txt, 37.9 MB)
-- PDF rasterizer: pypdfium2 (pure CPU, Apache 2.0, serialized via module lock for C-library safety)
+Pipeline 1 — Hybrid OCR (no VLM / no semantic LM during inference):
+1. Optional document orientation: ``PP-LCNet_x1_0_doc_ori`` (ONNX, 0/90/180/270 deg)
+2. Optional layout detection: ``PP-DocLayout-S`` (ONNX, 23 structural classes)
+3. Text detection (printed + handwritten): ``PaddlePaddle/PP-OCRv5_mobile_det`` (ONNX)
+4. Line grouping, reading order & coordinate/visual script router (no semantic LM)
+5. Optional textline orientation: ``PP-LCNet_x0_25_textline_ori`` (ONNX, 0/180 deg)
+6. Dual recognition:
+   - Printed Vietnamese (primary): **VietOCR ``vgg_transformer`` INT8 KV-cached**
+     (``encoder_w8.onnx`` + ``decoder_init_w8.onnx`` + ``decoder_step_w8.onnx`` +
+     ``vocab.txt``, ``[1, 3, 32, W]``, 233 chars with full Vietnamese diacritics)
+   - Handwritten Vietnamese: ``DAIR-Group/HTR-ConvText`` (``hands-vnondb.pth`` or
+     TCM-stripped ``htr_convtext_vnondb[_int8].onnx``, ``[1, 1, 64, 512]``, CTC only)
+   - Optional printed fallback: ``PaddlePaddle/latin_PP-OCRv5_mobile_rec`` (ONNX, ``[1, 3, 48, W]``)
+7. Optional table structure parsing: ``SLANet_plus`` (ONNX, ``[1, 3, 488, 488]``)
+8. Structured JSON + rule/regex/coordinate-based parsing (``OCRResult.to_structured_dict``)
 
-Key benchmarked behaviors:
-- Perspective-warped quad cropping with vertical padding to preserve Vietnamese diacritics.
-- Vertical ink-projection whitespace-gap splitting for wide lines (>640 scaled px)
-  so VietOCR's 512 px max-width window never truncates long text lines.
-- Row grouping and coordinate grounding for both scanned documents and GUI screenshots.
-- OpenCV ☑/☒ square checkbox classifier and crimson red-stamp detector.
-- Lightweight checkbox & handwriting hints so high-risk pages (handwriting, narrow receipt
-  quantities, stamps/signatures) can be selectively verified with view_image / VLM.
+Also preserves OpenCV ☑/☒ checkbox classification, crimson red-stamp detection,
+and non-blocking asyncio wrappers used by ``harness.tools``.
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import html as html_lib
 import logging
 import math
 import os
@@ -31,24 +36,102 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .htr_convtext import (
+    HTR_IMG_HEIGHT,
+    HTR_IMG_WIDTH,
+    VNOND_ALPHABET,
+    is_torch_available,
+    load_htr_convtext_checkpoint,
+)
+
 logger = logging.getLogger(__name__)
 
+# Core filenames inside models_dir.
+DET_MODEL_FILE = "ppocrv5_mobile_det.onnx"
+VIETOCR_ENC_FILE = "encoder_w8.onnx"
+VIETOCR_DEC_INIT_FILE = "decoder_init_w8.onnx"
+VIETOCR_DEC_STEP_FILE = "decoder_step_w8.onnx"
+VIETOCR_VOCAB_FILE = "vocab.txt"
+LATIN_REC_MODEL_FILE = "latin_ppocrv5_mobile_rec.onnx"
+LATIN_REC_DICT_FILE = "latin_ppocrv5_dict.txt"
+LATIN_REC_YML_FILE = "latin_ppocrv5_inference.yml"
+HTR_ONNX_INT8_FILE = "htr_convtext_vnondb_int8.onnx"
+HTR_ONNX_FILE = "htr_convtext_vnondb.onnx"
+HTR_PTH_FILE = "hands-vnondb.pth"
+HTR_VOCAB_FILE = "htr_convtext_vocab.txt"
+
+# Optional structural/orientation filenames inside models_dir.
+DOC_ORI_MODEL_FILE = "pp_lcnet_x1_0_doc_ori.onnx"
+TEXTLINE_ORI_MODEL_FILE = "pp_lcnet_x0_25_textline_ori.onnx"
+DOC_LAYOUT_MODEL_FILE = "pp_doclayout_s.onnx"
+DOC_LAYOUT_LABELS_FILE = "pp_doclayout_s_labels.txt"
+DOC_LAYOUT_YML_FILE = "pp_doclayout_s_inference.yml"
+SLANET_MODEL_FILE = "slanet_plus.onnx"
+SLANET_DICT_FILE = "slanet_plus_dict.txt"
+SLANET_YML_FILE = "slanet_plus_inference.yml"
+
 REQUIRED_MODEL_FILES: tuple[str, ...] = (
-    "ppocrv5_mobile_det.onnx",
-    "encoder_w8.onnx",
-    "decoder_init_w8.onnx",
-    "decoder_step_w8.onnx",
-    "vocab.txt",
+    DET_MODEL_FILE,
+    VIETOCR_ENC_FILE,
+    VIETOCR_DEC_INIT_FILE,
+    VIETOCR_DEC_STEP_FILE,
+    VIETOCR_VOCAB_FILE,
 )
 
-_CHECKBOX_SYMBOLS: tuple[str, ...] = (
-    "✓",
-    "✔",
-    "✗",
-    "✘",
-    "☑",
-    "☒",
+OPTIONAL_MODEL_FILES: tuple[str, ...] = (
+    HTR_ONNX_INT8_FILE,
+    HTR_ONNX_FILE,
+    HTR_PTH_FILE,
+    HTR_VOCAB_FILE,
+    LATIN_REC_MODEL_FILE,
+    LATIN_REC_DICT_FILE,
+    DOC_ORI_MODEL_FILE,
+    TEXTLINE_ORI_MODEL_FILE,
+    DOC_LAYOUT_MODEL_FILE,
+    SLANET_MODEL_FILE,
 )
+
+# Built-in 23 PaddleX PP-DocLayout-S classes (fallback when labels file is absent).
+DEFAULT_DOC_LAYOUT_LABELS: tuple[str, ...] = (
+    "paragraph_title",
+    "image",
+    "text",
+    "number",
+    "abstract",
+    "content",
+    "figure_title",
+    "formula",
+    "table",
+    "table_title",
+    "reference",
+    "doc_title",
+    "footnote",
+    "header",
+    "algorithm",
+    "footer",
+    "seal",
+    "chart_title",
+    "chart",
+    "formula_number",
+    "header_image",
+    "footer_image",
+    "aside_text",
+)
+
+# Built-in 48 SLANet_plus HTML structure tokens from official inference.yml.
+DEFAULT_SLANET_DICT: tuple[str, ...] = (
+    "<thead>", "</thead>", "<tbody>", "</tbody>", "<tr>", "</tr>", "<td>", "<td", ">", "</td>",
+    *(f' colspan="{i}"' for i in range(2, 21)),
+    *(f' rowspan="{i}"' for i in range(2, 21)),
+)
+
+DOC_ORI_LABELS: tuple[int, ...] = (0, 90, 180, 270)
+TEXTLINE_ORI_LABELS: tuple[int, ...] = (0, 180)
+
+_IMAGENET_MEAN = (0.485, 0.456, 0.406)
+_IMAGENET_STD = (0.229, 0.224, 0.225)
+
+_CHECKBOX_SYMBOLS: tuple[str, ...] = ("✓", "✔", "✗", "✘", "☑", "☒")
 
 _CHECKBOX_PHRASES: tuple[str, ...] = (
     "dấu tích",
@@ -100,6 +183,24 @@ class CheckboxMark:
 
 
 @dataclass
+class LayoutBlock:
+    """Detected document layout region from PP-DocLayout-S."""
+
+    label: str
+    score: float
+    bbox: tuple[int, int, int, int]  # (x0, y0, x1, y1)
+
+
+@dataclass
+class TableRegion:
+    """Parsed table structure from SLANet_plus with OCR text mapped into cells."""
+
+    bbox: tuple[int, int, int, int]  # (x0, y0, x1, y1)
+    html: str
+    rows: list[list[str]]
+
+
+@dataclass
 class OCRLine:
     """Single detected & recognized text box in original image pixel coordinates."""
 
@@ -107,11 +208,13 @@ class OCRLine:
     bbox: tuple[int, int, int, int]  # (x0, y0, x1, y1)
     center: tuple[int, int]  # (cx, cy)
     quad: list[list[float]] = field(default_factory=list)
+    confidence: float = 1.0
+    recognizer: str = ""  # "vietocr_int8" | "htr_convtext" | "latin_ppocrv5" | "checkbox"
 
 
 @dataclass
 class OCRResult:
-    """Structured OCR output for one image."""
+    """Structured Hybrid OCR output for one image/page."""
 
     lines: list[OCRLine]
     rows: list[str]
@@ -124,6 +227,12 @@ class OCRResult:
     image_size: tuple[int, int]  # (width, height)
     checkbox_count: int = 0
     has_red_stamp_hint: bool = False
+    orientation_deg: int = 0
+    layout_blocks: list[LayoutBlock] = field(default_factory=list)
+    tables: list[TableRegion] = field(default_factory=list)
+    recognizers_used: list[str] = field(default_factory=list)
+    handwritten_line_count: int = 0
+    printed_line_count: int = 0
 
     def format_grounded_index(self, max_chars: int = 2400) -> str:
         """Format OCR text with original-pixel center coordinates, grouped by row."""
@@ -162,19 +271,94 @@ class OCRResult:
             used += len(row_str) + 1
         return "\n".join(out_lines)
 
+    def to_structured_dict(self) -> dict[str, Any]:
+        """Serialize OCR text, coordinates, layout blocks, tables, and rule-based KV pairs."""
+        return {
+            "image_size": list(self.image_size),
+            "orientation_deg": self.orientation_deg,
+            "recognizers_used": list(self.recognizers_used),
+            "flags": {
+                "checkbox_count": self.checkbox_count,
+                "has_checkbox_hint": bool(self.has_checkbox_hint),
+                "has_red_stamp_hint": bool(self.has_red_stamp_hint),
+                "is_handwritten_hint": bool(self.is_handwritten_hint),
+                "handwritten_lines": self.handwritten_line_count,
+                "printed_lines": self.printed_line_count,
+            },
+            "layout_blocks": [
+                {"label": b.label, "score": round(float(b.score), 3), "bbox": list(b.bbox)}
+                for b in self.layout_blocks
+            ],
+            "tables": [
+                {"bbox": list(t.bbox), "html": t.html, "rows": t.rows}
+                for t in self.tables
+            ],
+            "key_values": extract_key_values_from_rows(self.rows),
+            "rows": list(self.rows),
+            "lines": [
+                {
+                    "text": ln.text,
+                    "bbox": list(ln.bbox),
+                    "confidence": round(float(ln.confidence), 3),
+                    "recognizer": ln.recognizer,
+                }
+                for ln in self.lines
+            ],
+        }
+
 
 def _normalize_match_text(text: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text or "").lower()).strip()
 
 
+def _env_flag(name: str, default: bool = True) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _has_vietocr_recognizer(directory: Path) -> bool:
+    return all(
+        (directory / fname).is_file()
+        for fname in (
+            VIETOCR_ENC_FILE,
+            VIETOCR_DEC_INIT_FILE,
+            VIETOCR_DEC_STEP_FILE,
+            VIETOCR_VOCAB_FILE,
+        )
+    )
+
+
+def _has_latin_recognizer(directory: Path) -> bool:
+    if not (directory / LATIN_REC_MODEL_FILE).is_file():
+        return False
+    return (directory / LATIN_REC_DICT_FILE).is_file() or (directory / LATIN_REC_YML_FILE).is_file()
+
+
+def _has_htr_recognizer(directory: Path) -> bool:
+    return (
+        (directory / HTR_ONNX_INT8_FILE).is_file()
+        or (directory / HTR_ONNX_FILE).is_file()
+        or (directory / HTR_PTH_FILE).is_file()
+    )
+
+
 def _dir_has_all_models(directory: Path) -> bool:
+    """Return True when PP-OCRv5_mobile_det and at least one Pipeline 1 recognizer exist."""
     if not directory.is_dir():
         return False
-    return all((directory / name).is_file() for name in REQUIRED_MODEL_FILES)
+    if not (directory / DET_MODEL_FILE).is_file():
+        return False
+    return (
+        _has_vietocr_recognizer(directory)
+        or _has_htr_recognizer(directory)
+        or _has_latin_recognizer(directory)
+    )
 
 
 def resolve_ocr_models_dir() -> Path | None:
-    """Locate the offline OCR model directory containing all 5 required files.
+    """Locate the offline Hybrid OCR model directory.
 
     Search order:
     1. VNPT_OCR_MODELS_DIR env var
@@ -191,16 +375,17 @@ def resolve_ocr_models_dir() -> Path | None:
             candidates.append(Path(env_dir))
 
     here = Path(__file__).resolve()
-    # harness/src/harness/ocr.py -> harness_root = harness/, repo_root = <repo>/
     harness_root = here.parent.parent.parent
     repo_root = harness_root.parent
-    candidates.extend([
-        Path("/harness/ocr_models"),
-        harness_root / "ocr_models",
-        here.parent.parent / "ocr_models",
-        repo_root / "st_osv" / "ocr_models",
-        here.parent / "models",
-    ])
+    candidates.extend(
+        [
+            Path("/harness/ocr_models"),
+            harness_root / "ocr_models",
+            here.parent.parent / "ocr_models",
+            repo_root / "st_osv" / "ocr_models",
+            here.parent / "models",
+        ]
+    )
     for cand in candidates:
         if _dir_has_all_models(cand):
             return cand
@@ -230,6 +415,556 @@ def resolve_ocr_workers() -> int:
         return max(1, min(6, int(raw)))
     except ValueError:
         return 4
+
+
+def _resolve_rec_mode() -> str:
+    raw = os.environ.get("VNPT_OCR_REC_MODE", "hybrid").strip().lower()
+    if raw in ("hybrid", "printed", "handwritten"):
+        return raw
+    return "hybrid"
+
+
+# ---------------------------------------------------------------------------
+# Dictionary loading, CTC decoding & preprocessing helpers
+# ---------------------------------------------------------------------------
+
+
+def load_paddle_character_dict(
+    models_dir: Path,
+    dict_filename: str,
+    yml_filename: str | None = None,
+    *,
+    use_space_char: bool = True,
+) -> list[str]:
+    """Load a PaddleOCR character dictionary from ``.txt`` or ``inference.yml``.
+
+    Returns ``['[blank]', *chars]`` ready for CTC index decoding.
+    """
+    chars: list[str] = []
+    dict_path = Path(models_dir) / dict_filename
+    yml_path = (Path(models_dir) / yml_filename) if yml_filename else None
+
+    if dict_path.is_file():
+        chars = dict_path.read_text(encoding="utf-8").splitlines()
+    elif yml_path is not None and yml_path.is_file():
+        import yaml
+
+        data = yaml.safe_load(yml_path.read_text(encoding="utf-8")) or {}
+        raw_chars = (data.get("PostProcess") or {}).get("character_dict") or []
+        chars = [str(c) for c in raw_chars]
+    else:
+        raise FileNotFoundError(
+            f"Missing character dictionary: neither {dict_path} nor {yml_path} exists"
+        )
+
+    if use_space_char and " " not in chars:
+        chars.append(" ")
+    return ["[blank]"] + chars
+
+
+def _load_list_or_yml(
+    models_dir: Path,
+    txt_filename: str,
+    yml_filename: str,
+    yml_key: str,
+    fallback: tuple[str, ...],
+) -> list[str]:
+    txt_path = Path(models_dir) / txt_filename
+    if txt_path.is_file():
+        items = [ln for ln in txt_path.read_text(encoding="utf-8").splitlines() if ln]
+        if items:
+            return items
+    yml_path = Path(models_dir) / yml_filename
+    if yml_path.is_file():
+        try:
+            import yaml
+
+            data = yaml.safe_load(yml_path.read_text(encoding="utf-8")) or {}
+            raw = (
+                data.get(yml_key)
+                if yml_key == "label_list"
+                else (data.get("PostProcess") or {}).get(yml_key)
+            )
+            if raw:
+                return [str(x) for x in raw]
+        except Exception:  # noqa: BLE001
+            pass
+    return list(fallback)
+
+
+def _softmax_2d(arr: Any) -> Any:
+    import numpy as np
+
+    x = np.asarray(arr, dtype=np.float32)
+    # Skip softmax if the model already outputs calibrated probabilities.
+    if x.size > 0 and float(np.min(x)) >= 0.0 and float(np.max(x)) <= 1.0:
+        row_sums = x.sum(axis=-1)
+        if np.allclose(row_sums, 1.0, atol=1e-2):
+            return x
+    shifted = x - np.max(x, axis=-1, keepdims=True)
+    exp = np.exp(shifted)
+    return exp / np.maximum(exp.sum(axis=-1, keepdims=True), 1e-12)
+
+
+def decode_ctc_greedy(
+    logits_or_probs: Any,
+    vocab_with_blank: list[str],
+) -> tuple[str, float]:
+    """Greedy CTC decode for ``[1, T, C]`` or ``[T, C]`` output arrays.
+
+    Returns ``(decoded_text, mean_token_confidence)``.
+    """
+    import numpy as np
+
+    arr = np.asarray(logits_or_probs, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] == 0:
+        return "", 0.0
+
+    probs = _softmax_2d(arr)
+    pred_ids = np.argmax(probs, axis=-1)
+    pred_scores = np.max(probs, axis=-1)
+
+    chars: list[str] = []
+    scores: list[float] = []
+    prev_id = -1
+    vocab_len = len(vocab_with_blank)
+    for idx_val, score_val in zip(pred_ids.tolist(), pred_scores.tolist()):
+        if idx_val != 0 and idx_val != prev_id and idx_val < vocab_len:
+            chars.append(vocab_with_blank[idx_val])
+            scores.append(float(score_val))
+        prev_id = idx_val
+
+    text = "".join(chars).strip()
+    conf = (sum(scores) / len(scores)) if scores else 0.0
+    return text, conf
+
+
+def decode_htr_convtext_ctc(
+    logits: Any,
+    alphabet: str = VNOND_ALPHABET,
+) -> tuple[str, float]:
+    """Greedy CTC decode for HTR-ConvText ``[B, 128, 162]`` HANDS-VNOnDB logits."""
+    vocab = ["[blank]"] + list(alphabet)
+    return decode_ctc_greedy(logits, vocab)
+
+
+def preprocess_vietocr_crop(crop_bgr: Any, *, max_width: int = 512) -> Any:
+    """Convert a BGR line crop to float32 NCHW ``[1, 3, 32, W]`` in ``[0, 1]`` for VietOCR ONNX."""
+    import cv2
+    import numpy as np
+
+    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+    h, w = rgb.shape[:2]
+    new_w = max(32, min(max_width, int(round(32 * w / max(1, h)))))
+    interp = cv2.INTER_AREA if h > 32 else cv2.INTER_CUBIC
+    resized = cv2.resize(rgb, (new_w, 32), interpolation=interp)
+    return (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+
+
+def preprocess_latin_rec_crop(
+    crop_bgr: Any,
+    *,
+    img_h: int = 48,
+    max_w: int = 3200,
+) -> Any:
+    """Preprocess BGR crop for ``latin_PP-OCRv5_mobile_rec`` ONNX -> ``[1, 3, 48, W]``.
+
+    Matches PaddleOCR ``RecResizeImg``: BGR order, aspect-preserving resize to height 48,
+    normalize ``(x / 255.0 - 0.5) / 0.5`` to ``[-1, 1]``, right-pad with ``0.0``.
+    """
+    import cv2
+    import numpy as np
+
+    h, w = crop_bgr.shape[:2]
+    ratio = w / float(max(1, h))
+    resized_w = max(1, min(max_w, int(math.ceil(img_h * ratio))))
+    # Align width to a multiple of 32 for consistent dynamic-shape ONNX execution.
+    padded_w = max(32, min(max_w, int(math.ceil(resized_w / 32.0) * 32)))
+    interp = cv2.INTER_AREA if h > img_h else cv2.INTER_CUBIC
+    resized = cv2.resize(crop_bgr, (resized_w, img_h), interpolation=interp)
+
+    norm = (resized.astype(np.float32) / 255.0 - 0.5) / 0.5
+    norm = norm.transpose(2, 0, 1)  # CHW (BGR)
+    out = np.zeros((1, 3, img_h, padded_w), dtype=np.float32)
+    out[0, :, :, :resized_w] = norm[:, :, :resized_w]
+    return out
+
+
+def preprocess_htr_convtext_crop(
+    crop_bgr: Any,
+    *,
+    max_w: int = HTR_IMG_WIDTH,
+    max_h: int = HTR_IMG_HEIGHT,
+) -> Any:
+    """Preprocess BGR crop for ``HTR-ConvText`` -> ``[1, 1, 64, 512]``.
+
+    Matches ``DAIR-Group/HTR-ConvText/data/dataset.py:get_images``:
+    grayscale ``'L'``, resize height to 64 keeping aspect ratio (width capped at 512),
+    scale to ``[0, 1]`` float32, right-pad with ``1.0`` (white).
+    """
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    if crop_bgr.ndim == 3:
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = crop_bgr
+    h, w = gray.shape[:2]
+    new_w = max(1, min(int(w * max_h / float(max(1, h))), max_w))
+    resized = np.asarray(Image.fromarray(gray).resize((new_w, max_h)), dtype=np.float32) / 255.0
+    out = np.ones((1, 1, max_h, max_w), dtype=np.float32)
+    out[0, 0, :, :new_w] = resized[:, :new_w]
+    return out
+
+
+def _imagenet_normalize_chw(img_rgb: Any) -> Any:
+    import numpy as np
+
+    mean = np.asarray(_IMAGENET_MEAN, dtype=np.float32).reshape(1, 1, 3)
+    std = np.asarray(_IMAGENET_STD, dtype=np.float32).reshape(1, 1, 3)
+    norm = (img_rgb.astype(np.float32) / 255.0 - mean) / std
+    return norm.transpose(2, 0, 1)[None].astype(np.float32)
+
+
+def preprocess_doc_ori(img_bgr: Any) -> Any:
+    """Preprocess full page for ``PP-LCNet_x1_0_doc_ori`` -> ``[1, 3, 224, 224]``."""
+    import cv2
+
+    h, w = img_bgr.shape[:2]
+    short = max(1, min(h, w))
+    scale = 256.0 / float(short)
+    nh = max(224, int(round(h * scale)))
+    nw = max(224, int(round(w * scale)))
+    resized = cv2.resize(img_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    y0 = max(0, (nh - 224) // 2)
+    x0 = max(0, (nw - 224) // 2)
+    crop = resized[y0 : y0 + 224, x0 : x0 + 224]
+    rgb = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+    return _imagenet_normalize_chw(rgb)
+
+
+def rotate_image_clockwise(img_bgr: Any, angle_deg: int) -> Any:
+    """Rotate image clockwise by 0/90/180/270 degrees."""
+    import cv2
+
+    angle = angle_deg % 360
+    if angle == 90:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+    if angle == 180:
+        return cv2.rotate(img_bgr, cv2.ROTATE_180)
+    if angle == 270:
+        return cv2.rotate(img_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    return img_bgr
+
+
+def preprocess_textline_ori(crop_bgr: Any) -> Any:
+    """Preprocess line crop for ``PP-LCNet_x0_25_textline_ori`` -> ``[1, 3, 80, 160]``."""
+    import cv2
+
+    resized = cv2.resize(crop_bgr, (160, 80), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    return _imagenet_normalize_chw(rgb)
+
+
+def preprocess_doc_layout(img_bgr: Any) -> tuple[Any, Any]:
+    """Preprocess page for ``PP-DocLayout-S`` -> ``(image [1,3,480,480], scale_factor [1,2])``."""
+    import cv2
+    import numpy as np
+
+    orig_h, orig_w = img_bgr.shape[:2]
+    resized = cv2.resize(img_bgr, (480, 480), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    tensor = _imagenet_normalize_chw(rgb)
+    scale_factor = np.array(
+        [[480.0 / float(max(1, orig_h)), 480.0 / float(max(1, orig_w))]],
+        dtype=np.float32,
+    )
+    return tensor, scale_factor
+
+
+def preprocess_slanet(table_bgr: Any, *, max_len: int = 488) -> tuple[Any, tuple[int, int]]:
+    """Preprocess table crop for ``SLANet_plus`` -> ``(tensor [1,3,488,488], (orig_h, orig_w))``."""
+    import cv2
+    import numpy as np
+
+    orig_h, orig_w = table_bgr.shape[:2]
+    ratio = float(max_len) / float(max(orig_h, orig_w, 1))
+    nh = max(1, min(max_len, int(round(orig_h * ratio))))
+    nw = max(1, min(max_len, int(round(orig_w * ratio))))
+    resized = cv2.resize(table_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    norm = _imagenet_normalize_chw(rgb)
+    padded = np.zeros((1, 3, max_len, max_len), dtype=np.float32)
+    padded[0, :, :nh, :nw] = norm[0, :, :nh, :nw]
+    return padded, (orig_h, orig_w)
+
+
+# ---------------------------------------------------------------------------
+# Pure visual/coordinate script router & rule-based JSON parsing
+# ---------------------------------------------------------------------------
+
+
+def classify_crop_handwriting(
+    crop_bgr: Any,
+    *,
+    doc_handwritten_hint: bool = False,
+) -> tuple[bool, float]:
+    """Classify a single line crop as handwritten vs printed using pure image features.
+
+    Zero semantic / language model is used — only ink chromaticity, stroke-width
+    coefficient of variation, and connected-component baseline/height irregularity.
+    """
+    if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0:
+        return False, 0.0
+    try:
+        import cv2
+        import numpy as np
+
+        h, w = crop_bgr.shape[:2]
+        if h < 10 or w < 12:
+            return bool(doc_handwritten_hint), (0.55 if doc_handwritten_hint else 0.0)
+
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
+        bg_level = float(np.percentile(gray, 85))
+        thresh = max(40.0, min(215.0, bg_level - 28.0))
+        ink_mask = (gray < thresh).astype(np.uint8)
+        ink_pixels = int(np.sum(ink_mask))
+        if ink_pixels < 18:
+            return bool(doc_handwritten_hint), (0.55 if doc_handwritten_hint else 0.0)
+
+        score = 0.0
+
+        # 1. Blue/ballpoint ink chromaticity (strong fill-in handwriting cue on scanned forms).
+        if crop_bgr.ndim == 3 and crop_bgr.shape[2] >= 3:
+            b = crop_bgr[:, :, 0].astype(np.int16)
+            g = crop_bgr[:, :, 1].astype(np.int16)
+            r = crop_bgr[:, :, 2].astype(np.int16)
+            blue_mask = (b >= 75) & ((b - r) >= 25) & ((b - g) >= 10)
+            blue_ratio = float(np.sum(blue_mask)) / float(max(1, ink_pixels))
+            if blue_ratio >= 0.25:
+                score += 0.65
+            elif blue_ratio >= 0.12:
+                score += 0.40
+
+        # 2. Stroke-width coefficient of variation via distance transform.
+        dist = cv2.distanceTransform(ink_mask, cv2.DIST_L2, 3)
+        stroke_vals = dist[ink_mask > 0]
+        if stroke_vals.size >= 20:
+            mean_sw = float(np.mean(stroke_vals))
+            if mean_sw > 0.5:
+                cv_sw = float(np.std(stroke_vals)) / mean_sw
+                if cv_sw >= 0.52:
+                    score += 0.30
+                elif cv_sw >= 0.42:
+                    score += 0.15
+
+        # 3. Connected-component height & vertical baseline jitter.
+        n_labels, _, stats, centroids = cv2.connectedComponentsWithStats(ink_mask, connectivity=8)
+        comp_heights: list[float] = []
+        comp_cys: list[float] = []
+        for idx in range(1, n_labels):
+            area = int(stats[idx, cv2.CC_STAT_AREA])
+            ch = int(stats[idx, cv2.CC_STAT_HEIGHT])
+            if area >= 10 and ch >= 4:
+                comp_heights.append(float(ch))
+                comp_cys.append(float(centroids[idx, 1]))
+        if len(comp_heights) >= 4:
+            ch_arr = np.asarray(comp_heights, dtype=np.float32)
+            cy_arr = np.asarray(comp_cys, dtype=np.float32)
+            h_cv = float(np.std(ch_arr)) / max(1.0, float(np.mean(ch_arr)))
+            cy_jit = float(np.std(cy_arr)) / float(max(1, h))
+            if h_cv >= 0.48:
+                score += 0.20
+            if cy_jit >= 0.13:
+                score += 0.18
+
+        # 4. Document-level context prior (never overrides clean black printed lines by itself).
+        if doc_handwritten_hint:
+            score += 0.20
+
+        score = min(1.0, score)
+        return score >= 0.50, score
+    except Exception:  # noqa: BLE001
+        return bool(doc_handwritten_hint), (0.55 if doc_handwritten_hint else 0.0)
+
+
+def extract_key_values_from_rows(rows: list[str]) -> dict[str, str]:
+    """Extract clean ``Key: Value`` pairs using deterministic regex/rules."""
+    kvs: dict[str, str] = {}
+    for row in rows:
+        for seg in re.split(r"\s*\|\s*", row):
+            m = re.match(r"^\s*([^:]{2,48}?)\s*:\s*(.+?)\s*$", seg)
+            if not m:
+                continue
+            key = " ".join(m.group(1).split())
+            val = " ".join(m.group(2).split())
+            if not key or not val:
+                continue
+            # Skip timestamps like "12:30" or bare numeric keys.
+            if key.replace(".", "").replace(",", "").isdigit():
+                continue
+            if re.match(r"^\d{1,2}$", key) and re.match(r"^\d{2}", val):
+                continue
+            if key not in kvs:
+                kvs[key] = val
+    return kvs
+
+
+def _parse_doc_layout_outputs(
+    outputs: list[Any],
+    orig_size: tuple[int, int],
+    labels: list[str],
+    *,
+    score_thresh: float = 0.45,
+) -> list[LayoutBlock]:
+    """Parse PaddleX PP-DocLayout-S ONNX detections into ``LayoutBlock`` items."""
+    import numpy as np
+
+    if not outputs:
+        return []
+    orig_w, orig_h = orig_size
+    det = np.asarray(outputs[0], dtype=np.float32)
+    if det.ndim == 3:
+        det = det[0]
+    if det.ndim != 2 or det.shape[1] < 6:
+        return []
+
+    blocks: list[LayoutBlock] = []
+    for row in det:
+        cls_id = int(round(float(row[0])))
+        score = float(row[1])
+        if score < score_thresh:
+            continue
+        x0 = max(0, min(orig_w, int(round(float(row[2])))))
+        y0 = max(0, min(orig_h, int(round(float(row[3])))))
+        x1 = max(0, min(orig_w, int(round(float(row[4])))))
+        y1 = max(0, min(orig_h, int(round(float(row[5])))))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        label = labels[cls_id] if 0 <= cls_id < len(labels) else f"class_{cls_id}"
+        blocks.append(LayoutBlock(label=label, score=score, bbox=(x0, y0, x1, y1)))
+    blocks.sort(key=lambda b: (b.bbox[1], b.bbox[0]))
+    return blocks
+
+
+def _build_table_from_cells(
+    structure_tokens: list[str],
+    cell_bboxes: list[tuple[int, int, int, int]],
+    table_bbox: tuple[int, int, int, int],
+    ocr_lines: list[OCRLine],
+) -> TableRegion:
+    """Assemble HTML + 2D row matrix by mapping OCR lines into SLANet_plus cell boxes."""
+    cell_texts: list[str] = []
+    for cb in cell_bboxes:
+        cx0, cy0, cx1, cy1 = cb
+        matched = [
+            ln
+            for ln in ocr_lines
+            if (cx0 - 4 <= ln.center[0] <= cx1 + 4) and (cy0 - 4 <= ln.center[1] <= cy1 + 4)
+        ]
+        matched.sort(key=lambda ln: (ln.center[1], ln.bbox[0]))
+        cell_texts.append(" ".join(ln.text for ln in matched if ln.text.strip()).strip())
+
+    html_parts: list[str] = ["<table>"]
+    rows: list[list[str]] = []
+    current_row: list[str] | None = None
+    cell_idx = 0
+    for tok in structure_tokens:
+        if tok == "<tr>":
+            current_row = []
+            html_parts.append("<tr>")
+        elif tok == "</tr>":
+            if current_row is not None:
+                rows.append(current_row)
+                current_row = None
+            html_parts.append("</tr>")
+        elif tok in ("<td></td>", "<td>"):
+            txt = cell_texts[cell_idx] if cell_idx < len(cell_texts) else ""
+            cell_idx += 1
+            if current_row is not None:
+                current_row.append(txt)
+            html_parts.append(f"<td>{html_lib.escape(txt)}</td>")
+        elif tok == "</td>":
+            txt = cell_texts[cell_idx] if cell_idx < len(cell_texts) else ""
+            cell_idx += 1
+            if current_row is not None:
+                current_row.append(txt)
+            html_parts.append(f"{html_lib.escape(txt)}</td>")
+        else:
+            html_parts.append(tok)
+    if current_row:
+        rows.append(current_row)
+    html_parts.append("</table>")
+    return TableRegion(bbox=table_bbox, html="".join(html_parts), rows=rows)
+
+
+def _parse_slanet_outputs(
+    outputs: list[Any],
+    dict_tokens: list[str],
+    table_bbox: tuple[int, int, int, int],
+    ocr_lines: list[OCRLine],
+    *,
+    pad_size: int = 488,
+) -> TableRegion | None:
+    """Parse SLANet_plus ONNX outputs ``(loc_preds, structure_probs)`` into ``TableRegion``."""
+    import numpy as np
+
+    if len(outputs) < 2:
+        return None
+    # PaddleX exports either (bbox_preds, structure_probs) or (structure_probs, bbox_preds).
+    a0 = np.asarray(outputs[0], dtype=np.float32)
+    a1 = np.asarray(outputs[1], dtype=np.float32)
+    if a0.ndim == 3 and a0.shape[-1] in (4, 8):
+        loc_preds, struct_probs = a0[0], a1[0]
+    elif a1.ndim == 3 and a1.shape[-1] in (4, 8):
+        struct_probs, loc_preds = a0[0], a1[0]
+    else:
+        return None
+
+    vocab = ["sos"] + list(dict_tokens) + ["eos"]
+    eos_id = len(vocab) - 1
+    tx0, ty0, tx1, ty1 = table_bbox
+    tw = max(1, tx1 - tx0)
+    th = max(1, ty1 - ty0)
+    scale = float(max(tw, th)) / float(pad_size)
+
+    tokens: list[str] = []
+    cell_bboxes: list[tuple[int, int, int, int]] = []
+    for step_idx in range(struct_probs.shape[0]):
+        tid = int(np.argmax(struct_probs[step_idx]))
+        if tid == eos_id:
+            break
+        if tid <= 0 or tid >= len(vocab):
+            continue
+        tok = vocab[tid]
+        tokens.append(tok)
+        if tok in ("<td></td>", "<td>", "</td>") and step_idx < loc_preds.shape[0]:
+            coords = loc_preds[step_idx]
+            if coords.size >= 8:
+                xs = coords[0::2][:4] * float(pad_size) * scale + tx0
+                ys = coords[1::2][:4] * float(pad_size) * scale + ty0
+                cell_bboxes.append(
+                    (int(round(float(xs.min()))), int(round(float(ys.min()))),
+                     int(round(float(xs.max()))), int(round(float(ys.max()))))
+                )
+            else:
+                x0 = int(round(float(coords[0]) * float(pad_size) * scale + tx0))
+                y0 = int(round(float(coords[1]) * float(pad_size) * scale + ty0))
+                x1 = int(round(float(coords[2]) * float(pad_size) * scale + tx0))
+                y1 = int(round(float(coords[3]) * float(pad_size) * scale + ty0))
+                cell_bboxes.append((x0, y0, x1, y1))
+
+    if not tokens:
+        return None
+    return _build_table_from_cells(tokens, cell_bboxes, table_bbox, ocr_lines)
+
+
+# ---------------------------------------------------------------------------
+# Geometry, line grouping & visual detectors
+# ---------------------------------------------------------------------------
 
 
 def get_rotate_crop_image(
@@ -346,13 +1081,14 @@ def split_wide_crop(
     *,
     max_scaled_w: int = 512,
     split_thresh_w: int = 640,
+    target_h: int = 32,
 ) -> list[Any]:
-    """Split ultra-wide line crops at quiet whitespace gaps so width stays within VietOCR limits."""
+    """Split ultra-wide line crops at quiet whitespace gaps so width stays within recognizer limits."""
     import cv2
     import numpy as np
 
     h, w = crop_bgr.shape[:2]
-    scaled_w = 32.0 * w / max(1, h)
+    scaled_w = float(target_h) * w / max(1, h)
     if scaled_w <= split_thresh_w:
         return [crop_bgr]
 
@@ -380,26 +1116,8 @@ def split_wide_crop(
     return parts or [crop_bgr]
 
 
-def preprocess_vietocr_crop(crop_bgr: Any, *, max_width: int = 512) -> Any:
-    """Convert a BGR line crop to float32 NCHW [1, 3, 32, W] in [0, 1] for VietOCR ONNX."""
-    import cv2
-    import numpy as np
-
-    rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    h, w = rgb.shape[:2]
-    new_w = max(32, min(max_width, int(round(32 * w / max(1, h)))))
-    interp = cv2.INTER_AREA if h > 32 else cv2.INTER_CUBIC
-    resized = cv2.resize(rgb, (new_w, 32), interpolation=interp)
-    return (resized.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
-
-
 def detect_checkbox_marks(img_bgr: Any) -> list[CheckboxMark]:
-    """Detect drawn square checkbox icons and classify each as ☑ (checked) or ☒ (crossed).
-
-    Uses binary outer contours with strict 4-side frame darkness, light outer halo,
-    and interior symmetry/corner ink classification so single-checkbox tables are
-    captured reliably while inline font glyphs and prose text produce zero false positives.
-    """
+    """Detect drawn square checkbox icons and classify each as ☑ (checked) or ☒ (crossed)."""
     if img_bgr is None:
         return []
     try:
@@ -418,7 +1136,7 @@ def detect_checkbox_marks(img_bgr: Any) -> list[CheckboxMark]:
 
         cands: list[tuple[int, int, int, int, str]] = []
         for idx, cnt in enumerate(contours):
-            if hier[0][idx][3] != -1:  # outer contours only
+            if hier[0][idx][3] != -1:
                 continue
             x, y, w, h = cv2.boundingRect(cnt)
             if not (15 <= w <= 44 and 15 <= h <= 44):
@@ -442,7 +1160,6 @@ def detect_checkbox_marks(img_bgr: Any) -> list[CheckboxMark]:
             if min(side_scores) < 0.85:
                 continue
 
-            # Surrounding 3px halo must be mostly light (excludes solid blocks / letters in words)
             pad_out = 3
             y0o, y1o = max(0, y - pad_out), min(h_img, y + h + pad_out)
             x0o, x1o = max(0, x - pad_out), min(w_img, x + w + pad_out)
@@ -492,11 +1209,7 @@ def detect_checkbox_marks(img_bgr: Any) -> list[CheckboxMark]:
 
 
 def detect_red_stamp_hint(img_bgr: Any) -> bool:
-    """Return True when image contains saturated crimson/red ink (stamps/seals).
-
-    Requires G and B to stay close (|G - B| <= 45) so warm orange/sepia subpixel
-    anti-aliasing fringes on printed PDF text never trigger false positives.
-    """
+    """Return True when image contains saturated crimson/red ink (stamps/seals)."""
     if img_bgr is None or getattr(img_bgr, "ndim", 0) != 3 or img_bgr.shape[2] < 3:
         return False
     try:
@@ -587,8 +1300,6 @@ def detect_checkbox_hint(
     if not any(phrase in text_norm for phrase in _CHECKBOX_PHRASES):
         return False
 
-    # Avoid false positives on prose policies or boilerplate instruction pages that merely
-    # reference "dấu tích" / "dấu chéo" while containing zero visual checkbox icons.
     if img_bgr is not None:
         if len(text_norm) >= 350:
             return False
@@ -598,33 +1309,80 @@ def detect_checkbox_hint(
 
 
 def detect_handwritten_hint(img_bgr: Any, source_label: str, full_text: str) -> bool:
-    """Return True when document likely contains cursive handwriting needing VLM check.
-
-    Uses explicit Vietnamese handwriting/receipt keywords rather than raw blue-pixel ratios,
-    since subpixel anti-aliased printed PDFs carry blue fringes on neutral black text.
-    """
+    """Return True when document likely contains cursive handwriting."""
     del img_bgr
     combined = _normalize_match_text(f"{source_label} {full_text}")
     return any(kw in combined for kw in _HANDWRITTEN_KEYWORDS)
 
 
-class LocalOCREngine:
-    """Thread-safe offline ONNX Runtime OCR engine (PP-OCRv5_mobile_det + KV-cached vietocr_w8)."""
+# ---------------------------------------------------------------------------
+# Pipeline 1 — Hybrid Local OCR Engine
+# ---------------------------------------------------------------------------
 
-    def __init__(self, models_dir: Path, *, num_threads: int | None = None) -> None:
+
+class LocalOCREngine:
+    """Thread-safe offline CPU Hybrid OCR engine (Option 1).
+
+    Combines ``PP-OCRv5_mobile_det`` with:
+    - **VietOCR ``vgg_transformer`` INT8 KV-cached** (primary) for printed Vietnamese lines
+    - ``HTR-ConvText`` (TCM-stripped ONNX or ``hands-vnondb.pth`` CTC) for handwritten lines
+    - Optional ``latin_PP-OCRv5_mobile_rec`` (ONNX CTC) fallback when VietOCR is not staged
+    - Optional ``PP-LCNet_x1_0_doc_ori``, ``PP-LCNet_x0_25_textline_ori``,
+      ``PP-DocLayout-S``, and ``SLANet_plus`` when staged in ``models_dir``.
+    """
+
+    def __init__(
+        self,
+        models_dir: Path | None = None,
+        *,
+        num_threads: int | None = None,
+        rec_mode: str | None = None,
+        _skip_load: bool = False,
+    ) -> None:
+        self.models_dir = Path(models_dir) if models_dir is not None else Path(".")
+        self.num_threads = num_threads if num_threads is not None else _resolve_num_threads()
+        self.rec_mode = (rec_mode or _resolve_rec_mode()).strip().lower()
+        if self.rec_mode not in ("hybrid", "printed", "handwritten"):
+            self.rec_mode = "hybrid"
+
+        self._det: Any = None
+        self._vietocr_enc: Any = None
+        self._vietocr_dec_init: Any = None
+        self._vietocr_dec_step: Any = None
+        self._vietocr_enc_input_name: str = ""
+        self._vietocr_vocab: list[str] = []
+
+        self._latin_rec: Any = None
+        self._latin_input_name: str = ""
+        self._latin_vocab: list[str] = []
+
+        self._htr_onnx: Any = None
+        self._htr_onnx_input_name: str = ""
+        self._htr_onnx_label: str = ""
+        self._htr_torch: Any = None
+        self._htr_alphabet: str = VNOND_ALPHABET
+
+        self._doc_ori: Any = None
+        self._doc_ori_input_name: str = ""
+        self._textline_ori: Any = None
+        self._textline_ori_input_name: str = ""
+        self._doc_layout: Any = None
+        self._doc_layout_labels: list[str] = list(DEFAULT_DOC_LAYOUT_LABELS)
+        self._slanet: Any = None
+        self._slanet_input_name: str = ""
+        self._slanet_dict: list[str] = list(DEFAULT_SLANET_DICT)
+
+        if not _skip_load:
+            self._load_models()
+
+    def _load_models(self) -> None:
         import onnxruntime as ort
         from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
 
-        self.models_dir = Path(models_dir)
-        self.num_threads = num_threads if num_threads is not None else _resolve_num_threads()
-        self._lock = threading.Lock()
+        # Silence harmless Paddle2ONNX CleanUnusedInitializersAndNodeArgs warnings (level 2).
+        ort.set_default_logger_severity(3)
 
-        det_path = self.models_dir / "ppocrv5_mobile_det.onnx"
-        enc_path = self.models_dir / "encoder_w8.onnx"
-        init_path = self.models_dir / "decoder_init_w8.onnx"
-        step_path = self.models_dir / "decoder_step_w8.onnx"
-        vocab_path = self.models_dir / "vocab.txt"
-
+        det_path = self.models_dir / DET_MODEL_FILE
         det_cfg = {
             "model_path": str(det_path),
             "use_cuda": False,
@@ -643,33 +1401,241 @@ class LocalOCREngine:
         self._det = TextDetector(det_cfg)
 
         so = ort.SessionOptions()
+        so.log_severity_level = 3
         so.intra_op_num_threads = self.num_threads
         so.inter_op_num_threads = 1
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
-        self._enc = ort.InferenceSession(str(enc_path), so, providers=["CPUExecutionProvider"])
-        self._dec_init = ort.InferenceSession(str(init_path), so, providers=["CPUExecutionProvider"])
-        self._dec_step = ort.InferenceSession(str(step_path), so, providers=["CPUExecutionProvider"])
-        self._enc_input_name = self._enc.get_inputs()[0].name
-        self._vocab = vocab_path.read_text(encoding="utf-8").splitlines()
+        # Printed Vietnamese recognizer (primary): VietOCR vgg_transformer INT8 KV-cached
+        if _has_vietocr_recognizer(self.models_dir):
+            self._vietocr_enc = ort.InferenceSession(
+                str(self.models_dir / VIETOCR_ENC_FILE),
+                so,
+                providers=["CPUExecutionProvider"],
+            )
+            self._vietocr_dec_init = ort.InferenceSession(
+                str(self.models_dir / VIETOCR_DEC_INIT_FILE),
+                so,
+                providers=["CPUExecutionProvider"],
+            )
+            self._vietocr_dec_step = ort.InferenceSession(
+                str(self.models_dir / VIETOCR_DEC_STEP_FILE),
+                so,
+                providers=["CPUExecutionProvider"],
+            )
+            self._vietocr_enc_input_name = self._vietocr_enc.get_inputs()[0].name
+            self._vietocr_vocab = (self.models_dir / VIETOCR_VOCAB_FILE).read_text(
+                encoding="utf-8"
+            ).splitlines()
 
-    def _decode_crop(self, crop_bgr: Any, max_steps: int = 128) -> str:
+        # Optional printed fallback: PaddlePaddle/latin_PP-OCRv5_mobile_rec (ONNX)
+        if _has_latin_recognizer(self.models_dir):
+            self._latin_rec = ort.InferenceSession(
+                str(self.models_dir / LATIN_REC_MODEL_FILE),
+                so,
+                providers=["CPUExecutionProvider"],
+            )
+            self._latin_input_name = self._latin_rec.get_inputs()[0].name
+            self._latin_vocab = load_paddle_character_dict(
+                self.models_dir,
+                LATIN_REC_DICT_FILE,
+                LATIN_REC_YML_FILE,
+                use_space_char=True,
+            )
+
+        # Handwritten Vietnamese recognizer: HTR-ConvText (prefer INT8 ONNX -> FP32 ONNX -> .pth)
+        htr_vocab_path = self.models_dir / HTR_VOCAB_FILE
+        if htr_vocab_path.is_file():
+            chars = htr_vocab_path.read_text(encoding="utf-8").splitlines()
+            if chars:
+                self._htr_alphabet = "".join(chars)
+
+        htr_int8 = self.models_dir / HTR_ONNX_INT8_FILE
+        htr_fp32 = self.models_dir / HTR_ONNX_FILE
+        htr_pth = self.models_dir / HTR_PTH_FILE
+        if htr_int8.is_file():
+            self._htr_onnx = ort.InferenceSession(str(htr_int8), so, providers=["CPUExecutionProvider"])
+            self._htr_onnx_input_name = self._htr_onnx.get_inputs()[0].name
+            self._htr_onnx_label = "HTR-ConvText-ONNX(INT8)"
+        elif htr_fp32.is_file():
+            self._htr_onnx = ort.InferenceSession(str(htr_fp32), so, providers=["CPUExecutionProvider"])
+            self._htr_onnx_input_name = self._htr_onnx.get_inputs()[0].name
+            self._htr_onnx_label = "HTR-ConvText-ONNX"
+        elif htr_pth.is_file():
+            if is_torch_available():
+                self._htr_torch = load_htr_convtext_checkpoint(
+                    htr_pth,
+                    nb_cls=1 + len(self._htr_alphabet),
+                    num_threads=self.num_threads,
+                )
+            else:
+                logger.warning(
+                    "Found %s but PyTorch is not installed; handwritten HTR-ConvText disabled "
+                    "(export to %s or install torch).",
+                    htr_pth,
+                    HTR_ONNX_INT8_FILE,
+                )
+
+        # Optional orientation, layout, and table models.
+        if _env_flag("VNPT_OCR_ENABLE_ORI", True):
+            doc_ori_p = self.models_dir / DOC_ORI_MODEL_FILE
+            if doc_ori_p.is_file():
+                self._doc_ori = ort.InferenceSession(str(doc_ori_p), so, providers=["CPUExecutionProvider"])
+                self._doc_ori_input_name = self._doc_ori.get_inputs()[0].name
+            line_ori_p = self.models_dir / TEXTLINE_ORI_MODEL_FILE
+            if line_ori_p.is_file():
+                self._textline_ori = ort.InferenceSession(str(line_ori_p), so, providers=["CPUExecutionProvider"])
+                self._textline_ori_input_name = self._textline_ori.get_inputs()[0].name
+
+        if _env_flag("VNPT_OCR_ENABLE_LAYOUT", True):
+            layout_p = self.models_dir / DOC_LAYOUT_MODEL_FILE
+            if layout_p.is_file():
+                self._doc_layout = ort.InferenceSession(str(layout_p), so, providers=["CPUExecutionProvider"])
+                self._doc_layout_labels = _load_list_or_yml(
+                    self.models_dir,
+                    DOC_LAYOUT_LABELS_FILE,
+                    DOC_LAYOUT_YML_FILE,
+                    "label_list",
+                    DEFAULT_DOC_LAYOUT_LABELS,
+                )
+
+        if _env_flag("VNPT_OCR_ENABLE_TABLE", True):
+            slanet_p = self.models_dir / SLANET_MODEL_FILE
+            if slanet_p.is_file():
+                self._slanet = ort.InferenceSession(str(slanet_p), so, providers=["CPUExecutionProvider"])
+                self._slanet_input_name = self._slanet.get_inputs()[0].name
+                self._slanet_dict = _load_list_or_yml(
+                    self.models_dir,
+                    SLANET_DICT_FILE,
+                    SLANET_YML_FILE,
+                    "character_dict",
+                    DEFAULT_SLANET_DICT,
+                )
+
+        if not self.has_printed_model and not self.has_htr_model:
+            raise RuntimeError(
+                f"No usable recognizer loaded from {self.models_dir} "
+                f"(need {VIETOCR_ENC_FILE}+{VIETOCR_DEC_INIT_FILE}+{VIETOCR_DEC_STEP_FILE}+{VIETOCR_VOCAB_FILE}, "
+                f"{HTR_ONNX_INT8_FILE}/{HTR_ONNX_FILE}/{HTR_PTH_FILE}, or {LATIN_REC_MODEL_FILE})."
+            )
+
+    @property
+    def has_vietocr_model(self) -> bool:
+        return (
+            self._vietocr_enc is not None
+            and self._vietocr_dec_init is not None
+            and self._vietocr_dec_step is not None
+            and bool(self._vietocr_vocab)
+        )
+
+    @property
+    def has_printed_model(self) -> bool:
+        return self.has_vietocr_model or self._latin_rec is not None
+
+    @property
+    def has_htr_model(self) -> bool:
+        return self._htr_onnx is not None or self._htr_torch is not None
+
+    @property
+    def pipeline_summary(self) -> str:
+        parts = ["PP-OCRv5_det"]
+        if self.has_vietocr_model:
+            parts.append("VietOCR-INT8")
+        if self._latin_rec is not None:
+            parts.append("latin_PP-OCRv5")
+        if self._htr_onnx is not None:
+            parts.append(self._htr_onnx_label or "HTR-ConvText-ONNX")
+        elif self._htr_torch is not None:
+            parts.append("HTR-ConvText-CTC(pth)")
+        summary = " + ".join(parts) + f" ({self.rec_mode})"
+        opts: list[str] = []
+        if self._doc_ori is not None:
+            opts.append("doc_ori")
+        if self._textline_ori is not None:
+            opts.append("line_ori")
+        if self._doc_layout is not None:
+            opts.append("PP-DocLayout-S")
+        if self._slanet is not None:
+            opts.append("SLANet_plus")
+        if opts:
+            summary += f" [{', '.join(opts)}]"
+        return summary
+
+    def _run_doc_orientation(self, img_bgr: Any) -> tuple[Any, int]:
+        if self._doc_ori is None:
+            return img_bgr, 0
+        try:
+            import numpy as np
+
+            x = preprocess_doc_ori(img_bgr)
+            logits = self._doc_ori.run(None, {self._doc_ori_input_name: x})[0]
+            probs = _softmax_2d(np.asarray(logits, dtype=np.float32).reshape(1, -1))[0]
+            cls_idx = int(np.argmax(probs))
+            conf = float(probs[cls_idx])
+            if 0 <= cls_idx < len(DOC_ORI_LABELS) and conf >= 0.85:
+                angle = DOC_ORI_LABELS[cls_idx]
+                if angle != 0:
+                    return rotate_image_clockwise(img_bgr, angle), angle
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("doc_ori skipped: %s", exc)
+        return img_bgr, 0
+
+    def _run_textline_orientation(self, crop_bgr: Any) -> Any:
+        if self._textline_ori is None:
+            return crop_bgr
+        try:
+            import numpy as np
+
+            x = preprocess_textline_ori(crop_bgr)
+            logits = self._textline_ori.run(None, {self._textline_ori_input_name: x})[0]
+            probs = _softmax_2d(np.asarray(logits, dtype=np.float32).reshape(1, -1))[0]
+            cls_idx = int(np.argmax(probs))
+            conf = float(probs[cls_idx])
+            if cls_idx == 1 and conf >= 0.85:
+                return rotate_image_clockwise(crop_bgr, 180)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("textline_ori skipped: %s", exc)
+        return crop_bgr
+
+    def _run_doc_layout(self, img_bgr: Any) -> list[LayoutBlock]:
+        if self._doc_layout is None:
+            return []
+        try:
+            tensor, scale_factor = preprocess_doc_layout(img_bgr)
+            input_names = [inp.name for inp in self._doc_layout.get_inputs()]
+            feed: dict[str, Any] = {}
+            for name in input_names:
+                if "scale" in name.lower():
+                    feed[name] = scale_factor
+                else:
+                    feed[name] = tensor
+            outputs = self._doc_layout.run(None, feed)
+            h, w = img_bgr.shape[:2]
+            return _parse_doc_layout_outputs(outputs, (w, h), self._doc_layout_labels)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("doc_layout skipped: %s", exc)
+            return []
+
+    def _decode_vietocr_crop(self, crop_bgr: Any, max_steps: int = 128) -> tuple[str, float]:
         import numpy as np
 
-        parts = split_wide_crop(crop_bgr, max_scaled_w=512, split_thresh_w=640)
+        parts = split_wide_crop(crop_bgr, max_scaled_w=512, split_thresh_w=640, target_h=32)
         out_parts: list[str] = []
+        all_scores: list[float] = []
+        vocab = self._vietocr_vocab
+        vocab_len = len(vocab)
         for part in parts:
             if part.shape[0] < 2 or part.shape[1] < 2:
                 continue
             x = preprocess_vietocr_crop(part, max_width=512)
-            mem = self._enc.run(None, {self._enc_input_name: x})[0]
-            cross_k, cross_v = self._dec_init.run(None, {"memory": mem})
+            mem = self._vietocr_enc.run(None, {self._vietocr_enc_input_name: x})[0]
+            cross_k, cross_v = self._vietocr_dec_init.run(None, {"memory": mem})
             past_k = np.zeros((6, 8, 0, 32), dtype=np.float32)
             past_v = np.zeros((6, 8, 0, 32), dtype=np.float32)
             tok = 1  # <sos>
             ids: list[int] = []
             for pos in range(max_steps):
-                logits, past_k, past_v = self._dec_step.run(
+                logits, past_k, past_v = self._vietocr_dec_step.run(
                     None,
                     {
                         "token": np.array([tok], dtype=np.int64),
@@ -680,15 +1646,135 @@ class LocalOCREngine:
                         "cross_v": cross_v,
                     },
                 )
-                tok = int(logits.argmax())
+                flat = np.asarray(logits, dtype=np.float32).reshape(-1)
+                tok = int(np.argmax(flat))
                 if tok == 2:  # <eos>
                     break
-                if 4 <= tok < len(self._vocab):
+                if 4 <= tok < vocab_len:
                     ids.append(tok)
-            text = "".join(self._vocab[i] for i in ids).strip()
+                    probs = _softmax_2d(flat.reshape(1, -1))[0]
+                    all_scores.append(float(probs[tok]))
+            text = "".join(vocab[i] for i in ids).strip()
             if text:
                 out_parts.append(text)
-        return " ".join(out_parts)
+        if not out_parts:
+            return "", 0.0
+        conf = (sum(all_scores) / len(all_scores)) if all_scores else 0.0
+        return " ".join(out_parts), conf
+
+    def _decode_latin_crop(self, crop_bgr: Any) -> tuple[str, float]:
+        parts = split_wide_crop(crop_bgr, max_scaled_w=1600, split_thresh_w=2400, target_h=48)
+        texts: list[str] = []
+        confs: list[float] = []
+        for part in parts:
+            if part.shape[0] < 2 or part.shape[1] < 2:
+                continue
+            x = preprocess_latin_rec_crop(part, img_h=48, max_w=3200)
+            out = self._latin_rec.run(None, {self._latin_input_name: x})[0]
+            t, c = decode_ctc_greedy(out, self._latin_vocab)
+            if t:
+                texts.append(t)
+                confs.append(c)
+        if not texts:
+            return "", 0.0
+        return " ".join(texts), sum(confs) / len(confs)
+
+    def _decode_htr_crop(self, crop_bgr: Any) -> tuple[str, float]:
+        parts = split_wide_crop(
+            crop_bgr,
+            max_scaled_w=HTR_IMG_WIDTH,
+            split_thresh_w=560,
+            target_h=HTR_IMG_HEIGHT,
+        )
+        texts: list[str] = []
+        confs: list[float] = []
+        for part in parts:
+            if part.shape[0] < 2 or part.shape[1] < 2:
+                continue
+            x = preprocess_htr_convtext_crop(part, max_w=HTR_IMG_WIDTH, max_h=HTR_IMG_HEIGHT)
+            if self._htr_onnx is not None:
+                logits = self._htr_onnx.run(None, {self._htr_onnx_input_name: x})[0]
+            else:
+                import torch
+
+                with torch.no_grad():
+                    logits = self._htr_torch(torch.from_numpy(x)).cpu().numpy()
+            t, c = decode_htr_convtext_ctc(logits, self._htr_alphabet)
+            if t:
+                texts.append(t)
+                confs.append(c)
+        if not texts:
+            return "", 0.0
+        return " ".join(texts), sum(confs) / len(confs)
+
+    def _recognize_printed(self, crop_bgr: Any) -> tuple[str, float, str]:
+        if self.has_vietocr_model:
+            txt, conf = self._decode_vietocr_crop(crop_bgr)
+            return txt, conf, "vietocr_int8"
+        if self._latin_rec is not None:
+            txt, conf = self._decode_latin_crop(crop_bgr)
+            return txt, conf, "latin_ppocrv5"
+        txt, conf = self._decode_htr_crop(crop_bgr)
+        return txt, conf, "htr_convtext"
+
+    def _recognize_handwritten(self, crop_bgr: Any) -> tuple[str, float, str]:
+        if self.has_htr_model:
+            txt, conf = self._decode_htr_crop(crop_bgr)
+            return txt, conf, "htr_convtext"
+        if self.has_vietocr_model:
+            txt, conf = self._decode_vietocr_crop(crop_bgr)
+            return txt, conf, "vietocr_int8"
+        txt, conf = self._decode_latin_crop(crop_bgr)
+        return txt, conf, "latin_ppocrv5"
+
+    def _recognize_crop(
+        self,
+        crop_bgr: Any,
+        *,
+        doc_handwritten_hint: bool = False,
+    ) -> tuple[str, float, str]:
+        """Route one line crop between VietOCR INT8 (printed), HTR-ConvText (handwritten), and latin fallback."""
+        if self.rec_mode == "handwritten":
+            return self._recognize_handwritten(crop_bgr)
+        if self.rec_mode == "printed":
+            return self._recognize_printed(crop_bgr)
+
+        # hybrid mode: pure visual routing when both handwritten and printed models are loaded
+        if self.has_htr_model and self.has_printed_model:
+            is_hw, _ = classify_crop_handwriting(
+                crop_bgr,
+                doc_handwritten_hint=doc_handwritten_hint,
+            )
+            return self._recognize_handwritten(crop_bgr) if is_hw else self._recognize_printed(crop_bgr)
+        if self.has_htr_model:
+            return self._recognize_handwritten(crop_bgr)
+        return self._recognize_printed(crop_bgr)
+
+    def _run_tables(
+        self,
+        img_bgr: Any,
+        layout_blocks: list[LayoutBlock],
+        ocr_lines: list[OCRLine],
+    ) -> list[TableRegion]:
+        if self._slanet is None or not layout_blocks:
+            return []
+        tables: list[TableRegion] = []
+        for blk in layout_blocks:
+            if blk.label != "table":
+                continue
+            x0, y0, x1, y1 = blk.bbox
+            crop = img_bgr[y0:y1, x0:x1]
+            if crop.size == 0:
+                continue
+            try:
+                tensor, _ = preprocess_slanet(crop)
+                outputs = self._slanet.run(None, {self._slanet_input_name: tensor})
+                region = _parse_slanet_outputs(outputs, self._slanet_dict, blk.bbox, ocr_lines)
+                if region is not None:
+                    tables.append(region)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("SLANet_plus table parse skipped: %s", exc)
+        return tables
 
     def ocr_bgr(
         self,
@@ -697,12 +1783,16 @@ class LocalOCREngine:
         source_label: str = "",
         max_boxes: int | None = None,
     ) -> OCRResult:
-        """Run detection + recognition on an OpenCV BGR image (thread-safe, lock-free)."""
+        """Run full Pipeline 1 Hybrid OCR on an OpenCV BGR image (thread-safe)."""
         import numpy as np
 
+        img_bgr, orientation_deg = self._run_doc_orientation(img_bgr)
         h, w = img_bgr.shape[:2]
+
         cb_marks = detect_checkbox_marks(img_bgr)
         used_cb: set[int] = set()
+        layout_blocks = self._run_doc_layout(img_bgr)
+        source_hw_hint = detect_handwritten_hint(img_bgr, source_label, "")
 
         t_det0 = time.perf_counter()
         dt_boxes, _ = self._det(img_bgr)
@@ -710,6 +1800,9 @@ class LocalOCREngine:
 
         grouped_rows = sort_and_group_boxes(dt_boxes)
         lines: list[OCRLine] = []
+        used_recs: set[str] = set()
+        hw_lines = 0
+        pr_lines = 0
 
         t_rec0 = time.perf_counter()
         processed = 0
@@ -754,34 +1847,57 @@ class LocalOCREngine:
                             bbox=cb.bbox,
                             center=cb.center,
                             quad=[[float(px), float(py)] for px, py in quad.tolist()],
+                            confidence=1.0,
+                            recognizer="checkbox",
                         )
                     )
+                    used_recs.add("checkbox")
                     processed += 1
                     continue
 
                 crop = get_rotate_crop_image(img_bgr, quad)
-                txt = self._decode_crop(crop)
+                crop = self._run_textline_orientation(crop)
+                txt, conf, rec_name = self._recognize_crop(
+                    crop,
+                    doc_handwritten_hint=source_hw_hint,
+                )
                 processed += 1
                 if not txt:
                     continue
+                used_recs.add(rec_name)
+                if rec_name == "htr_convtext":
+                    hw_lines += 1
+                else:
+                    pr_lines += 1
                 lines.append(
                     OCRLine(
                         text=txt,
                         bbox=(x0, y0, x1, y1),
                         center=(cx, cy),
                         quad=[[float(px), float(py)] for px, py in quad.tolist()],
+                        confidence=conf,
+                        recognizer=rec_name,
                     )
                 )
             if stop:
                 break
         rec_s = time.perf_counter() - t_rec0
 
-        # Inject any visually detected checkboxes missed by the text detector
+        # Inject any visually detected checkboxes missed by the text detector.
         for cb_idx, cb in enumerate(cb_marks):
             if cb_idx not in used_cb:
-                lines.append(OCRLine(text=cb.symbol, bbox=cb.bbox, center=cb.center))
+                lines.append(
+                    OCRLine(
+                        text=cb.symbol,
+                        bbox=cb.bbox,
+                        center=cb.center,
+                        confidence=1.0,
+                        recognizer="checkbox",
+                    )
+                )
+                used_recs.add("checkbox")
 
-        # Group lines into horizontal rows sorted top-to-bottom, left-to-right
+        # Group lines into horizontal rows sorted top-to-bottom, left-to-right.
         lines_sorted = sorted(lines, key=lambda ln: (ln.center[1], ln.bbox[0]))
         grouped_lines: list[list[OCRLine]] = []
         for ln in lines_sorted:
@@ -806,10 +1922,13 @@ class LocalOCREngine:
             if parts:
                 row_texts.append(" | ".join(parts))
 
+        tables = self._run_tables(img_bgr, layout_blocks, ordered_lines)
         full_text = "\n".join(row_texts)
         has_cb = detect_checkbox_hint(img_bgr, full_text, precomputed_marks=cb_marks)
-        is_hw = detect_handwritten_hint(img_bgr, source_label, full_text)
-        has_red = detect_red_stamp_hint(img_bgr)
+        is_hw = detect_handwritten_hint(img_bgr, source_label, full_text) or (hw_lines > 0)
+        has_red = detect_red_stamp_hint(img_bgr) or any(
+            b.label == "seal" and b.score >= 0.45 for b in layout_blocks
+        )
         return OCRResult(
             lines=ordered_lines,
             rows=row_texts,
@@ -822,6 +1941,12 @@ class LocalOCREngine:
             image_size=(w, h),
             checkbox_count=len(cb_marks),
             has_red_stamp_hint=has_red,
+            orientation_deg=orientation_deg,
+            layout_blocks=layout_blocks,
+            tables=tables,
+            recognizers_used=sorted(used_recs),
+            handwritten_line_count=hw_lines,
+            printed_line_count=pr_lines,
         )
 
     def ocr_image(
@@ -831,7 +1956,7 @@ class LocalOCREngine:
         source_label: str = "",
         max_boxes: int | None = None,
     ) -> OCRResult:
-        """Load an image file (handling EXIF/alpha cleanly) and run offline OCR."""
+        """Load an image file (handling EXIF/alpha cleanly) and run Hybrid OCR."""
         import cv2
         import numpy as np
         from PIL import Image, ImageOps
@@ -849,6 +1974,10 @@ class LocalOCREngine:
         img_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         return self.ocr_bgr(img_bgr, source_label=source_label or str(image_path), max_boxes=max_boxes)
 
+
+# ---------------------------------------------------------------------------
+# Process-wide singleton & async / PDF helpers
+# ---------------------------------------------------------------------------
 
 _ENGINE_LOCK = threading.Lock()
 _ENGINE_INSTANCE: LocalOCREngine | None = None
@@ -874,19 +2003,20 @@ def get_ocr_engine() -> LocalOCREngine | None:
             return None
         models_dir = resolve_ocr_models_dir()
         if models_dir is None:
-            logger.info("Local OCR models not found; offline OCR disabled.")
+            logger.info("Hybrid OCR models not found; offline OCR disabled.")
             _ENGINE_INIT_FAILED = True
             return None
         try:
             _ENGINE_INSTANCE = LocalOCREngine(models_dir)
             logger.info(
-                "Initialized offline LocalOCREngine from %s (threads=%d)",
+                "Initialized offline Hybrid OCR from %s: %s (threads=%d)",
                 models_dir,
+                _ENGINE_INSTANCE.pipeline_summary,
                 _ENGINE_INSTANCE.num_threads,
             )
             return _ENGINE_INSTANCE
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed to initialize LocalOCREngine: %s: %s", type(exc).__name__, exc)
+            logger.warning("Failed to initialize Hybrid OCR engine: %s: %s", type(exc).__name__, exc)
             _ENGINE_INIT_FAILED = True
             return None
 
@@ -905,7 +2035,7 @@ async def ocr_image_async(
     source_label: str = "",
     max_boxes: int | None = None,
 ) -> OCRResult | None:
-    """Run offline CPU OCR on an image file without blocking the asyncio event loop."""
+    """Run offline Hybrid OCR on an image file without blocking the asyncio event loop."""
     engine = get_ocr_engine()
     if engine is None:
         return None
@@ -969,10 +2099,7 @@ def render_pdf_pages_bgr(
     max_pages: int | None = None,
     pages: list[int] | None = None,
 ) -> tuple[int, list[tuple[int, Any]]]:
-    """Render PDF pages directly to OpenCV BGR arrays in memory via pypdfium2.
-
-    Returns (total_pages, [(1_indexed_page_num, img_bgr), ...]).
-    """
+    """Render PDF pages directly to OpenCV BGR arrays in memory via pypdfium2."""
     import cv2
     import numpy as np
     import pypdfium2 as pdfium
@@ -1016,7 +2143,7 @@ def ocr_pdf_local(
     max_workers: int | None = None,
     engine: LocalOCREngine | None = None,
 ) -> tuple[int, list[tuple[int, OCRResult]]]:
-    """Render PDF pages via pypdfium2 and run lock-free offline OCR (parallelized across pages)."""
+    """Render PDF pages via pypdfium2 and run lock-free offline Hybrid OCR."""
     eng = engine if engine is not None else get_ocr_engine()
     if eng is None:
         return 0, []
@@ -1099,16 +2226,45 @@ async def ocr_pdf_async(
 
 __all__ = [
     "REQUIRED_MODEL_FILES",
+    "OPTIONAL_MODEL_FILES",
+    "DET_MODEL_FILE",
+    "VIETOCR_ENC_FILE",
+    "VIETOCR_DEC_INIT_FILE",
+    "VIETOCR_DEC_STEP_FILE",
+    "VIETOCR_VOCAB_FILE",
+    "LATIN_REC_MODEL_FILE",
+    "LATIN_REC_DICT_FILE",
+    "HTR_ONNX_INT8_FILE",
+    "HTR_ONNX_FILE",
+    "HTR_PTH_FILE",
+    "DOC_ORI_MODEL_FILE",
+    "TEXTLINE_ORI_MODEL_FILE",
+    "DOC_LAYOUT_MODEL_FILE",
+    "SLANET_MODEL_FILE",
     "CheckboxMark",
+    "LayoutBlock",
+    "TableRegion",
     "OCRLine",
     "OCRResult",
     "LocalOCREngine",
     "resolve_ocr_models_dir",
     "resolve_ocr_workers",
+    "load_paddle_character_dict",
+    "decode_ctc_greedy",
+    "decode_htr_convtext_ctc",
+    "preprocess_vietocr_crop",
+    "preprocess_latin_rec_crop",
+    "preprocess_htr_convtext_crop",
+    "preprocess_doc_ori",
+    "rotate_image_clockwise",
+    "preprocess_textline_ori",
+    "preprocess_doc_layout",
+    "preprocess_slanet",
+    "classify_crop_handwriting",
+    "extract_key_values_from_rows",
     "get_rotate_crop_image",
     "sort_and_group_boxes",
     "split_wide_crop",
-    "preprocess_vietocr_crop",
     "detect_checkbox_marks",
     "detect_red_stamp_hint",
     "detect_checkbox_hint",

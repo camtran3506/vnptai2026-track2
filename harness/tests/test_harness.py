@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from openai import (
@@ -327,6 +328,41 @@ class TestTrajectoryAndCompaction(unittest.TestCase):
             raw = (logs_dir / "trajectory.json").read_text(encoding="utf-8")
             self.assertNotIn(secret, raw)
             self.assertIn("[REDACTED]", raw)
+
+    def test_trajectory_flush_retries_and_falls_back_on_permission_error(self) -> None:
+        real_replace = os.replace
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            logger = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+
+            # Case 1: transient PermissionError resolves on retry.
+            attempts = 0
+
+            def _flaky_replace(src, dst):
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise PermissionError("locked by AV")
+                return real_replace(src, dst)
+
+            with patch("harness.trajectory.os.replace", side_effect=_flaky_replace), patch(
+                "harness.trajectory.time.sleep"
+            ):
+                logger.set_stop_reason("retry_ok")
+            self.assertEqual(attempts, 3)
+            data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "retry_ok")
+
+            # Case 2: persistent PermissionError triggers direct-write fallback.
+            with patch(
+                "harness.trajectory.os.replace",
+                side_effect=PermissionError("always locked"),
+            ), patch("harness.trajectory.time.sleep"):
+                logger.set_stop_reason("fallback_ok")
+            data2 = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(data2["stop_reason"], "fallback_ok")
+            # No stray .traj_*.tmp files left behind.
+            self.assertEqual(list(logs_dir.glob(".traj_*.tmp")), [])
 
     def test_compaction_single_huge_group_force(self) -> None:
         msgs = [

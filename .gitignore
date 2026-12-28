@@ -52,3 +52,6 @@ kit/jobs/
 
 # Offline OCR ONNX weights (reproducible via st_osv/scripts/download_ocr_models.py)
 st_osv/ocr_models/*.onnx
+
+# Offline Hybrid OCR weights (reproducible via harness/scripts/download_ocr_models.py)
+harness/ocr_models/

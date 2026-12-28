@@ -220,8 +220,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Inspect 1 PDF ('path') or batch-inspect 2-6 PDFs ('paths') in one call: report page counts, "
                 "extract per-page text, and for scanned/image-only pages (<40 non-whitespace chars) automatically "
-                "run offline CPU Vietnamese OCR (with inline ☑/☒ checkboxes and RED_STAMP/HANDWRITTEN flags) across "
-                "all pages at 0 VLM tokens. Set force_render=true only when you need a visual contact sheet (e.g. handwritten forms). "
+                "run offline CPU Hybrid OCR (PP-OCRv5_det + VietOCR INT8 printed + HTR-ConvText handwritten CTC, optional "
+                "orientation/layout/SLANet_plus tables) with inline ☑/☒ checkboxes and RED_STAMP/HANDWRITTEN flags "
+                "at 0 VLM tokens. Set force_render=true only when you need a visual contact sheet. "
                 "Provide either 'path' or 'paths'."
             ),
             "parameters": {
@@ -261,9 +262,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "ocr_files",
             "description": (
                 f"Batch-OCR 1-{MAX_OCR_FILES_BATCH} scanned PDFs and/or PNG/JPEG images in ONE tool call "
-                "using fast offline CPU Vietnamese OCR (0 VLM tokens). Returns per-file/per-page Vietnamese "
-                "text with inline ☑/☒ checkboxes plus RED_STAMP and HANDWRITTEN flags. "
-                "Use view_image ONLY on handwritten forms or to double-check narrow SL quantity digits on target receipts."
+                "using offline CPU Hybrid OCR (PP-OCRv5_det + VietOCR INT8 printed + HTR-ConvText handwritten CTC, "
+                "plus optional orientation/layout/SLANet_plus table parsing, 0 VLM tokens). "
+                "Returns text (or structured JSON dump at /tmp/ocr_batch_*.json) with inline ☑/☒ checkboxes plus "
+                "RED_STAMP and HANDWRITTEN flags. Use view_image to double-check critical handwritten amounts/digits."
             ),
             "parameters": {
                 "type": "object",
@@ -502,7 +504,43 @@ def _format_ocr_flags(res: OCRResult) -> list[str]:
         flags.append("RED_STAMP")
     if res.is_handwritten_hint:
         flags.append("HANDWRITTEN")
+    if getattr(res, "orientation_deg", 0):
+        flags.append(f"rot={res.orientation_deg}°")
+    if getattr(res, "tables", None):
+        flags.append(f"tables={len(res.tables)}")
     return flags
+
+
+def _ocr_dump_page_entry(page_num: int, text: str, ores: OCRResult | None) -> dict[str, Any]:
+    """Build one page entry for /tmp/ocr_batch_<N>.json, keeping legacy keys intact."""
+    if ores is None:
+        return {
+            "page": page_num,
+            "text": text,
+            "checkboxes": 0,
+            "red_stamp": False,
+            "handwritten": False,
+        }
+    entry: dict[str, Any] = {
+        "page": page_num,
+        "text": text,
+        "checkboxes": ores.checkbox_count,
+        "red_stamp": bool(ores.has_red_stamp_hint),
+        "handwritten": bool(ores.is_handwritten_hint),
+    }
+    if hasattr(ores, "to_structured_dict"):
+        sd = ores.to_structured_dict()
+        if sd.get("orientation_deg"):
+            entry["orientation_deg"] = sd["orientation_deg"]
+        if sd.get("recognizers_used"):
+            entry["recognizers"] = sd["recognizers_used"]
+        if sd.get("layout_blocks"):
+            entry["layout_blocks"] = sd["layout_blocks"]
+        if sd.get("tables"):
+            entry["tables"] = sd["tables"]
+        if sd.get("key_values"):
+            entry["key_values"] = sd["key_values"]
+    return entry
 
 
 def _first_snippet(text: str, max_len: int = 72) -> str:
@@ -2065,8 +2103,10 @@ class ToolExecutor:
         ]
         if ocr_by_page:
             ocr_pnums = sorted(ocr_by_page.keys())
+            eng = get_ocr_engine()
+            pipe_desc = getattr(eng, "pipeline_summary", "Hybrid OCR") if eng is not None else "Hybrid OCR"
             header_lines.append(
-                f"offline_cpu_ocr: pages={ocr_pnums} (0 VLM tokens; pypdfium2 + PP-OCRv5 + VietOCR)"
+                f"offline_cpu_ocr: pages={ocr_pnums} (0 VLM tokens; pypdfium2 + {pipe_desc})"
             )
             hw_pages = [p for p in ocr_pnums if ocr_by_page[p].is_handwritten_hint]
             red_pages = [p for p in ocr_pnums if ocr_by_page[p].has_red_stamp_hint]
@@ -2129,26 +2169,10 @@ class ToolExecutor:
                     ores = ocr_by_page[p]
                     flags = _format_ocr_flags(ores)
                     flag_note = f", {', '.join(flags)}" if flags else ""
-                    dump_pages.append(
-                        {
-                            "page": p,
-                            "text": txt,
-                            "checkboxes": ores.checkbox_count,
-                            "red_stamp": bool(ores.has_red_stamp_hint),
-                            "handwritten": bool(ores.is_handwritten_hint),
-                        }
-                    )
+                    dump_pages.append(_ocr_dump_page_entry(p, txt, ores))
                     txt_parts.append(f"--- Page {p} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{txt}")
                 else:
-                    dump_pages.append(
-                        {
-                            "page": p,
-                            "text": txt,
-                            "checkboxes": 0,
-                            "red_stamp": False,
-                            "handwritten": False,
-                        }
-                    )
+                    dump_pages.append(_ocr_dump_page_entry(p, txt, None))
                     txt_parts.append(f"--- Page {p} ---\n{txt}")
             dump_entries = [{"path": path, "pages": dump_pages}]
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
@@ -2675,27 +2699,11 @@ class ToolExecutor:
                         ptxt = (ores.full_text or "").strip()
                         flags = _format_ocr_flags(ores)
                         flag_note = f", {', '.join(flags)}" if flags else ""
-                        dpages.append(
-                            {
-                                "page": p_int,
-                                "text": ptxt,
-                                "checkboxes": ores.checkbox_count,
-                                "red_stamp": bool(ores.has_red_stamp_hint),
-                                "handwritten": bool(ores.is_handwritten_hint),
-                            }
-                        )
+                        dpages.append(_ocr_dump_page_entry(p_int, ptxt, ores))
                         txt_parts.append(f"--- {base}:P{p_int} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{ptxt}")
                     else:
                         ptxt = (ptexts.get(str(p_int)) or "").strip()
-                        dpages.append(
-                            {
-                                "page": p_int,
-                                "text": ptxt,
-                                "checkboxes": 0,
-                                "red_stamp": False,
-                                "handwritten": False,
-                            }
-                        )
+                        dpages.append(_ocr_dump_page_entry(p_int, ptxt, None))
                         txt_parts.append(f"--- {base}:P{p_int} ---\n{ptxt}")
                 dump_entries.append({"path": dpath, "pages": dpages})
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
@@ -3094,15 +3102,7 @@ class ToolExecutor:
                     p_idx = pnum if pnum is not None else 1
                     flags = _format_ocr_flags(ores)
                     flag_note = f" [{', '.join(flags)}]" if flags else ""
-                    dpages.append(
-                        {
-                            "page": p_idx,
-                            "text": ptxt,
-                            "checkboxes": ores.checkbox_count,
-                            "red_stamp": bool(ores.has_red_stamp_hint),
-                            "handwritten": bool(ores.is_handwritten_hint),
-                        }
-                    )
+                    dpages.append(_ocr_dump_page_entry(p_idx, ptxt, ores))
                     if pnum is not None:
                         txt_parts.append(f"--- {base}:P{pnum}{flag_note} ---\n{ptxt}")
                     else:
