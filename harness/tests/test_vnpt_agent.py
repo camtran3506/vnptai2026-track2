@@ -2775,6 +2775,131 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         critic_prompt_hd = cm_hd.call_args_list[2].kwargs["messages"][1]["content"]
         self.assertIn("INLINE_CALC_MARKER_999", critic_prompt_hd)
 
+    async def test_gui_prompt_compaction_cap_and_gui_desktop_local_file_offload(self) -> None:
+        from harness.trajectory import GUI_SOFT_PROMPT_TOKEN_LIMIT
+
+        # 1) GUI compaction keeps <=1 recent screenshot, summarizes older gui_act outputs,
+        #    triggers Tier 2 at ~9.5K tokens (while CLI stays untouched at 28K!), and preserves pinned policies.
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "GUI task instruction"},
+            # Group 0: pinned /app/files/quy_che.txt policy read (MUST survive!)
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "g0", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"/app/files/quy_che.txt"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "g0", "content": "PINNED_GUI_POLICY_CLAUSE_1 " + ("P" * 1200)},
+        ]
+        # Add 7 GUI turns with verbose tool outputs + screenshots
+        for i in range(1, 8):
+            tc_id = f"gui_{i}"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": f"Step {i} checking leave form and updating table row {i}. " + ("reasoning " * 30),
+                    "tool_calls": [
+                        {"id": tc_id, "type": "function", "function": {"name": "gui_act", "arguments": json.dumps({"actions": [{"type": "click", "x": 100 + i, "y": 200}]})}}
+                    ],
+                }
+            )
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": [
+                        {"type": "text", "text": f"gui_act step {i}: screen_changed=True, pixel_diff_ratio=0.04\n" + ("detail line " * 40)},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,IMG_{i}_DATA"}},
+                    ],
+                }
+            )
+
+        def _count_images(msg_list: list[dict[str, Any]]) -> int:
+            return sum(
+                1
+                for m in msg_list
+                if isinstance(m.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            )
+
+        # CLI mode at 11K prompt tokens does NOT trigger Tier 2 (28K cap untouched)
+        cli_comp, _ = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=11_000, gui_mode=False)
+        self.assertEqual(_count_images(cli_comp), 2)  # CLI keeps latest 2 images
+
+        # GUI mode at 11K prompt tokens (> GUI_SOFT_PROMPT_TOKEN_LIMIT=9500) compacts tightly:
+        gui_comp, did_gui_compact = compact_messages(msgs, context_limit=64_000, last_prompt_tokens=11_000, gui_mode=True)
+        self.assertTrue(did_gui_compact)
+        self.assertEqual(GUI_SOFT_PROMPT_TOKEN_LIMIT, 9_500)
+        # Keeps at most 1 screenshot image
+        self.assertLessEqual(_count_images(gui_comp), 1)
+        # Pinned policy read survives GUI compaction!
+        gui_dumped = json.dumps(gui_comp)
+        self.assertIn("PINNED_GUI_POLICY_CLAUSE_1", gui_dumped)
+        # Compacted GUI message size is significantly smaller than raw messages
+        self.assertLess(len(gui_dumped), len(json.dumps(msgs)) * 0.75)
+
+        # 2) On gui_desktop, step 0 & GUI screenshot turns use v-pro(low), while pure local-file
+        #    non-GUI turns (e.g. read_file /app/files/policy.txt -> write /app/output/answer.json) offload to v-swift!
+        roster = build_model_roster(ENV_MODELS)
+        responses = [
+            _make_response(tool_calls=[_make_tc("gd0", "read_file", {"path": "/app/files/policy.txt"})]),  # call 0: v-pro(low)
+            _make_response(tool_calls=[_make_tc("gd1", "gui_screenshot", {"grid": True})]),  # call 1: pure local read -> offloaded to v-swift!
+            _make_response(tool_calls=[_make_tc("gd2", "gui_act", {"actions": [{"type": "click", "x": 200, "y": 200}]})]),  # call 2: has screenshot -> v-pro(low)!
+            _make_response(tool_calls=[_make_tc("gd3", "gui_screenshot", {"grid": False})]),  # call 3: GUI turn -> v-pro(low)!
+            _make_response(tool_calls=[_make_tc("gd4", "write_file", {"path": "/app/output/answer.json", "content": '{"ok":true}'})]),  # call 4: GUI turn -> v-pro(low)!
+            _make_response(tool_calls=[_make_finish_tc("gd5")]),  # call 5: after pure write_file (no image) -> offloaded to v-swift!
+        ]
+        cm_gd = AsyncMock(side_effect=responses)
+        fc_gd = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm_gd)))
+
+        def _gd_exec(name: str, args_json: str) -> ToolResult:
+            _ = args_json
+            if name == "finish":
+                return ToolResult(text="done", is_finish=True)
+            if name == "gui_screenshot":
+                return ToolResult(text="shot", image_data_uri="data:image/png;base64,AAAA")
+            if name == "gui_act":
+                res = ToolResult(text="clicked", image_data_uri="data:image/png;base64,BBBB", screen_changed=True)
+                res.state_changing = True  # type: ignore[attr-defined]
+                return res
+            return ToolResult(text="local file ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            g_gd = build_agent_graph(
+                client=fc_gd,  # type: ignore[arg-type]
+                executor=_FakeExecutor(result_fn=_gd_exec),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic() - 260,  # <50s so Critic doesn't mask routing checks
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                escalation_reasoning="low",
+                gui_mode="gui_desktop",
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+            )
+            final_gd = await g_gd.ainvoke(_initial_state())
+
+        self.assertEqual(final_gd["stop_reason"], "finish_tool")
+        models = [c.kwargs["model"] for c in cm_gd.call_args_list]
+        self.assertEqual(models[0], "vnptai-hackathon-2026/v-pro")    # step 0 -> v-pro(low)
+        self.assertEqual(models[1], "vnptai-hackathon-2026/v-swift")  # after local read_file -> offloaded!
+        self.assertEqual(models[2], "vnptai-hackathon-2026/v-pro")    # after gui_screenshot -> v-pro(low)
+        self.assertEqual(models[3], "vnptai-hackathon-2026/v-pro")    # after gui_act -> v-pro(low)
+        self.assertEqual(models[4], "vnptai-hackathon-2026/v-pro")    # after gui_screenshot -> v-pro(low)
+        self.assertEqual(models[5], "vnptai-hackathon-2026/v-swift")  # after local write_file -> offloaded!
+
 
 if __name__ == "__main__":
     unittest.main()

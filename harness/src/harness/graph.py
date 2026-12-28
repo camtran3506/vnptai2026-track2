@@ -44,6 +44,7 @@ from .tools import (
 )
 from .trajectory import (
     DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
+    GUI_SOFT_PROMPT_TOKEN_LIMIT,
     TrajectoryLogger,
     _estimate_chars,
     compact_messages,
@@ -979,6 +980,7 @@ def build_agent_graph(
     last_turn_tool_chars = 0
     last_turn_was_readonly_ingest = False
     last_turn_had_image = False
+    last_turn_was_local_non_gui = False
     next_turn_role_hint: StepRole | None = None
     worker_action_log: list[str] = []
     last_inline_calc_script: str = ""
@@ -1312,6 +1314,11 @@ def build_agent_graph(
         if audit_patching_active:
             return "pre_mutation_check", False
         if is_gui_desktop:
+            # On gui_desktop, offload pure local-file follow-up turns (no GUI screenshot in last turn,
+            # e.g. reading /app/files/* or writing /app/output/answer.json after GUI verification)
+            # to v-swift/v-flash so v-pro's 52K TPM budget is reserved strictly for screenshot/GUI turns!
+            if last_turn_was_local_non_gui and not last_turn_had_image and not escalated and roster.swift is not None:
+                return "cli_routine", True
             return "gui_grounding", (roster.pro is not None)
         if is_gui_x11:
             return "gui_grounding", False
@@ -1584,11 +1591,12 @@ def build_agent_graph(
             effective_short_for_limit = effective_flash_model[1]
 
         context_limit = get_context_limit(effective_short_for_limit)
-        eff_soft_limit = (
-            max(soft_prompt_token_limit, 90_000)
-            if model_tier(effective_short_for_limit) == "flash"
-            else soft_prompt_token_limit
-        )
+        if is_gui:
+            eff_soft_limit = min(soft_prompt_token_limit, GUI_SOFT_PROMPT_TOKEN_LIMIT)
+        elif model_tier(effective_short_for_limit) == "flash":
+            eff_soft_limit = max(soft_prompt_token_limit, 90_000)
+        else:
+            eff_soft_limit = soft_prompt_token_limit
 
         new_messages, did_compact = compact_messages(
             orig_msgs,
@@ -1597,6 +1605,7 @@ def build_agent_graph(
             force=False,
             reserve_output_tokens=reserve,
             soft_token_limit=eff_soft_limit,
+            gui_mode=is_gui,
         )
         updates: dict[str, Any] = {}
         if did_compact:
@@ -1721,8 +1730,9 @@ def build_agent_graph(
             persisted_max_tokens = active_max_tokens
             persisted_tool_choice = active_tool_choice
 
-        # Priority 2: gui_desktop routes proactively to v-pro(low) from step 0 (no de-escalation churn!)
-        elif is_gui_desktop and roster.pro is not None:
+        # Priority 2: gui_desktop routes proactively to v-pro(low) for step 0 & all GUI/screenshot turns,
+        # while allowing pure local-file non-GUI turns (current_role == "cli_routine") to offload off v-pro!
+        elif is_gui_desktop and current_role == "gui_grounding" and roster.pro is not None:
             role_cfg, role_opts = select_model_for_role(
                 "gui_grounding",
                 roster,
@@ -2761,8 +2771,8 @@ def build_agent_graph(
         nonlocal pro_progress_steps, gui_interactive_progress_steps
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars
-        nonlocal last_turn_was_readonly_ingest, last_turn_had_image, next_turn_role_hint
-        nonlocal last_inline_calc_script
+        nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
+        nonlocal next_turn_role_hint, last_inline_calc_script
 
         messages = list(state["messages"])
         last = messages[-1]
@@ -2796,6 +2806,7 @@ def build_agent_graph(
         turn_tool_chars = 0
         turn_readonly_ingest = True
         turn_had_image = False
+        turn_all_local_non_gui = True
 
         def _inject_notice(notice: str) -> None:
             if last_tool_msg is not None:
@@ -2978,6 +2989,8 @@ def build_agent_graph(
             else:
                 non_finish_calls += 1
                 turn_tool_chars += len(result_text or "")
+                if name in ("gui_act", "gui_screenshot", "view_image"):
+                    turn_all_local_non_gui = False
                 if result.image_data_uri:
                     turn_had_image = True
                 if getattr(result, "needs_transcribe", False) and not result_is_error:
@@ -3174,6 +3187,9 @@ def build_agent_graph(
         last_turn_tool_chars = turn_tool_chars
         last_turn_was_readonly_ingest = turn_readonly_ingest and non_finish_calls > 0 and non_finish_errors == 0
         last_turn_had_image = turn_had_image
+        last_turn_was_local_non_gui = (
+            turn_all_local_non_gui and not turn_had_image and non_finish_calls > 0 and non_finish_errors == 0
+        )
 
         next_step = state["step"] + 1
         repeat_stop = False

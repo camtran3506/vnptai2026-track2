@@ -21,6 +21,9 @@ POLICY_TOOL_RESULT_KEEP_CHARS = 8_000
 POLICY_TIER2_COMPACT_CHARS = 4_000
 DEFAULT_KEEP_RECENT_GROUPS = 4
 DEFAULT_SOFT_PROMPT_TOKEN_LIMIT = 28_000
+GUI_SOFT_PROMPT_TOKEN_LIMIT = 9_500
+GUI_KEEP_RECENT_IMAGES = 1
+GUI_KEEP_RECENT_GROUPS = 4
 
 _TMP_PATH_HINT_RE = re.compile(r"/tmp/[A-Za-z0-9_./-]+\.(?:json|txt|md|csv|py|log|pdf)\b")
 _APP_FILES_PATH_RE = re.compile(r"/app/files/[^\s`'\"(),;:\]}>]+", re.IGNORECASE)
@@ -621,6 +624,33 @@ def extract_pinned_policy_context(
     return out
 
 
+def _summarize_old_gui_tool_message(msg: dict[str, Any], tc: dict[str, Any] | None) -> bool:
+    """Compact an older gui_act/gui_screenshot tool result into a 1-line summary (saves ~150-400 chars/turn)."""
+    if msg.get("role") != "tool" or not isinstance(tc, dict):
+        return False
+    fn = tc.get("function") or {}
+    tname = str(fn.get("name") or "")
+    if tname not in ("gui_act", "gui_screenshot"):
+        return False
+    raw_content = msg.get("content")
+    if isinstance(raw_content, str):
+        text = raw_content
+    elif isinstance(raw_content, list):
+        text = " ".join(
+            str(p.get("text") or "")
+            for p in raw_content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+    else:
+        return False
+    if len(text) <= 140 and isinstance(raw_content, str):
+        return False
+    first_line = next((ln.strip() for ln in text.splitlines() if ln.strip()), text.strip())
+    summary = first_line[:135] + ("..." if len(first_line) > 135 else "")
+    msg["content"] = summary
+    return True
+
+
 def compact_messages(
     messages: list[dict[str, Any]],
     context_limit: int,
@@ -630,6 +660,7 @@ def compact_messages(
     keep_recent_groups: int = DEFAULT_KEEP_RECENT_GROUPS,
     reserve_output_tokens: int = 4096,
     soft_token_limit: int | None = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
+    gui_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Compact conversation history with policy-aware rolling masking and token ceilings.
 
@@ -663,21 +694,27 @@ def compact_messages(
     changed = False
 
     # Tier 1: Rolling observation masking (preserves policy/files reads at 8,000 chars).
-    # Keep images from the latest 2 turn groups so a single targeted crop does not wipe out
-    # the preceding full-page view.
-    if len(groups) > 2:
-        for g in groups[:-2]:
+    # In GUI mode, keep only the latest 1 screenshot group (each 1280x720 screenshot costs ~900-1100
+    # image tokens!) and summarize older gui_act/gui_screenshot tool outputs beyond the last 4 turns
+    # into 1-line action summaries so GUI prompts stay lean (~8-9.5K tokens instead of 15K+).
+    keep_img_groups = GUI_KEEP_RECENT_IMAGES if gui_mode else 2
+    if len(groups) > keep_img_groups:
+        for g in groups[:-keep_img_groups]:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
 
-    rolling_cutoff = max(0, len(groups) - max(1, keep_recent_groups))
+    eff_keep_recent = min(keep_recent_groups, GUI_KEEP_RECENT_GROUPS) if gui_mode else keep_recent_groups
+    rolling_cutoff = max(0, len(groups) - max(1, eff_keep_recent))
     for g in groups[:rolling_cutoff]:
         tc_map = _tool_calls_by_id(g)
         for msg in g:
             if msg.get("role") != "tool":
                 continue
             tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if gui_mode and _summarize_old_gui_tool_message(msg, tc):
+                changed = True
+                continue
             if is_protected_policy_message(msg, tc):
                 if _truncate_tool_message(
                     msg,
@@ -719,7 +756,10 @@ def compact_messages(
     tier1_tokens = int(_estimate_chars(tier1_rebuilt) / observed_cpt)
 
     if soft_token_limit is not None and soft_token_limit > 0:
-        soft_limit = min(int(soft_token_limit), int(effective_limit * 0.65))
+        eff_soft_cap = min(int(soft_token_limit), GUI_SOFT_PROMPT_TOKEN_LIMIT) if gui_mode else int(soft_token_limit)
+        soft_limit = min(eff_soft_cap, int(effective_limit * 0.65))
+    elif gui_mode:
+        soft_limit = min(GUI_SOFT_PROMPT_TOKEN_LIMIT, int(effective_limit * 0.65))
     else:
         soft_limit = int(effective_limit * 0.72)
 
@@ -730,18 +770,30 @@ def compact_messages(
         return tier1_rebuilt, True
 
     # Tier 2: Aggressive compaction under soft/hard token ceiling.
-    target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
-    target_chars = int(target_tokens * observed_cpt)
+    if gui_mode and not force:
+        target_tokens = int(soft_limit * 0.65)
+        # In GUI mode, observed_cpt from last_prompt_tokens includes ~1K image tokens + tool schemas;
+        # cap observed_cpt at 2.5 so Tier 2 drops enough older GUI turns to bring real prompts <= ~8-9K tokens!
+        target_chars = int(target_tokens * min(observed_cpt, 2.5))
+    else:
+        target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
+        target_chars = int(target_tokens * observed_cpt)
 
-    # Pass 1: truncate tool outputs in groups older than the latest 2 groups
-    # (keep protected policy/state reads much larger than ordinary shell/HTML dumps).
+    # Pass 1: truncate tool outputs (and older verbose assistant prose in GUI mode)
     tier2_cutoff = max(0, len(groups) - 2)
     for g in groups[:tier2_cutoff]:
         tc_map = _tool_calls_by_id(g)
         for msg in g:
+            if gui_mode and msg.get("role") == "assistant" and isinstance(msg.get("content"), str) and len(msg["content"]) > 240:
+                msg["content"] = msg["content"][:220] + "... [compacted]"
+                changed = True
+                continue
             if msg.get("role") != "tool":
                 continue
             tc = tc_map.get(str(msg.get("tool_call_id") or ""))
+            if gui_mode and _summarize_old_gui_tool_message(msg, tc):
+                changed = True
+                continue
             lim = POLICY_TIER2_COMPACT_CHARS if is_protected_policy_message(msg, tc) else OLD_TOOL_RESULT_COMPACT_CHARS
             if _truncate_tool_message(msg, limit=lim):
                 changed = True
