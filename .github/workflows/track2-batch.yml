@@ -149,6 +149,15 @@ jobs:
           NAME="${ARTIFACT_NAME:-track2-job-${BATCH_ID}}"
           mkdir -p kit/jobs
           gh run download "$RUN_ID" --name "$NAME" --dir kit/jobs
+          # Harbor `jobs resume` ignores trial dirs without result.json and writes fresh trials
+          # into new dirs, leaving duplicates that cause `track2 submit pack` to fail.
+          for d in "kit/jobs/${BATCH_ID}"/*/; do
+            [ -d "$d" ] || continue
+            if [ ! -f "${d}result.json" ]; then
+              echo "Removing incomplete trial dir (missing result.json): $d"
+              rm -rf "$d"
+            fi
+          done
 
       - name: Run or resume batch
         working-directory: kit
@@ -203,5 +212,6 @@ jobs:
           path: |
             kit/jobs/${{ inputs.batch_id }}/
             kit/jobs/.track2-env-${{ inputs.batch_id }}.json
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 7
