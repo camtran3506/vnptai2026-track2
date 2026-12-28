@@ -24,6 +24,7 @@ from harness.ocr import (
     detect_red_stamp_hint,
     get_ocr_engine,
     get_rotate_crop_image,
+    is_ocr_available,
     ocr_image_async,
     ocr_pdf_async,
     reset_ocr_engine_cache,
@@ -227,17 +228,33 @@ def test_checkbox_classifier_red_stamp_and_handwriting_heuristics() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_tool_schemas_include_ocr_files_and_gui_scroll_fields() -> None:
+def test_tool_schemas_include_ocr_files_and_gui_scroll_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(TOOL_SCHEMAS) == 8
-    core_names = {s["function"]["name"] for s in get_tool_schemas("none")}
+
+    # When OCR is explicitly available/included, ocr_files is present
+    core_names = {s["function"]["name"] for s in get_tool_schemas("none", include_ocr=True)}
     assert "ocr_files" in core_names
     assert "inspect_pdf" in core_names
     assert "gui_act" not in core_names
 
-    gui_schemas = get_tool_schemas("gui_desktop")
+    gui_schemas = get_tool_schemas("gui_desktop", include_ocr=True)
     assert len(gui_schemas) == 10
     gui_names = {s["function"]["name"] for s in gui_schemas}
     assert {"ocr_files", "inspect_pdf", "gui_act", "gui_screenshot"} <= gui_names
+
+    # When OCR is disabled/unavailable, get_tool_schemas dynamically omits ocr_files
+    reset_ocr_engine_cache()
+    monkeypatch.setenv("VNPT_DISABLE_LOCAL_OCR", "1")
+    try:
+        assert not is_ocr_available()
+        no_ocr_names = {s["function"]["name"] for s in get_tool_schemas("none")}
+        assert "ocr_files" not in no_ocr_names
+        assert len(no_ocr_names) == 7
+        no_ocr_gui = {s["function"]["name"] for s in get_tool_schemas("gui_desktop")}
+        assert "ocr_files" not in no_ocr_gui
+        assert len(no_ocr_gui) == 9
+    finally:
+        reset_ocr_engine_cache()
 
     gui_act_schema = next(s for s in GUI_TOOL_SCHEMAS if s["function"]["name"] == "gui_act")
     act_props = gui_act_schema["function"]["parameters"]["properties"]["actions"]["items"]["properties"]

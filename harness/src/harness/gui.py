@@ -20,7 +20,7 @@ GUI_SCREENSHOT_PATH = "/tmp/_harness_gui.png"
 GUI_DESKTOP_BASE_URL = "http://gui.local:8000"
 GUI_TOKEN_PATH = "/app/.gui_token"
 MAX_PNG_BYTES = 300_000
-DEFAULT_GUI_MAX_SIDE = 1024
+DEFAULT_GUI_MAX_SIDE = 1280
 MAX_ACTIONS_PER_CALL = 60
 RECOMMENDED_MAX_BATCH_ACTIONS = 5
 GUI_DESKTOP_MAX_SCROLL_DELTA = 10
@@ -36,6 +36,7 @@ VALID_ACTION_TYPES: frozenset[str] = frozenset(
         "key",
         "scroll",
         "wait",
+        "navigate",
     }
 )
 ACTION_ALIASES: frozenset[str] = frozenset(
@@ -49,6 +50,7 @@ ACTION_ALIASES: frozenset[str] = frozenset(
         "clear",
         "clear_input",
         "clear_text",
+        "goto",
     }
 )
 INTERACTIVE_ACTION_TYPES: frozenset[str] = frozenset(
@@ -61,11 +63,19 @@ INTERACTIVE_ACTION_TYPES: frozenset[str] = frozenset(
         "type",
         "key",
         "scroll",
+        "navigate",
     }
 )
 _THUMB_SIZE: tuple[int, int] = (160, 100)
-_SCREEN_CHANGED_DIFF_RATIO = 0.0015
-_SCREEN_CHANGED_DIFF_PCT = 0.15
+_DIFF_MAX_SIDE = 1280
+PIXEL_CHANGE_CHANNEL_THRESHOLD = 12
+GLOBAL_CHANGED_FRAC_THRESHOLD = 0.0002
+ROI_CHANGED_FRAC_THRESHOLD = 0.002
+ROI_HALF_W = 160
+ROI_HALF_H = 60
+_SCREEN_CHANGED_DIFF_RATIO = GLOBAL_CHANGED_FRAC_THRESHOLD
+_SCREEN_CHANGED_DIFF_PCT = GLOBAL_CHANGED_FRAC_THRESHOLD * 100.0
+_MAX_CTRL_W_PER_BATCH = 1
 
 
 def _load_label_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
@@ -84,8 +94,21 @@ def _load_label_font(size: int = 12) -> ImageFont.ImageFont | ImageFont.FreeType
 
 
 def _make_thumb(img: Image.Image) -> Image.Image:
-    """Create a fast downscaled RGB thumbnail for visual change detection."""
+    """Create a fast downscaled RGB thumbnail for backward-compatible change helpers."""
     return img.convert("RGB").resize(_THUMB_SIZE, Image.Resampling.BILINEAR)
+
+
+def _make_diff_image(img: Image.Image) -> Image.Image:
+    """Create an RGB image for dual-metric pixel-change detection (native up to 1280px)."""
+    rgb = img.convert("RGB")
+    w, h = rgb.size
+    if max(w, h) > _DIFF_MAX_SIDE:
+        scale = _DIFF_MAX_SIDE / float(max(w, h))
+        rgb = rgb.resize(
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    return rgb
 
 
 def compute_pixel_diff_ratio(prev: Image.Image, curr: Image.Image) -> float:
@@ -102,8 +125,83 @@ def compute_pixel_diff_ratio(prev: Image.Image, curr: Image.Image) -> float:
     return max(0.0, min(1.0, mean_abs / 255.0))
 
 
+def compute_dual_pixel_diff(
+    prev: Image.Image,
+    curr: Image.Image,
+    *,
+    action_points: list[tuple[int, int]] | None = None,
+    orig_size: tuple[int, int] | None = None,
+    channel_threshold: int = PIXEL_CHANGE_CHANNEL_THRESHOLD,
+    roi_half_w: int = ROI_HALF_W,
+    roi_half_h: int = ROI_HALF_H,
+    global_threshold: float = GLOBAL_CHANGED_FRAC_THRESHOLD,
+    roi_threshold: float = ROI_CHANGED_FRAC_THRESHOLD,
+) -> dict[str, Any]:
+    """Compute dual-metric pixel change detection (global + local action ROI union).
+
+    Counts pixels whose max RGB channel diff >= `channel_threshold` (default 12):
+      - `pixel_diff_ratio`: fraction of changed pixels across the full frame
+        (screen_changed if >= `global_threshold`, default 0.0002, ~200 px on 1280x800).
+      - `roi_diff_ratio`: fraction of changed pixels within the union of local ROIs
+        `(x ± roi_half_w, y ± roi_half_h)` around each action coordinate
+        (screen_changed if >= `roi_threshold`, default 0.002).
+    """
+    prev_rgb = prev.convert("RGB")
+    curr_rgb = curr.convert("RGB")
+    if prev_rgb.size != curr_rgb.size:
+        prev_rgb = prev_rgb.resize(curr_rgb.size, Image.Resampling.BILINEAR)
+
+    w, h = curr_rgb.size
+    total_pixels = max(1, w * h)
+    diff_rgb = ImageChops.difference(prev_rgb, curr_rgb)
+    r_ch, g_ch, b_ch = diff_rgb.split()
+    max_ch = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
+
+    thresh = max(1, min(255, int(channel_threshold)))
+    global_hist = max_ch.histogram()
+    global_changed_px = sum(global_hist[thresh:])
+    global_changed_frac = max(0.0, min(1.0, global_changed_px / float(total_pixels)))
+
+    roi_diff_ratio: float | None = None
+    if action_points:
+        ow = int(orig_size[0]) if orig_size is not None and orig_size[0] > 0 else w
+        oh = int(orig_size[1]) if orig_size is not None and orig_size[1] > 0 else h
+        sx = w / float(ow)
+        sy = h / float(oh)
+        rx = max(1, int(round(roi_half_w * sx)))
+        ry = max(1, int(round(roi_half_h * sy)))
+
+        mask = Image.new("L", (w, h), 0)
+        mask_draw = ImageDraw.Draw(mask)
+        for ax, ay in action_points:
+            cx = int(round(ax * sx))
+            cy = int(round(ay * sy))
+            x1 = max(0, min(w - 1, cx - rx))
+            y1 = max(0, min(h - 1, cy - ry))
+            x2 = max(x1, min(w - 1, cx + rx))
+            y2 = max(y1, min(h - 1, cy + ry))
+            mask_draw.rectangle([x1, y1, x2, y2], fill=255)
+
+        roi_pixels = mask.histogram()[255]
+        if roi_pixels > 0:
+            masked_diff = ImageChops.darker(max_ch, mask)
+            roi_changed_px = sum(masked_diff.histogram()[thresh:])
+            roi_diff_ratio = max(0.0, min(1.0, roi_changed_px / float(roi_pixels)))
+        else:
+            roi_diff_ratio = 0.0
+
+    screen_changed = (global_changed_frac >= global_threshold) or (
+        roi_diff_ratio is not None and roi_diff_ratio >= roi_threshold
+    )
+    return {
+        "screen_changed": bool(screen_changed),
+        "pixel_diff_ratio": global_changed_frac,
+        "roi_diff_ratio": roi_diff_ratio,
+    }
+
+
 def _compute_diff_pct(prev: Image.Image, curr: Image.Image) -> float:
-    """Return mean absolute RGB pixel difference percentage (0..100) between thumbnails."""
+    """Return mean absolute RGB pixel difference percentage (0..100) between images."""
     return compute_pixel_diff_ratio(prev, curr) * 100.0
 
 
@@ -195,25 +293,73 @@ def draw_coordinate_grid(
 
     first_x = ((ox + step_x - 1) // step_x) * step_x
     gx = first_x
+    major_xs: list[tuple[int, int]] = []
     while gx <= ox + cw:
         px = int(round((gx - ox) * sx))
         if 0 <= px < dw:
             draw.line([(px, 0), (px, dh)], fill=line_color, width=1)
-            if px >= 34 or gx == 0:
-                label_x = max(2, px + 2) if px < 34 else px - 10
-                if px >= 34:
-                    _draw_label(label_x, 2, str(gx))
+            major_xs.append((gx, px))
+            if px >= 34:
+                label_x = px - 10
+                _draw_label(label_x, 2, str(gx))
+                # Bottom-edge X label for accurate aiming on lower screen regions (y > 500)
+                if dh >= 80 and px <= dw - 34:
+                    tb = draw.textbbox((0, 0), str(gx), font=font)
+                    lh = (tb[3] - tb[1]) + 2
+                    _draw_label(label_x, max(0, dh - lh - 2), str(gx))
         gx += step_x
 
     first_y = ((oy + step_y - 1) // step_y) * step_y
     gy = first_y
+    major_ys: list[tuple[int, int]] = []
     while gy <= oy + ch:
         py = int(round((gy - oy) * sy))
         if 0 <= py < dh:
             draw.line([(0, py), (dw, py)], fill=line_color, width=1)
+            major_ys.append((gy, py))
             label_y = 18 if py < 18 else py + 2
             _draw_label(2, label_y, str(gy))
+            # Right-edge Y label for accurate aiming on right-side forms/buttons (x > 800)
+            if dw >= 120 and 18 <= py <= dh - 22:
+                tb = draw.textbbox((0, 0), str(gy), font=font)
+                lw = (tb[2] - tb[0]) + 4
+                _draw_label(max(0, dw - lw - 2), py + 2, str(gy))
         gy += step_y
+
+    # Subtle coordinate ticks + compact intersection markers at 200px intervals
+    # (or 2*step intervals on cropped views) so interior targets have local anchors.
+    tick_step_x = step_x * 2
+    tick_step_y = step_y * 2
+    tick_font = _load_label_font(10)
+    tick_cross_color = (255, 64, 64, 185)
+    tick_bg = (0, 0, 0, 155)
+    tick_fg = (255, 255, 160, 230)
+    for gx_val, px in major_xs:
+        if gx_val <= ox or (gx_val % tick_step_x) != 0:
+            continue
+        if px < 48 or px > dw - 56:
+            continue
+        for gy_val, py in major_ys:
+            if gy_val <= oy or (gy_val % tick_step_y) != 0:
+                continue
+            if py < 30 or py > dh - 30:
+                continue
+            # Avoid cluttering right on top of the last_click crosshair
+            if last_click_xy is not None:
+                lc_px = int(round((last_click_xy[0] - ox) * sx))
+                lc_py = int(round((last_click_xy[1] - oy) * sy))
+                if abs(px - lc_px) < 40 and abs(py - lc_py) < 28:
+                    continue
+            draw.line([(max(0, px - 4), py), (min(dw - 1, px + 4), py)], fill=tick_cross_color, width=1)
+            draw.line([(px, max(0, py - 4)), (px, min(dh - 1, py + 4))], fill=tick_cross_color, width=1)
+            tag = f"{gx_val},{gy_val}"
+            tb = draw.textbbox((0, 0), tag, font=tick_font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            bx1 = min(dw - tw - 5, px + 4)
+            by1 = min(dh - th - 4, py + 3)
+            if bx1 >= 34 and by1 >= 18:
+                draw.rectangle([bx1, by1, bx1 + tw + 4, by1 + th + 2], fill=tick_bg)
+                draw.text((bx1 + 2 - tb[0], by1 + 1 - tb[1]), tag, fill=tick_fg, font=tick_font)
 
     # Top-left origin label if cropped or starting at 0.
     _draw_label(2, 2, f"{ox},{oy}")
@@ -441,6 +587,24 @@ def _normalize_action_list(
         atype = "triple_click"
     elif atype in ("clear", "clear_input", "clear_text"):
         atype = "clear_field"
+    elif atype == "goto":
+        atype = "navigate"
+
+    if atype == "navigate":
+        raw_url = action.get("url")
+        if raw_url is None or not str(raw_url).strip():
+            raw_url = action.get("text") if action.get("text") is not None else action.get("target")
+        url = str(raw_url or "").replace("\x00", "").strip()
+        if not url:
+            raise ValueError("navigate action requires non-empty 'url'")
+        if len(url) > 2000:
+            raise ValueError(f"navigate action url exceeds 2000 chars (got {len(url)})")
+        low_url = url.lower()
+        if low_url.startswith(("javascript:", "data:")):
+            raise ValueError(f"Unsupported navigate URL scheme: {url[:40]!r}")
+        if "://" not in url and not low_url.startswith(("about:", "chrome:", "file:")):
+            url = f"http://{url}"
+        return [{"type": "navigate", "url": url}]
 
     if atype == "triple_click":
         payload_tc: dict[str, Any] = {
@@ -534,6 +698,19 @@ def _normalize_action_list(
             raise ValueError("type action requires non-empty 'text'")
         if len(text) > 2000:
             raise ValueError(f"type action text exceeds 2000 chars (got {len(text)})")
+        has_x = action.get("x") is not None
+        has_y = action.get("y") is not None
+        if has_x != has_y:
+            raise ValueError("type action requires both 'x' and 'y' when specifying coordinates")
+        if has_x and has_y:
+            return [
+                {
+                    "type": "click",
+                    "x": _clamp_int(action["x"], 0, max_x),
+                    "y": _clamp_int(action["y"], 0, max_y),
+                },
+                {"type": "type", "text": text},
+            ]
         return [{"type": "type", "text": text}]
 
     if atype == "key":
@@ -639,6 +816,229 @@ def _extract_last_pointer_xy(actions: list[dict[str, Any]]) -> tuple[int, int] |
             if "to_x" in act and "to_y" in act:
                 last_xy = (int(act["to_x"]), int(act["to_y"]))
     return last_xy
+
+
+def _extract_action_points(actions: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    """Return all unique target (x, y) coordinates referenced by a normalized action batch."""
+    pts: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+
+    def _add(x: Any, y: Any) -> None:
+        pt = (int(round(float(x))), int(round(float(y))))
+        if pt not in seen:
+            seen.add(pt)
+            pts.append(pt)
+
+    for act in actions:
+        atype = act.get("type")
+        if atype in ("click", "double_click", "triple_click", "clear_field", "scroll"):
+            if act.get("x") is not None and act.get("y") is not None:
+                _add(act["x"], act["y"])
+        elif atype == "drag":
+            if act.get("x") is not None and act.get("y") is not None:
+                _add(act["x"], act["y"])
+            if act.get("to_x") is not None and act.get("to_y") is not None:
+                _add(act["to_x"], act["to_y"])
+    return pts
+
+
+def _is_ctrl_w_action(act: dict[str, Any]) -> bool:
+    """Return True if a normalized (or raw) key action represents ctrl+w."""
+    atype = str(act.get("type") or "").strip().lower()
+    if atype != "key":
+        return False
+    try:
+        tokens = _parse_key_tokens(act)
+    except ValueError:
+        return False
+    return set(tokens) == {"ctrl", "w"}
+
+
+def _apply_ctrl_w_guard(
+    actions: list[dict[str, Any]],
+    *,
+    prior_ctrl_w_count: int = 0,
+) -> tuple[list[dict[str, Any]], list[str], int, bool]:
+    """Guard against ctrl+w spam closing the last Chromium window.
+
+    Allows at most `_MAX_CTRL_W_PER_BATCH` (1) ctrl+w action per batch and emits clear
+    warnings when capped or when ctrl+w is repeated across consecutive turns.
+
+    Returns `(guarded_actions, warnings, batch_ctrl_w_executed, was_capped)`.
+    """
+    guarded: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    kept_ctrl_w = 0
+    dropped_ctrl_w = 0
+
+    for act in actions:
+        if _is_ctrl_w_action(act):
+            if kept_ctrl_w < _MAX_CTRL_W_PER_BATCH:
+                kept_ctrl_w += 1
+                guarded.append(act)
+            else:
+                dropped_ctrl_w += 1
+        else:
+            guarded.append(act)
+
+    was_capped = dropped_ctrl_w > 0
+    if was_capped:
+        warnings.append(
+            f"WARNING: Capped ctrl+w to {_MAX_CTRL_W_PER_BATCH} per batch "
+            f"(dropped {dropped_ctrl_w} extra) to avoid closing the last Chromium window. "
+            "Prefer Alt+Left, navigate(url=...), or clicking the tab bar instead."
+        )
+    if kept_ctrl_w > 0 and prior_ctrl_w_count >= 1:
+        warnings.append(
+            f"WARNING: Repeated ctrl+w detected (total={prior_ctrl_w_count + kept_ctrl_w}) — "
+            "risk of closing the last Chromium window. Prefer Alt+Left, navigate(url=...), "
+            "or clicking a browser tab instead."
+        )
+    return guarded, warnings, kept_ctrl_w, was_capped
+
+
+_NON_STATE_CHANGING_ACTION_TYPES: frozenset[str] = frozenset(
+    {
+        "scroll",
+        "wait",
+        "move",
+        "mousemove",
+        "hover",
+        "screenshot",
+        "navigate",
+        "goto",
+    }
+)
+_PURE_NAV_SINGLE_KEYS: frozenset[str] = frozenset(
+    {
+        "pageup",
+        "pagedown",
+        "home",
+        "end",
+        "up",
+        "down",
+        "left",
+        "right",
+        "esc",
+        "f5",
+    }
+)
+_PURE_NAV_COMBOS: frozenset[frozenset[str]] = frozenset(
+    {
+        frozenset({"alt", "left"}),
+        frozenset({"alt", "right"}),
+        frozenset({"ctrl", "l"}),
+        frozenset({"ctrl", "r"}),
+        frozenset({"ctrl", "tab"}),
+        frozenset({"ctrl", "shift", "tab"}),
+        frozenset({"ctrl", "pageup"}),
+        frozenset({"ctrl", "pagedown"}),
+        frozenset({"ctrl", "0"}),
+        frozenset({"ctrl", "+"}),
+        frozenset({"ctrl", "-"}),
+        frozenset({"ctrl", "="}),
+        *(frozenset({"ctrl", str(i)}) for i in range(1, 10)),
+    }
+)
+
+
+def _is_url_like_text(text: str) -> bool:
+    t = text.strip().lower()
+    if not t:
+        return False
+    return (
+        t.startswith(("http://", "https://", "about:", "chrome:"))
+        or ".local" in t
+        or "localhost:" in t
+    )
+
+
+def _is_pure_url_bar_nav_sequence(actions: list[dict[str, Any]]) -> bool:
+    """Return True if actions are solely a browser URL-bar navigation sequence."""
+    if not actions:
+        return False
+    saw_addr_focus = False
+    saw_url_type = False
+    for act in actions:
+        atype = str(act.get("type") or act.get("action") or "").strip().lower()
+        if not atype and ("key" in act or "keys" in act or "combo" in act):
+            atype = "key"
+        if atype in ("wait", "scroll", "move", "mousemove", "hover", "screenshot", "navigate", "goto"):
+            continue
+        if atype in ("click", "left_click", "triple_click", "tripleclick"):
+            # Address bar in 1280x720 Chromium sits at y <= 90
+            y_val = act.get("y")
+            if y_val is not None and float(y_val) <= 90 and not saw_url_type:
+                saw_addr_focus = True
+                continue
+            return False
+        if atype == "key":
+            try:
+                toks = set(_parse_key_tokens(act))
+            except ValueError:
+                return False
+            if toks == {"ctrl", "l"}:
+                saw_addr_focus = True
+                continue
+            if saw_addr_focus and toks in (
+                {"ctrl", "a"},
+                {"backspace"},
+                {"delete"},
+            ) and not saw_url_type:
+                continue
+            if saw_url_type and toks == {"enter"}:
+                continue
+            if len(toks) == 1 and next(iter(toks)) in _PURE_NAV_SINGLE_KEYS:
+                continue
+            if frozenset(toks) in _PURE_NAV_COMBOS:
+                continue
+            return False
+        if atype == "type":
+            txt = str(act.get("text") or "")
+            if saw_addr_focus and _is_url_like_text(txt):
+                saw_url_type = True
+                continue
+            return False
+        return False
+    return saw_addr_focus and saw_url_type
+
+
+def is_state_changing_action_batch(actions: list[dict[str, Any]]) -> bool:
+    """Classify whether a GUI action batch may mutate application/form state.
+
+    Returns False for pure viewing/navigation batches (`scroll`, `wait`, `move`, `hover`,
+    `screenshot`, `navigate`/`goto`, `Alt+Left`/`Alt+Right`, PageUp/PageDown, or pure
+    URL-bar `ctrl+l` -> `type(url)` -> `enter` navigation).
+    Returns True for interactive/mutating batches (`click`, `double_click`, `triple_click`,
+    `clear_field`, `drag`, `type`, `key` Return/Enter/etc.).
+    """
+    if not actions:
+        return False
+    if _is_pure_url_bar_nav_sequence(actions):
+        return False
+
+    for act in actions:
+        if not isinstance(act, dict):
+            return True
+        raw_type = act.get("type") if act.get("type") is not None else act.get("action")
+        atype = str(raw_type).strip().lower() if raw_type is not None else ""
+        if not atype and ("key" in act or "keys" in act or "combo" in act):
+            atype = "key"
+        if atype in _NON_STATE_CHANGING_ACTION_TYPES:
+            continue
+        if atype == "key":
+            try:
+                toks = _parse_key_tokens(act)
+            except ValueError:
+                return True
+            tok_set = frozenset(toks)
+            if len(toks) == 1 and toks[0] in _PURE_NAV_SINGLE_KEYS:
+                continue
+            if tok_set in _PURE_NAV_COMBOS:
+                continue
+            return True
+        return True
+    return False
 
 
 _DESKTOP_ACTION_RUNNER = r"""
@@ -765,21 +1165,47 @@ for idx, act in enumerate(actions):
         results.append(f'#{idx}:triple_click->{st2 if ok2 else st1}' + ('' if ok3 else f' (ctrl+a:{info3})'))
         continue
 
+    if atype == 'navigate':
+        nav_url = str(act.get('url') or '').strip()
+        if not nav_url:
+            results.append(f'#{idx}:navigate->ERR empty url')
+            failed = True
+            break
+        ok_l, info_l = send_key(['ctrl', 'l'])
+        if not ok_l:
+            results.append(f'#{idx}:navigate(ctrl+l)->{info_l}')
+            failed = True
+            break
+        time.sleep(0.08)
+        ok_u, st_u, _, err_u = post_action({'type': 'type', 'text': nav_url})
+        if not ok_u:
+            results.append(f'#{idx}:navigate(type)->{err_u}')
+            failed = True
+            break
+        time.sleep(0.05)
+        ok_e, info_e = send_key(['enter'])
+        if not ok_e:
+            results.append(f'#{idx}:navigate(enter)->{info_e}')
+            failed = True
+            break
+        results.append(f'#{idx}:navigate->{st_u}')
+        continue
+
     if atype == 'clear_field':
         if 'x' in act and 'y' in act:
-            ok1, _, _, err1 = post_action({'type': 'double_click', 'x': act['x'], 'y': act['y']})
-            time.sleep(0.04)
-            ok2, _, _, err2 = post_action({'type': 'click', 'x': act['x'], 'y': act['y']})
-            if not ok1 and not ok2:
-                results.append(f'#{idx}:clear_field->{err2 or err1}')
+            ok1, _, _, err1 = post_action({'type': 'click', 'x': act['x'], 'y': act['y']})
+            if not ok1:
+                results.append(f'#{idx}:clear_field->{err1}')
                 failed = True
                 break
             time.sleep(0.04)
-        send_key(['ctrl', 'a'])
-        send_key(['backspace'])
-        send_key(['home'])
-        send_key(['shift', 'end'])
-        send_key(['backspace'])
+        ok_a, info_a = send_key(['ctrl', 'a'])
+        time.sleep(0.03)
+        ok_b, info_b = send_key(['backspace'])
+        if not ok_a and not ok_b:
+            results.append(f'#{idx}:clear_field->{info_b or info_a}')
+            failed = True
+            break
         txt = act.get('text')
         if txt:
             time.sleep(0.04)
@@ -1002,26 +1428,23 @@ for idx, act in enumerate(actions):
                 time.sleep(0.03)
                 r = run(['xdotool', 'click', '--repeat', '3', '--delay', '60', btn])
         elif atype == 'clear_field':
-            # Atomic Tkinter/GTK/Qt/browser-safe clear (fixes Linux Tkinter ctrl+a bug).
+            # Reliable Tkinter/GTK/Qt/browser-safe clear using separate xdotool calls
+            # (avoids flaky chained xdotool key invocations and Linux Tkinter ctrl+a quirk).
             r = None
             if 'x' in act and 'y' in act:
                 x, y = str(int(round(act['x']))), str(int(round(act['y'])))
                 r = run(['xdotool', 'mousemove', x, y])
                 if r.returncode == 0:
                     time.sleep(0.03)
-                    r = run(['xdotool', 'click', '--repeat', '3', '--delay', '60', '1'])
-                    time.sleep(0.03)
+                    r = run(['xdotool', 'click', '1'])
+                    time.sleep(0.04)
             if r is None or r.returncode == 0:
-                r = run([
-                    'xdotool',
-                    'key', '--clearmodifiers', 'BackSpace',
-                    'key', '--clearmodifiers', 'Home',
-                    'key', '--clearmodifiers', 'shift+End',
-                    'key', '--clearmodifiers', 'BackSpace',
-                    'key', '--clearmodifiers', 'ctrl+slash',
-                    'key', '--clearmodifiers', 'BackSpace',
-                ])
-            if r.returncode == 0 and act.get('text'):
+                for _ck in ('End', 'shift+Home', 'BackSpace', 'ctrl+slash', 'BackSpace'):
+                    r = run(['xdotool', 'key', '--clearmodifiers', _ck])
+                    if r.returncode != 0:
+                        break
+                    time.sleep(0.02)
+            if r is not None and r.returncode == 0 and act.get('text'):
                 time.sleep(0.03)
                 r = type_text(str(act['text']))
                 if r.returncode == 0:
@@ -1179,9 +1602,14 @@ class GuiController:
             (1280, 720) if gui_mode == "gui_desktop" else (1280, 800)
         )
         self._last_thumb: Image.Image | None = None
+        self._last_raw_img: Image.Image | None = None
         self._last_click_xy: tuple[int, int] | None = None
         self._last_pixel_diff_ratio: float | None = None
+        self._last_roi_diff_ratio: float | None = None
+        self._last_state_changing: bool | None = None
+        self._last_action_metadata: dict[str, Any] = {}
         self._desktop_key_mode: str | None = None
+        self._ctrl_w_count: int = 0
 
     @property
     def last_click_xy(self) -> tuple[int, int] | None:
@@ -1190,6 +1618,18 @@ class GuiController:
     @property
     def last_pixel_diff_ratio(self) -> float | None:
         return self._last_pixel_diff_ratio
+
+    @property
+    def last_roi_diff_ratio(self) -> float | None:
+        return self._last_roi_diff_ratio
+
+    @property
+    def last_state_changing(self) -> bool | None:
+        return self._last_state_changing
+
+    @property
+    def last_action_metadata(self) -> dict[str, Any]:
+        return dict(self._last_action_metadata)
 
     async def screenshot(
         self,
@@ -1230,10 +1670,17 @@ class GuiController:
                 img = ImageOps.exif_transpose(raw_img)
                 orig_w, orig_h = img.size
                 self._last_orig_size = (orig_w, orig_h)
-                new_thumb = _make_thumb(img)
-                if self._last_thumb is not None:
-                    self._last_pixel_diff_ratio = compute_pixel_diff_ratio(self._last_thumb, new_thumb)
-                self._last_thumb = new_thumb
+                new_raw = _make_diff_image(img)
+                if self._last_raw_img is not None:
+                    dual = compute_dual_pixel_diff(
+                        self._last_raw_img,
+                        new_raw,
+                        action_points=None,
+                        orig_size=(orig_w, orig_h),
+                    )
+                    self._last_pixel_diff_ratio = dual["pixel_diff_ratio"]
+                self._last_raw_img = new_raw
+                self._last_thumb = _make_thumb(img)
 
                 crop_origin = (0, 0)
                 crop_size = (orig_w, orig_h)
@@ -1360,23 +1807,61 @@ class GuiController:
         # If the batch consisted solely of {"type": "screenshot"} entries, just take the screenshot.
         if not norm_actions:
             shot = await self.screenshot(crop=crop, grid=grid, max_side=max_side)
-            return ToolResult(
-                text=f"gui_act(screenshot-only): captured screenshot\n{shot.text}",
+            self._last_roi_diff_ratio = None
+            self._last_state_changing = False
+            meta = {
+                "screen_changed": None,
+                "pixel_diff_ratio": self._last_pixel_diff_ratio,
+                "roi_diff_ratio": None,
+                "state_changing": False,
+                "ctrl_w_capped": False,
+                "ctrl_w_count": self._ctrl_w_count,
+            }
+            self._last_action_metadata = dict(meta)
+            out_shot = ToolResult(
+                text=f"gui_act(screenshot-only, state_changing=False): captured screenshot\n{shot.text}",
                 image_data_uri=shot.image_data_uri,
                 image_path=shot.image_path,
                 is_error=shot.is_error,
                 screen_changed=None,
             )
+            setattr(out_shot, "pixel_diff_ratio", self._last_pixel_diff_ratio)
+            setattr(out_shot, "roi_diff_ratio", None)
+            setattr(out_shot, "state_changing", False)
+            setattr(out_shot, "gui_metadata", meta)
+            return out_shot
 
-        has_interactive = any(a.get("type") in INTERACTIVE_ACTION_TYPES for a in norm_actions)
-        prev_thumb = self._last_thumb
+        if self._gui_mode != "gui_desktop" and any(a.get("type") == "navigate" for a in norm_actions):
+            return ToolResult(
+                text="Error: invalid GUI action: 'navigate' is only supported in gui_desktop mode.",
+                is_error=True,
+            )
 
-        batch_click_xy = _extract_last_pointer_xy(norm_actions)
+        guarded_actions, guard_warnings, batch_ctrl_w, ctrl_w_capped = _apply_ctrl_w_guard(
+            norm_actions,
+            prior_ctrl_w_count=self._ctrl_w_count,
+        )
+        self._ctrl_w_count += batch_ctrl_w
+
+        state_changing = is_state_changing_action_batch(guarded_actions)
+        has_interactive = any(a.get("type") in INTERACTIVE_ACTION_TYPES for a in guarded_actions)
+        prev_raw = self._last_raw_img
+
+        action_points = _extract_action_points(guarded_actions)
+        roi_points = list(action_points)
+        if (
+            not roi_points
+            and self._last_click_xy is not None
+            and any(a.get("type") in ("type", "clear_field", "key") for a in guarded_actions)
+        ):
+            roi_points = [self._last_click_xy]
+
+        batch_click_xy = _extract_last_pointer_xy(guarded_actions)
         if batch_click_xy is not None:
             self._last_click_xy = batch_click_xy
 
         payload_obj: dict[str, Any] = {
-            "actions": norm_actions,
+            "actions": guarded_actions,
             "wait_after_ms": wait_clamped,
         }
         if self._gui_mode == "gui_desktop" and self._desktop_key_mode:
@@ -1388,11 +1873,11 @@ class GuiController:
 
         runner = _DESKTOP_ACTION_RUNNER if self._gui_mode == "gui_desktop" else _X11_ACTION_RUNNER
         cmd = f"ACTIONS_B64={shlex.quote(payload_b64)} python3 - <<'PY'\n{runner}\nPY"
-        exec_timeout = max(30, min(150, 15 + len(norm_actions) * 3 + (wait_clamped // 1000)))
+        exec_timeout = max(30, min(150, 15 + len(guarded_actions) * 3 + (wait_clamped // 1000)))
         res = await self._env.exec(command=cmd, timeout_sec=exec_timeout)
 
         action_ok = res.return_code == 0
-        warnings: list[str] = []
+        warnings: list[str] = list(guard_warnings)
         summary = (res.stdout or "").strip()
         if summary:
             try:
@@ -1413,13 +1898,27 @@ class GuiController:
         shot = await self.screenshot(crop=crop, grid=grid, max_side=max_side)
 
         screen_changed: bool | None = None
+        pixel_diff_ratio: float | None = None
+        roi_diff_ratio: float | None = None
         diff_info = ""
-        if prev_thumb is not None and self._last_thumb is not None and not shot.is_error:
-            diff_ratio = compute_pixel_diff_ratio(prev_thumb, self._last_thumb)
-            diff_pct = diff_ratio * 100.0
-            self._last_pixel_diff_ratio = diff_ratio
-            screen_changed = diff_ratio >= _SCREEN_CHANGED_DIFF_RATIO
-            diff_info = f", screen_changed={screen_changed}, pixel_diff_ratio={diff_ratio:.4f}, diff={diff_pct:.2f}%"
+        if prev_raw is not None and self._last_raw_img is not None and not shot.is_error:
+            dual = compute_dual_pixel_diff(
+                prev_raw,
+                self._last_raw_img,
+                action_points=roi_points or None,
+                orig_size=self._last_orig_size,
+            )
+            pixel_diff_ratio = dual["pixel_diff_ratio"]
+            roi_diff_ratio = dual["roi_diff_ratio"]
+            screen_changed = dual["screen_changed"]
+            self._last_pixel_diff_ratio = pixel_diff_ratio
+            self._last_roi_diff_ratio = roi_diff_ratio
+            diff_pct = pixel_diff_ratio * 100.0
+            roi_part = f", roi_diff_ratio={roi_diff_ratio:.4f}" if roi_diff_ratio is not None else ""
+            diff_info = (
+                f", screen_changed={screen_changed}, pixel_diff_ratio={pixel_diff_ratio:.4f}"
+                f"{roi_part}, diff={diff_pct:.2f}%"
+            )
             if not screen_changed and has_interactive:
                 crosshair_hint = (
                     f" Check the red crosshair at ({self._last_click_xy[0]},{self._last_click_xy[1]})"
@@ -1427,18 +1926,39 @@ class GuiController:
                     else ""
                 )
                 warnings.append(
-                    f"WARNING: Screen unchanged (pixel_diff_ratio={diff_ratio:.4f}, diff={diff_pct:.2f}%) — "
-                    f"click likely missed target or wrong tab/focus.{crosshair_hint}; "
+                    f"WARNING: Screen unchanged (pixel_diff_ratio={pixel_diff_ratio:.4f}{roi_part}, "
+                    f"diff={diff_pct:.2f}%) — click likely missed target or wrong tab/focus.{crosshair_hint}; "
                     "crop with grid=true to verify exact coordinates."
                 )
+        else:
+            self._last_roi_diff_ratio = None
 
-        prefix = f"gui_act({len(norm_actions)} action(s), {'ok' if action_ok else 'error'}{diff_info}): {summary}"
+        self._last_state_changing = state_changing
+        meta = {
+            "screen_changed": screen_changed,
+            "pixel_diff_ratio": pixel_diff_ratio,
+            "roi_diff_ratio": roi_diff_ratio,
+            "state_changing": state_changing,
+            "ctrl_w_capped": ctrl_w_capped,
+            "ctrl_w_count": self._ctrl_w_count,
+        }
+        self._last_action_metadata = dict(meta)
+
+        prefix = (
+            f"gui_act({len(guarded_actions)} action(s), {'ok' if action_ok else 'error'}"
+            f"{diff_info}, state_changing={state_changing}): {summary}"
+        )
         lines = [prefix, shot.text]
         lines.extend(warnings)
-        return ToolResult(
+        out = ToolResult(
             text="\n".join(lines),
             image_data_uri=shot.image_data_uri,
             image_path=shot.image_path,
             is_error=(not action_ok or shot.is_error),
             screen_changed=screen_changed,
         )
+        setattr(out, "pixel_diff_ratio", pixel_diff_ratio)
+        setattr(out, "roi_diff_ratio", roi_diff_ratio)
+        setattr(out, "state_changing", state_changing)
+        setattr(out, "gui_metadata", meta)
+        return out

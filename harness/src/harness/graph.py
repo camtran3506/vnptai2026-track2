@@ -1,4 +1,4 @@
-"""Pure-Python async ReAct loop with VNPT rate-limit pacing and error recovery."""
+"""Pure-Python async Role-Routed ReAct + Independent Critic loop for VNPT Track 2 (v5.0.0)."""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +8,7 @@ import re
 import time
 from typing import Any, Awaitable, Callable, TypedDict
 
+import httpx
 from openai import (
     APIConnectionError,
     APIError,
@@ -19,60 +20,129 @@ from openai import (
 )
 
 from .models import (
+    BULK_PROMPT_TOKEN_THRESHOLD,
+    ModelConfig,
+    ModelRoster,
+    StepRole,
     build_completion_kwargs,
+    build_model_roster,
     default_tool_choice_for_model,
     get_context_limit,
+    model_short_name,
+    model_tier,
+    select_model_for_role,
     step_down_reasoning,
 )
-from .ratelimit import RateLimiter
-from .tools import TOOL_SCHEMAS, ToolExecutor
+from .ocr import is_ocr_available
+from .probe import EnvProbe
+from .ratelimit import RateLimiter, RateLimitWaitExceeded
+from .tools import (
+    ToolExecutor,
+    collect_critic_evidence,
+    get_tool_schemas,
+    verify_expected_outputs,
+)
 from .trajectory import (
     DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
+    GUI_SOFT_PROMPT_TOKEN_LIMIT,
     TrajectoryLogger,
     _estimate_chars,
     compact_messages,
     convert_multimodal_tool_messages,
     estimate_messages_tokens,
+    extract_pinned_policy_context,
+    is_protected_policy_message,
 )
 
 SYSTEM_PROMPT = """You are an autonomous agent in a Linux Docker container.
 
 Tools:
-- run_shell(command, timeout_sec): bash (Python, PDF/Office/CSV/JSON CLI tools).
+- run_shell(command, timeout_sec): bash (Python, PDF/Office/CSV/JSON CLI tools). Pre-deployed pure-stdlib helpers live at `/tmp/work/kit_helpers.py` — import `sys.path.insert(0, '/tmp/work'); import kit_helpers as kh` instead of rewriting brittle parsers! Exact key signatures: `kh.http_get(url) -> dict['status','url','headers','body']`, `kh.http_post(url, data) -> dict['status','url','headers','body']` (both auto-attach `/app/.session` cookie; NEVER unpack as 2-tuple!), `kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.read_session`, `kh.read_xlsx`, `kh.write_xlsx_cells`, `kh.parse_date`, `kh.parse_vnd`, `kh.norm_phone`, `kh.detect_vietnamese_encoding`, `kh.decode_vietnamese_bytes`, `kh.check_mojibake`, `kh.save_json`, `kh.save_csv`.
 - read_file(path, start_line, end_line): read UTF-8 text, and natively extract ALL sheets of `.xlsx`/`.xlsm` and all paragraphs/tables of `.docx` (no `openpyxl` needed for reading!).
 - write_file(path, content): write UTF-8 file (creates parent dirs).
 - edit_file(path, old_text, new_text): replace one unique snippet in a UTF-8 file.
 - ocr_files(paths, max_pages_per_pdf): offline CPU Vietnamese OCR for 1–60 scanned PDFs/images in ONE call at 0 vision tokens — returns exact text (or compact index + `/tmp/ocr_batch_*.json` path for multi-file/large dumps to parse with Python), inline `☑`/`☒` checkboxes, and `RED_STAMP`/`HANDWRITTEN` flags.
-- inspect_pdf(path, paths, pages, dpi, force_render): extract text and auto-OCR scanned PDFs offline (returns Vietnamese text or `/tmp/ocr_batch_*.json` path + `☑`/`☒` checkboxes + `RED_STAMP`/`HANDWRITTEN` flags at 0 vision tokens); pass `paths` (up to 6 PDFs) to batch-inspect, or `force_render=true` for a visual contact sheet.
-- view_image(path, paths, max_side, crop, grid): inspect PNG/JPEG (crop [x1,y1,x2,y2], or pass `paths` for a contact-sheet montage).
+- inspect_pdf(path, paths, pages, page_filter, dpi, force_render): extract text and auto-OCR scanned PDFs offline (returns Vietnamese text or `/tmp/ocr_batch_*.json` path + `☑`/`☒` checkboxes + `RED_STAMP`/`HANDWRITTEN` flags at 0 vision tokens); pass `paths` (up to 16 PDFs) + `page_filter` (`"1"`, `"last"`, `"1,last"`, `"all"`) to build a 16-tile contact sheet for multi-doc triage, or `force_render=true` for visual pages.
+- view_image(path, paths, pages, max_side, crop, grid, auto_bands): inspect PNG/JPEG or `.pdf` pages directly (`crop=[x1,y1,x2,y2]`, `auto_bands=true` for dense handwritten receipts/forms, or `paths` for a contact-sheet montage).
 - finish(summary): stop only after required outputs and live state changes are verified.
 
 Rules:
 1. Only final container state (/app/output/*, DB/web/GUI state) is graded—never chat text.
 2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
-3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs, ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` to batch 4–6 PDFs per call instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
-4. Vision/handwriting OCR: rely on `ocr_files` / auto-OCR `inspect_pdf` for printed scans and `☑`/`☒` checkboxes, and STILL call `view_image` (`max_side=1600` or tight `crop=[x1,y1,x2,y2]`) on forms flagged `HANDWRITTEN` or to visually verify narrow `SL` quantity digits and key amounts on target receipts/invoices. Cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals. Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
-5. Spreadsheet/tabular data: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` from each sheet's own header row—never regex with hardcoded column offsets). Preserve existing sheets, styles, and untouched cells.
-6. HTML/web apps (`/app/.session`): inspect HTML/JS structure with ONE short Python script (`html.parser`/regex) to discover routes/forms/API endpoints—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use Python `urllib`/`requests` or `curl -i` without `-L` for POST).
-7. Mutation & side-effect hygiene: NEVER send probe/test emails or create dummy orders in live services. Download and read EVERY email attachment (including `/files/*.pdf` and `lich_ban_dot_xuat_*.pdf`) and policy addendum BEFORE sending ANY irreversible email or POST mutation. NEVER send a 2nd/duplicate/correction email to the same recipient (check the outbox/DB/list page first so you NEVER create duplicates); NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...` before writing. Write ONE clean script (`/tmp/solve.py`) and patch with `edit_file`.
-8. Verification gate: ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/types/encoding, and satisfies all policy clauses (cutoff dates, exclusions, tie-breakers, reason codes).
+3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
+4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
+5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` or `kit_helpers.read_xlsx` / `write_xlsx_cells` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
+6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
+7. Pre-mutation & side-effect hygiene:
+   - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
+   - Snapshot pre-mutation live ERP/DB/email state to `/tmp/pre_state.json` BEFORE sending any mutation.
+   - Compute ALL mutations AND `/app/output/*` (e.g. `answer.json`) in ONE clean `/tmp/solve.py` file (NOT throwaway inline heredocs — write `/tmp/solve.py` via `write_file`, using dynamic header lookup, `ws.max_column`, and aggregate invariant assertions, then execute `python3 /tmp/solve.py` and patch with `edit_file`) BEFORE any irreversible POST/DB write or email send.
+   - If an email/mutation script crashes mid-loop, ALWAYS inspect outbox/live state first and skip already-sent/already-mutated items before retrying!
+   - NEVER recompute diffs from post-mutation ERP views. NEVER send probe/test emails, NEVER create dummy test orders, and NEVER send a 2nd/duplicate/correction email to the same recipient (check the outbox/DB/list page first). NEVER probe or brute-force `/admin`, `/reset`, or `/delete` endpoints. Inspect full POST HTML responses for 2-step confirmation forms (`Xác nhận`). Stage output rewrites in `/tmp/` instead of `rm -rf /app/output/...`.
+8. Early output & verification gate: write valid required output files BEFORE `remaining < 90s` so you never time out with empty outputs. ALWAYS re-read live DB/API/email/GUI state after writes to confirm persistence and zero unintended side effects. Before calling `finish`, verify every output file exists, matches exact schema/value semantics (`<mã>` codes vs filenames, relative vs absolute paths, types/encoding), and satisfies every policy clause (cutoff dates, exclusions, tie-breakers, reason codes).
 """
 
 GUI_SYSTEM_ADDENDUM = """
 GUI Tools:
-- gui_screenshot(max_side, crop, grid): capture screen with optional coordinate-grid overlay and last-click red crosshair. Coordinates are ALWAYS in original screen pixels (never resized image pixels).
-- gui_act(actions): execute deterministic GUI actions in sequence (`click`, `double_click`, `triple_click`, `clear_field`, `type`, `key`, `scroll`, `drag`, `wait`) with a single post-batch screenshot. Returns `screen_changed`, `pixel_diff_ratio`, and `last_click` red crosshair feedback.
+- gui_screenshot(max_side, crop, grid): capture 1:1 native screen with 4-edge coordinate-grid overlay and last-click red crosshair. Coordinates are ALWAYS in original screen pixels (never resized image pixels).
+- gui_act(actions): execute deterministic GUI actions in sequence (`click`, `double_click`, `triple_click`, `clear_field`, `type`, `key`, `scroll`, `drag`, `navigate`/`goto`, `wait`) with a single post-batch screenshot. Returns `screen_changed`, `pixel_diff_ratio`, `roi_diff_ratio`, `state_changing`, and `last_click` red crosshair feedback.
 
 GUI Rules:
 - Use `crop` `[x1,y1,x2,y2]` to read small text, numbers, stamps, or signatures accurately.
-- **ALWAYS batch 2–5 deterministic actions in ONE `gui_act(actions=[...])` call** (e.g., `clear_field` + `clear_field` + `click` Save, or clicking a row + acting/scrolling) instead of emitting 1 action per turn—this cuts 30-step tasks down to ~10 steps and avoids timeouts.
+- **ALWAYS batch 2–5 deterministic actions in ONE `gui_act(actions=[...])` call** instead of 1 action per turn:
+  - Web/Tkinter form fill recipe: `[clear_field(x1,y1,"val1"), clear_field(x2,y2,"val2"), click(combo_x,combo_y), key("Down"), key("Return")]`
+  - Tkinter Tab-chaining recipe: click inside the **white input box** (NEVER on the label text!), then `[click(box1_x,box1_y), clear_field(...), key("Tab"), type("val2"), click(save_x,save_y)]`
+  - Native `<select>` / Tkinter `ttk.Combobox`: ALWAYS use `click` on the dropdown box + `key("Down")` / `key("Up")` + `key("Return")` (never blindly click floating menu coordinates without verifying).
+  - Webmail `Soạn thư` Compose form: click `Soạn thư`, fill Recipient (`Người nhận`), Subject (`Tiêu đề`), and Body (`Nội dung`) by clicking inside each white field, verify with `grid=false` crop BEFORE clicking Send (`Gửi`), and NEVER send duplicate emails.
+- Chromium URL navigation: on `gui_desktop`, use `{"type": "navigate", "url": "http://..."}` (or alias `goto`) to jump directly to known URLs instead of wasting clicks. NEVER spam `ctrl+w` (closing tabs breaks the browser); use `{"type": "key", "key": "Alt+Left"}` to go back!
+- **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, NEVER click Chromium's PDF viewer rotate/zoom toolbar buttons — read it in <=3 steps using `pagedown` + `gui_screenshot(crop=...)`, then immediately return (`Alt+Left` or `navigate`) to the app to execute the UI actions.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
-- Check `screen_changed` and `pixel_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
+- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
 - For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
 """
+
+_CRITIC_SYSTEM_PROMPT = """You are an independent, strict, adversarial pre-finish Critic auditing a worker agent's final outputs and container/live state before submission.
+
+Your job is to catch real defects — NEVER invent hypothetical issues not grounded in the instruction, policy extracts, or evidence below.
+
+Audit these 4 mandatory checklists:
+1. Policy & Calculation Completeness: check EVERY numbered policy/instruction clause — date parsing & boundary intervals (inclusive vs exclusive), priority/exclusion rules, rounding/units, dynamic Excel column coverage (verify aggregate invariants/totals in `/tmp/solve.py`, not just single-row spot checks).
+2. Output Schema & Value Semantics: check exact output filenames, JSON/CSV/XLSX schema keys & types, `<mã>` entity codes vs raw filenames, `.pdf` extensions, relative vs absolute paths, Vietnamese diacritics, and non-null reason codes on refused/rejected rows.
+3. Live Post-State vs Output Reconciliation: reconcile DB/ERP/email/GUI mutations against `/app/output/*` (e.g. `answer.json`) and `/tmp/pre_state.json`. On GUI tasks, check the attached screenshot AND `gui_state_changing_count` — if the task requires GUI edits/submissions and `gui_state_changing_count == 0` or the screenshot shows an unsubmitted/empty form, FAIL immediately!
+4. Source Coverage Completeness: check `uninspected_series` and multi-page scanned PDFs/attachments — if a required numbered file series or referenced attachment was partially skipped, FAIL and list the missing files.
+
+Response format (STRICT):
+- Line 1 MUST be exactly `VERDICT: PASS` or `VERDICT: FAIL`.
+- If `VERDICT: PASS`, add at most 1 concise confirmation line.
+- If `VERDICT: FAIL`, list concrete numbered defects (`1. ...`, `2. ...`) naming the exact file/field/clause and exact surgical fix required. Do NOT suggest re-sending already-sent emails or re-submitting already-persisted writes."""
+
+
+def build_system_prompt(
+    gui_mode: str = "none",
+    *,
+    include_ocr: bool | None = None,
+) -> str:
+    """Build the system prompt, dynamically omitting `ocr_files` guidance when offline OCR is unavailable."""
+    ocr_enabled = is_ocr_available() if include_ocr is None else bool(include_ocr)
+    base = SYSTEM_PROMPT
+    if not ocr_enabled:
+        lines: list[str] = []
+        for line in base.splitlines():
+            if line.strip().startswith("- ocr_files("):
+                continue
+            cleaned = line.replace("`ocr_files`/`inspect_pdf`", "`inspect_pdf`")
+            cleaned = cleaned.replace("call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or ", "call ")
+            cleaned = cleaned.replace("rely on `ocr_files` / auto-OCR `inspect_pdf`", "rely on `inspect_pdf`")
+            cleaned = cleaned.replace("auto-OCR scanned PDFs offline (returns Vietnamese text or `/tmp/ocr_batch_*.json` path + `☑`/`☒` checkboxes + `RED_STAMP`/`HANDWRITTEN` flags at 0 vision tokens); ", "extract embedded PDF text and render visual contact sheets; ")
+            lines.append(cleaned)
+        base = "\n".join(lines) + "\n"
+    if (gui_mode or "none").strip().lower() != "none":
+        return base + GUI_SYSTEM_ADDENDUM
+    return base
+
 
 _CONTEXT_ERROR_HINTS = (
     "context length",
@@ -122,6 +192,14 @@ _MAX_TRANSIENT_RETRIES_PER_MODEL = 2
 _MAX_TEXT_ONLY_RETRIES = 2
 _MAX_LENGTH_RETRIES = 4
 _MAX_FINISH_REJECTIONS = 2
+_MAX_CRITIC_CYCLES = 2
+_MAX_AUDIT_VISION_CROPS = 4
+_CRITIC_MIN_REMAINING_SEC = 50.0
+_UNVERIFIED_MUTATION_MIN_REMAINING_SEC = 25.0
+_BULK_INGEST_TOOL_CHARS_THRESHOLD = 6_000
+_STICKY_FAILOVER_MIN_STEPS = 3
+_STICKY_FAILOVER_COOLDOWN_SEC = 45.0
+_GUI_X11_DEESCALATE_PROGRESS_STEPS = 4
 _CONSECUTIVE_TOOL_ERRORS_ESCALATE = 3
 _REPEATED_ERROR_SIG_ESCALATE = 3
 _GUI_NEAR_CLICK_RADIUS_PX = 12
@@ -143,6 +221,7 @@ _SOFT_JSON_ERROR_RE = re.compile(
 _HTTP_MUTATION_RE = re.compile(
     r"(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--request\s+(?:POST|PUT|DELETE|PATCH)|"
     r"\b(?:requests|httpx|session)\.(?:post|put|delete|patch)\s*\(|"
+    r"\b(?:http_post|build_form_mutation)\s*\(|"
     r"\bmethod\s*=\s*['\"](?:POST|PUT|DELETE|PATCH)['\"]|"
     r"\bcurl\b[^\n]*(?:\s-d\s|\s--data(?:-(?:raw|binary|urlencode))?\s|\s-F\s))",
     re.IGNORECASE,
@@ -156,10 +235,27 @@ _EMAIL_MUTATION_RE = re.compile(
     r"\b(?:smtplib|sendmail|send_message|SMTP_SSL)\b|\bmail\s+-s\b",
     re.IGNORECASE,
 )
-_VERIFY_SHELL_RE = re.compile(
-    r"\b(?:SELECT|PRAGMA|GET|verify|check|status|inspect|cat|head|tail|ls|stat|jq|grep|sqlite3|curl|requests\.get|httpx\.get|urlopen)\b",
+_LIVE_VERIFY_SHELL_RE = re.compile(
+    r"(?:\b(?:SELECT\s+|PRAGMA\s+|sqlite3\b|psql\b|mysql\b|imaplib\b|poplib\b|http_get\s*\(|"
+    r"requests\.get\s*\(|httpx\.get\s*\(|urlopen\s*\()|"
+    r"\bcurl\b[^\n]*https?://|"
+    r"https?://[^\s'\"]+(?:/list|/outbox|/sent|/inbox|/orders|/inventory|/verify|/status|/api/))",
     re.IGNORECASE,
 )
+_SOLVE_OR_MUTATION_SCRIPT_RE = re.compile(
+    r"(?:/tmp/solve\.py|pre_state\.json|http_post|requests\.post|smtplib|UPDATE\s+\S+\s+SET|INSERT\s+INTO)",
+    re.IGNORECASE,
+)
+_FORM_INSPECT_RE = re.compile(
+    r"(?:<form\b|parse_html|build_form_mutation|pre_state\.json|action=['\"]/)",
+    re.IGNORECASE,
+)
+_POLICY_COMPLEXITY_RE = re.compile(
+    r"(?:quy\s+chế|quy_che|phụ\s+lục|phu_luc|loại\s+trừ|ngoại\s+lệ|ưu\s+tiên|"
+    r"đối\s+chiếu|công\s+thức|reason_code|ma_ly_do|gửi\s+email|gửi\s+thư|erp\.local|mail\.local)",
+    re.IGNORECASE,
+)
+_CRITIC_VERDICT_RE = re.compile(r"VERDICT\s*:\s*(PASS|FAIL)\b", re.IGNORECASE)
 
 
 class AgentState(TypedDict):
@@ -213,8 +309,47 @@ def _extract_error_info(exc: Exception) -> tuple[int | None, str | None, str, st
     return status_code, error_code, error_message, response_id
 
 
-def _is_auth_or_key_error(status_code: int | None, error_code: str | None, msg: str) -> bool:
+_UPSTREAM_TRANSIENT_401_HINTS = (
+    "litellm",
+    "openaiexception",
+    "provided: none",
+    "incorrect api key provided: none",
+)
+
+
+def _is_transient_upstream_401(
+    status_code: int | None,
+    error_code: str | None,
+    msg: str,
+    *,
+    step: int = 0,
+) -> bool:
+    """Detect transient upstream LiteLLM/gateway 401 hiccups (not a bad team virtual key)."""
+    if status_code != 401:
+        return False
+    code_l = (error_code or "").lower()
+    msg_l = msg.lower()
+    # Explicit team-key / policy rejections remain fatal auth errors.
+    if code_l == "policy_service_error" or (error_code == "IDG-00000418" and "virtual key" in msg_l):
+        return False
+    if any(hint in msg_l for hint in _UPSTREAM_TRANSIENT_401_HINTS):
+        return True
+    # Earlier turns already succeeded with the same key -> mid-trial 401 is an upstream hiccup.
+    if step > 0:
+        return True
+    return False
+
+
+def _is_auth_or_key_error(
+    status_code: int | None,
+    error_code: str | None,
+    msg: str,
+    *,
+    step: int = 0,
+) -> bool:
     if status_code is not None and status_code >= 500:
+        return False
+    if _is_transient_upstream_401(status_code, error_code, msg, step=step):
         return False
     code_l = (error_code or "").lower()
     msg_l = msg.lower()
@@ -237,12 +372,28 @@ def _is_model_unavailable_error(status_code: int | None, error_code: str | None,
 
 
 def _is_context_error(status_code: int | None, error_code: str | None, msg: str) -> bool:
+    if status_code == 429:
+        return False
     msg_l = msg.lower()
     if any(hint in msg_l for hint in _CONTEXT_ERROR_HINTS):
         return True
     if status_code == 400 and (error_code or "").lower() == "bad_request":
         return True
     return False
+
+
+def _make_empty_choices_error(client: Any, message: str) -> InternalServerError:
+    """Build a valid InternalServerError with a real httpx.Response (openai>=3.x requires response.request)."""
+    raw_url = str(getattr(client, "base_url", "") or "http://localhost").rstrip("/")
+    if not raw_url.startswith(("http://", "https://")):
+        raw_url = "http://localhost"
+    req = httpx.Request("POST", f"{raw_url}/chat/completions")
+    resp = httpx.Response(500, request=req)
+    return InternalServerError(
+        message,
+        response=resp,
+        body={"error": {"code": "empty_choices", "message": "Empty choices"}},
+    )
 
 
 def _is_multimodal_tool_error(msg: str) -> bool:
@@ -315,8 +466,18 @@ def _compute_rate_limit_wait(
 
 
 def _has_invalid_tool_call_json(tool_calls: list[dict[str, Any]]) -> bool:
+    """Return True if any tool_call has malformed JSON OR is missing required args due to length truncation."""
+    _REQUIRED_TOOL_ARGS: dict[str, tuple[str, ...]] = {
+        "write_file": ("path", "content"),
+        "edit_file": ("path", "old_text", "new_text"),
+        "run_shell": ("command",),
+        "read_file": ("path",),
+        "finish": ("summary",),
+    }
     for tc in tool_calls:
-        raw = (tc.get("function") or {}).get("arguments")
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw = fn.get("arguments")
         if not isinstance(raw, str):
             return True
         try:
@@ -325,6 +486,11 @@ def _has_invalid_tool_call_json(tool_calls: list[dict[str, Any]]) -> bool:
             return True
         if not isinstance(parsed, dict):
             return True
+        req_keys = _REQUIRED_TOOL_ARGS.get(name)
+        if req_keys:
+            for k in req_keys:
+                if k not in parsed or parsed[k] is None:
+                    return True
     return False
 
 
@@ -338,10 +504,13 @@ def _is_mutation_shell_command(cmd: str) -> bool:
     return False
 
 
-def _is_verification_shell_command(cmd: str) -> bool:
+def _is_live_verification_shell_command(cmd: str) -> bool:
+    """Return True ONLY for live DB/HTTP/service verification queries, NOT local file reads (cat/ls/head)."""
     if not cmd:
         return False
-    return bool(_VERIFY_SHELL_RE.search(cmd))
+    if _is_mutation_shell_command(cmd):
+        return False
+    return bool(_LIVE_VERIFY_SHELL_RE.search(cmd))
 
 
 def _extract_error_signature(tool_name: str, result_text: str, is_error: bool) -> str | None:
@@ -433,7 +602,7 @@ def _adapt_reasoning_for_model(short_name: str, reasoning: str) -> str:
     norm = (reasoning or "off").strip().lower()
     if norm in {"", "off", "false", "0", "none"}:
         return "off"
-    if short_name == "v-pro":
+    if model_tier(short_name) == "pro":
         if norm in {"low", "medium", "xhigh"}:
             return norm
         return "medium"
@@ -444,7 +613,7 @@ def _reasoning_rank(short_name: str, reasoning: str) -> int:
     norm = (reasoning or "off").strip().lower()
     if norm in {"", "off", "false", "0", "none"}:
         return 0
-    if short_name == "v-pro":
+    if model_tier(short_name) == "pro":
         return {"low": 1, "medium": 2, "xhigh": 3, "on": 2}.get(norm, 2)
     return 1
 
@@ -478,6 +647,167 @@ def _append_step_notice(msg: dict[str, Any], notice: str) -> None:
         msg["content"] = f"{content}{notice}"
     elif isinstance(content, list):
         content.append({"type": "text", "text": notice.strip()})
+
+
+def _build_effective_roster(
+    *,
+    model_roster: ModelRoster | None,
+    full_model_id: str,
+    primary_model: tuple[str, str] | None,
+    flash_model: tuple[str, str] | None,
+    escalation_model: tuple[str, str] | None,
+    long_context_model: tuple[str, str] | None,
+    fallbacks: list[tuple[str, str]],
+) -> ModelRoster:
+    if model_roster is not None and model_roster.allowed:
+        return model_roster
+    fids: list[str] = []
+    seen: set[str] = set()
+
+    def _add(fid: str | None) -> None:
+        if not fid:
+            return
+        clean = fid.strip()
+        if clean and clean.lower() not in seen:
+            seen.add(clean.lower())
+            fids.append(clean)
+
+    if primary_model is not None:
+        _add(primary_model[0])
+    _add(full_model_id)
+    for fid, _ in fallbacks:
+        _add(fid)
+    if escalation_model is not None:
+        _add(escalation_model[0])
+    if flash_model is not None:
+        _add(flash_model[0])
+    if long_context_model is not None:
+        _add(long_context_model[0])
+
+    return build_model_roster(",".join(fids), fallback_model_id=full_model_id)
+
+
+def _extract_finish_summary(raw_args: str) -> str:
+    try:
+        parsed = json.loads(raw_args)
+        if isinstance(parsed, dict):
+            return str(parsed.get("summary") or "").strip()
+    except Exception:
+        pass
+    return raw_args.strip()[:500]
+
+
+def _parse_critic_verdict(text: str | None) -> tuple[bool, str]:
+    """Parse Critic output -> (passed: bool, feedback: str)."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True, ""
+    m = _CRITIC_VERDICT_RE.search(cleaned)
+    if m:
+        verdict = m.group(1).upper()
+        if verdict == "PASS":
+            return True, cleaned
+        return False, cleaned
+    # Fallback: if first line contains FAIL, treat as FAIL; otherwise pass cleanly.
+    first_line = cleaned.splitlines()[0].upper()
+    if "FAIL" in first_line and "PASS" not in first_line:
+        return False, cleaned
+    return True, cleaned
+
+
+def _format_critic_user_message(
+    *,
+    instruction: str,
+    finish_summary: str,
+    pinned_policy: str,
+    evidence: dict[str, Any],
+    action_log: list[str],
+    gui_mode: str,
+    gui_act_count: int,
+    gui_state_changing_count: int,
+    latest_gui_screenshot: str | None,
+) -> Any:
+    sections: list[str] = []
+    if instruction.strip():
+        sections.append(f"## Task Instruction\n{instruction.strip()[:6000]}")
+    if pinned_policy.strip():
+        sections.append(f"## Pinned Policy & Data Extracts\n{pinned_policy.strip()[:10000]}")
+    if finish_summary:
+        sections.append(f"## Worker finish(summary)\n{finish_summary[:2000]}")
+
+    if gui_mode != "none":
+        gui_lines = [
+            f"gui_mode={gui_mode}",
+            f"gui_act_calls={gui_act_count}",
+            f"gui_state_changing_count={gui_state_changing_count}",
+        ]
+        if gui_state_changing_count == 0:
+            gui_lines.append(
+                "WARNING: 0 state-changing GUI actions succeeded! Verify whether the task required GUI mutations."
+            )
+        sections.append("## GUI State Summary\n" + "\n".join(gui_lines))
+
+    if action_log:
+        sections.append("## Worker Action & Mutation Log (recent)\n" + "\n".join(action_log[-25:]))
+
+    layer1_report = str(evidence.get("layer1_report") or "").strip()
+    if layer1_report:
+        sections.append(f"## Layer-1 Deterministic Verifier\n{layer1_report[:2000]}")
+
+    uninspected = evidence.get("uninspected_series") or {}
+    if isinstance(uninspected, dict) and uninspected:
+        un_lines = []
+        for pat, missing in sorted(uninspected.items()):
+            sample = ", ".join(missing[:8])
+            more = f" (+{len(missing) - 8} more)" if len(missing) > 8 else ""
+            un_lines.append(f"- {pat}: {len(missing)} uninspected ({sample}{more})")
+        sections.append("## Uninspected Numbered File Series\n" + "\n".join(un_lines))
+
+    solve_py = str(evidence.get("solve_py") or "").strip()
+    if solve_py:
+        sections.append(f"## /tmp/solve.py\n```python\n{solve_py[:7000]}\n```")
+
+    facts_md = str(evidence.get("facts_md") or "").strip()
+    if facts_md:
+        sections.append(f"## /tmp/facts.md\n{facts_md[:3000]}")
+
+    pre_state = str(evidence.get("pre_state") or "").strip()
+    if pre_state:
+        sections.append(f"## /tmp/pre_state.json\n{pre_state[:3000]}")
+
+    out_files = evidence.get("output_files") or []
+    if out_files:
+        listing = ", ".join(
+            f"{item.get('path')} ({item.get('size', '?')}B)"
+            for item in out_files[:40]
+            if isinstance(item, dict)
+        )
+        sections.append(f"## /app/output Files\n{listing}")
+
+    previews = evidence.get("output_previews") or {}
+    if isinstance(previews, dict) and previews:
+        prev_blocks: list[str] = []
+        used = 0
+        for fpath, body in previews.items():
+            snippet = str(body or "")
+            if not snippet:
+                continue
+            rem = max(0, 10_000 - used)
+            if rem <= 200:
+                break
+            chunk = snippet[:rem]
+            prev_blocks.append(f"### {fpath}\n{chunk}")
+            used += len(chunk)
+        if prev_blocks:
+            sections.append("## /app/output Previews\n" + "\n\n".join(prev_blocks))
+
+    body_text = "\n\n".join(sections) if sections else "No output artifacts collected."
+    if latest_gui_screenshot:
+        return [
+            {"type": "text", "text": body_text},
+            {"type": "image_url", "image_url": {"url": latest_gui_screenshot}},
+        ]
+    return body_text
 
 
 class _AgentLoop:
@@ -549,14 +879,54 @@ def build_agent_graph(
     long_context_model: tuple[str, str] | None = None,
     tool_choice_explicit: bool = False,
     gui_mode: str = "none",
+    primary_model: tuple[str, str] | None = None,
+    flash_model: tuple[str, str] | None = None,
+    model_roster: ModelRoster | None = None,
+    env_probe: EnvProbe | None = None,
+    instruction: str = "",
 ) -> _AgentLoop:
-    """Build the pure-Python async ReAct loop for one trial."""
+    """Build the pure-Python async Role-Routed ReAct + Independent Critic loop for one trial."""
     fallbacks = list(fallback_models or [])
-    active_tool_schemas = tool_schemas if tool_schemas is not None else TOOL_SCHEMAS
-    is_gui = (gui_mode or "none").strip().lower() != "none"
-    base_model_id = full_model_id
-    base_short_name = short_name
+    norm_gui_mode = (gui_mode or "none").strip().lower()
+    is_gui = norm_gui_mode != "none"
+    is_gui_desktop = norm_gui_mode == "gui_desktop"
+    is_gui_x11 = norm_gui_mode == "gui_x11"
+
+    active_tool_schemas = (
+        tool_schemas
+        if tool_schemas is not None
+        else get_tool_schemas(norm_gui_mode, include_ocr=is_ocr_available())
+    )
+    roster = _build_effective_roster(
+        model_roster=model_roster,
+        full_model_id=full_model_id,
+        primary_model=primary_model,
+        flash_model=flash_model,
+        escalation_model=escalation_model,
+        long_context_model=long_context_model,
+        fallbacks=fallbacks,
+    )
+    effective_escalation_model = (
+        escalation_model
+        if escalation_model is not None
+        else (roster.pro if model_roster is not None else None)
+    )
+    effective_flash_model = flash_model or roster.flash
+    effective_long_context_model = long_context_model or roster.long_context or effective_flash_model
+
+    base_model_id = primary_model[0] if primary_model is not None else full_model_id
+    base_short_name = primary_model[1] if primary_model is not None else short_name
     base_reasoning = reasoning
+    base_tier = model_tier(base_model_id)
+    allow_any_failover = bool(fallbacks) or (model_roster is not None and len(roster.allowed) > 1 and fallback_models is None)
+
+    # Effective instruction text for policy-complexity & Critic evidence
+    effective_instruction = (instruction or "").strip()
+    high_policy_complexity = (
+        len(_POLICY_COMPLEXITY_RE.findall(effective_instruction)) >= 2
+        or len(re.findall(r"(?m)^\s*\d+[\.\)]\s+", effective_instruction)) >= 3
+    )
+
     warned_180 = False
     warned_90 = False
     warned_45 = False
@@ -567,12 +937,55 @@ def build_agent_graph(
     consecutive_unchanged_gui_steps = 0
     consecutive_tool_errors = 0
     finish_rejections = 0
+
+    # Calibrated unverified_mutation state ("gui" | "service" | None)
     unverified_mutation = False
+    unverified_mutation_kind: str | None = None
     post_write_nudged = False
-    pre_finish_audited = False
+
+    # Two-layer pre-finish Critic state
+    critic_cycles = 0
+    audit_patching_active = False
+    audit_vision_crops_used = 0
+    critic_enabled = (
+        effective_escalation_model is not None
+        and model_tier(effective_escalation_model[0]) == "pro"
+        and (
+            bool(effective_instruction)
+            or model_roster is not None
+            or env_probe is not None
+            or escalation_model is not None
+        )
+    )
+
+    # Escalation & GUI hysteresis state
     escalated = False
     deescalate_after_progress = False
     pro_progress_steps = 0
+    gui_escalation_count = 0
+    gui_pinned_pro = False
+    gui_interactive_progress_steps = 0
+    gui_act_total_count = 0
+    gui_state_changing_count = 0
+    latest_gui_screenshot: str | None = None
+
+    # Sticky 429 failover state (prevents 1-step v-swift <-> v-pro ping-pong)
+    sticky_failover_model: tuple[str, str] | None = None
+    sticky_failover_reasoning: str = "off"
+    sticky_failover_max_tokens: int | None = None
+    sticky_failover_until_step: int = -1
+    sticky_failover_until_ts: float = 0.0
+
+    # Dynamic step-role classification signals
+    seen_policy_or_data_reads = 0
+    last_turn_tool_chars = 0
+    last_turn_was_readonly_ingest = False
+    last_turn_had_image = False
+    last_turn_was_local_non_gui = False
+    next_turn_role_hint: StepRole | None = None
+    worker_action_log: list[str] = []
+    last_inline_calc_script: str = ""
+
     switched_long_context = False
     tool_choice_relaxed_global = False
     view_image_counts: dict[str, int] = {}
@@ -583,9 +996,47 @@ def build_agent_graph(
     def _next_tool_choice_for(next_short: str, current_choice: str) -> str:
         if tool_choice_relaxed_global:
             return "auto"
+        if model_tier(next_short) == "flash" and active_tool_schemas:
+            return "required"
         if tool_choice_explicit:
             return current_choice
         return default_tool_choice_for_model(next_short, None)
+
+    def _is_sticky_failover_active(step_idx: int) -> bool:
+        if sticky_failover_model is None:
+            return False
+        now = time.monotonic()
+        if step_idx < sticky_failover_until_step:
+            return True
+        if sticky_failover_until_ts > 0.0 and now < sticky_failover_until_ts:
+            return True
+        return False
+
+    def _set_sticky_failover(
+        fid: str,
+        sn: str,
+        step_idx: int,
+        *,
+        r_override: str,
+        mt_override: int | None,
+    ) -> None:
+        nonlocal sticky_failover_model, sticky_failover_reasoning
+        nonlocal sticky_failover_max_tokens, sticky_failover_until_step, sticky_failover_until_ts
+        sticky_failover_model = (fid, sn)
+        sticky_failover_reasoning = r_override
+        sticky_failover_max_tokens = mt_override
+        sticky_failover_until_step = step_idx + _STICKY_FAILOVER_MIN_STEPS
+        sticky_failover_until_ts = (
+            time.monotonic() + _STICKY_FAILOVER_COOLDOWN_SEC
+            if backoff_base_sec > 0.0
+            else 0.0
+        )
+
+    def _clear_sticky_failover() -> None:
+        nonlocal sticky_failover_model, sticky_failover_until_step, sticky_failover_until_ts
+        sticky_failover_model = None
+        sticky_failover_until_step = -1
+        sticky_failover_until_ts = 0.0
 
     def _try_escalate(
         state: AgentState,
@@ -596,10 +1047,11 @@ def build_agent_graph(
         temporary: bool = False,
     ) -> dict[str, Any]:
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
+        nonlocal gui_escalation_count, gui_pinned_pro, gui_interactive_progress_steps
         nonlocal consecutive_dup_steps, consecutive_tool_errors, consecutive_unchanged_gui_steps
-        if escalation_model is None:
+        if effective_escalation_model is None:
             return {}
-        esc_fid, esc_short = escalation_model
+        esc_fid, esc_short = effective_escalation_model
         active_fid = state.get("active_model_id") or full_model_id
         active_reasoning = (
             state["reasoning_override"] if state["reasoning_override"] is not None else reasoning
@@ -608,8 +1060,8 @@ def build_agent_graph(
             state["max_tokens_override"] if state.get("max_tokens_override") is not None else max_tokens
         )
 
-        # In GUI mode with a fast base model (e.g. v-swift -> v-pro), cap stuck
-        # escalations at v-pro(low) so routine GUI clicks never burn medium-reasoning budgets.
+        # In GUI mode with a fast base model (gui_x11: v-swift -> v-pro), cap stuck
+        # escalations at v-pro(low). Never de-escalate on gui_desktop or after 2 escalations on gui_x11.
         gui_stuck_reason = reason in {
             "gui_no_screen_change",
             "gui_abab_loop",
@@ -619,7 +1071,10 @@ def build_agent_graph(
         }
         if is_gui and base_model_id != esc_fid and gui_stuck_reason:
             target_override = "low"
-            temporary = True
+            if is_gui_desktop or gui_pinned_pro:
+                temporary = False
+            elif is_gui_x11:
+                temporary = True
 
         if active_fid == esc_fid:
             if is_gui and base_model_id != esc_fid and gui_stuck_reason:
@@ -637,6 +1092,7 @@ def build_agent_graph(
             if _reasoning_rank(esc_short, active_reasoning) >= _reasoning_rank(esc_short, target_reasoning):
                 return {}
             escalated = True
+            _clear_sticky_failover()
             consecutive_dup_steps = 0
             consecutive_tool_errors = 0
             consecutive_unchanged_gui_steps = 0
@@ -649,7 +1105,7 @@ def build_agent_graph(
                 message=f"Reasoning escalated {active_reasoning} -> {target_reasoning}",
             )
             esc_out: dict[str, Any] = {"reasoning_override": target_reasoning}
-            if esc_short == "v-pro" and active_mt is not None and int(active_mt) < 12288:
+            if model_tier(esc_short) == "pro" and active_mt is not None and int(active_mt) < 12288:
                 esc_out["max_tokens_override"] = 12288
             return esc_out
 
@@ -658,7 +1114,19 @@ def build_agent_graph(
         raw_target = target_override if target_override is not None else escalation_reasoning
         target_reasoning = _adapt_reasoning_for_model(esc_short, raw_target)
         escalated = True
-        deescalate_after_progress = temporary and (base_model_id != esc_fid)
+        _clear_sticky_failover()
+
+        if is_gui_x11:
+            gui_escalation_count += 1
+            gui_interactive_progress_steps = 0
+            if gui_escalation_count >= 2:
+                gui_pinned_pro = True
+                temporary = False
+        elif is_gui_desktop:
+            gui_pinned_pro = True
+            temporary = False
+
+        deescalate_after_progress = temporary and (base_model_id != esc_fid) and not gui_pinned_pro
         pro_progress_steps = 0
         consecutive_dup_steps = 0
         consecutive_tool_errors = 0
@@ -670,7 +1138,11 @@ def build_agent_graph(
             step=step_idx,
             model=active_fid,
             error_type=f"escalate:{reason}",
-            message=f"Escalating {active_fid} -> {esc_fid} (reasoning={target_reasoning})",
+            message=(
+                f"Escalating {active_fid} -> {esc_fid} (reasoning={target_reasoning}"
+                + (", pinned=True" if gui_pinned_pro else "")
+                + ")"
+            ),
         )
         esc_out = {
             "active_model_id": esc_fid,
@@ -678,19 +1150,20 @@ def build_agent_graph(
             "reasoning_override": target_reasoning,
             "active_tool_choice": next_tc,
         }
-        if esc_short == "v-pro" and active_mt is not None and int(active_mt) < 12288:
+        if model_tier(esc_short) == "pro" and active_mt is not None and int(active_mt) < 12288:
             esc_out["max_tokens_override"] = 12288
         return esc_out
 
     def _deescalate_to_base(state: AgentState, reason: str, step_idx: int) -> dict[str, Any]:
-        nonlocal escalated, deescalate_after_progress, pro_progress_steps
+        nonlocal escalated, deescalate_after_progress, pro_progress_steps, gui_interactive_progress_steps
         nonlocal consecutive_dup_steps, consecutive_tool_errors, consecutive_unchanged_gui_steps
         active_fid = state.get("active_model_id") or full_model_id
-        if active_fid == base_model_id:
+        if active_fid == base_model_id or is_gui_desktop or gui_pinned_pro or audit_patching_active:
             return {}
         escalated = False
         deescalate_after_progress = False
         pro_progress_steps = 0
+        gui_interactive_progress_steps = 0
         consecutive_dup_steps = 0
         consecutive_tool_errors = 0
         consecutive_unchanged_gui_steps = 0
@@ -716,12 +1189,24 @@ def build_agent_graph(
         *,
         prefer_higher_context_than: int | None = None,
         allow_long_context: bool = False,
+        allow_flash: bool = False,
+        forbid_swift: bool = False,
     ) -> tuple[str, str] | None:
-        candidates = [(fid, sn) for fid, sn in fallbacks if fid not in tried_models]
+        candidates = [
+            (fid, sn)
+            for fid, sn in fallbacks
+            if fid not in tried_models
+            and (allow_flash or model_tier(fid) != "flash")
+            and (not forbid_swift or model_tier(fid) != "swift")
+        ]
         if prefer_higher_context_than is not None:
             pool = list(candidates)
-            if long_context_model is not None and long_context_model[0] not in tried_models and long_context_model not in pool:
-                pool.append(long_context_model)
+            if (
+                effective_long_context_model is not None
+                and effective_long_context_model[0] not in tried_models
+                and effective_long_context_model not in pool
+            ):
+                pool.append(effective_long_context_model)
             larger = [
                 (fid, sn)
                 for fid, sn in pool
@@ -730,9 +1215,346 @@ def build_agent_graph(
             return larger[0] if larger else None
         if candidates:
             return candidates[0]
-        if allow_long_context and long_context_model is not None and long_context_model[0] not in tried_models:
-            return long_context_model
+        if (
+            allow_flash
+            and effective_flash_model is not None
+            and effective_flash_model[0] not in tried_models
+        ):
+            return effective_flash_model
+        if (
+            allow_long_context
+            and effective_long_context_model is not None
+            and effective_long_context_model[0] not in tried_models
+        ):
+            return effective_long_context_model
         return None
+
+    def _pick_rate_limit_switch_candidate(
+        *,
+        current_fid: str,
+        tried_models: set[str],
+        est_tokens: int,
+        current_role: StepRole,
+        allow_failover_to_swift: bool,
+    ) -> tuple[str, str, str, int | None] | None:
+        """Pick an alternate allowed tier with headroom when current tier is rate-limited/waiting."""
+        if (
+            current_role == "critic"
+            or audit_patching_active
+            or current_role == "pre_mutation_check"
+            or is_gui_desktop
+            or (escalated and model_tier(current_fid) == "pro")
+        ):
+            return None
+        if not allow_any_failover:
+            return None
+
+        allow_flash = current_role in ("cli_routine", "bulk_ingest") and not is_gui and not escalated
+        forbid_swift = (not allow_failover_to_swift) and (model_tier(current_fid) == "pro")
+
+        pool_pairs: list[tuple[str, str]] = []
+        seen_ids: set[str] = {current_fid} | set(tried_models)
+
+        def _push(pair: tuple[str, str] | None) -> None:
+            if pair is None:
+                return
+            fid, sn = pair
+            if fid in seen_ids:
+                return
+            t = model_tier(fid)
+            if t == "flash" and not allow_flash:
+                return
+            if t == "swift" and forbid_swift:
+                return
+            seen_ids.add(fid)
+            pool_pairs.append((fid, sn))
+
+        # Prefer flash offload first on routine/bulk_ingest when available; otherwise fallbacks
+        if allow_flash and effective_flash_model is not None and (
+            model_roster is not None or flash_model is not None
+        ):
+            _push(effective_flash_model)
+        for pair in fallbacks:
+            _push(pair)
+        if not pool_pairs and allow_flash:
+            _push(effective_flash_model)
+
+        if not pool_pairs:
+            return None
+
+        candidate_ids = [fid for fid, _ in pool_pairs]
+        if rate_limiter is not None and hasattr(rate_limiter, "pick_available_model"):
+            chosen_fid = rate_limiter.pick_available_model(
+                candidate_ids[0],
+                candidate_ids[1:],
+                est_tokens,
+                max_acceptable_wait=2.0,
+            )
+        else:
+            chosen_fid = candidate_ids[0]
+
+        chosen_sn = next((sn for fid, sn in pool_pairs if fid == chosen_fid), model_short_name(chosen_fid))
+        chosen_tier = model_tier(chosen_fid)
+        if chosen_tier == "pro":
+            next_r = "low"
+            next_mt = max(max_tokens or 8192, 12288)
+        else:
+            next_r = "off"
+            next_mt = max_tokens
+        return chosen_fid, chosen_sn, next_r, next_mt
+
+    def _classify_step_role(
+        state: AgentState,
+        messages: list[dict[str, Any]],
+        est_prompt_tokens: int,
+    ) -> tuple[StepRole, bool]:
+        """Classify the current ReAct turn into a StepRole and whether role-based routing applies.
+
+        Returns (role, should_apply_role_router).
+        """
+        if audit_patching_active:
+            return "pre_mutation_check", False
+        if is_gui_desktop:
+            # Keep gui_desktop 100% on v-pro(low) from step 0 (zero v-swift blind clicks/hallucinations).
+            return "gui_grounding", (roster.pro is not None)
+        if is_gui_x11:
+            return "gui_grounding", False
+
+        # Non-GUI: determine role dynamically
+        if next_turn_role_hint == "pre_mutation_check":
+            return "pre_mutation_check", (roster.pro is not None and not escalated)
+        if next_turn_role_hint == "logic_synthesis":
+            return "logic_synthesis", (roster.pro is not None and not escalated)
+
+        if (
+            est_prompt_tokens > BULK_PROMPT_TOKEN_THRESHOLD
+            and roster.flash is not None
+            and not escalated
+        ):
+            return "bulk_ingest", True
+
+        if (
+            not escalated
+            and last_turn_was_readonly_ingest
+            and not last_turn_had_image
+            and last_turn_tool_chars > _BULK_INGEST_TOOL_CHARS_THRESHOLD
+            and roster.flash is not None
+        ):
+            return "bulk_ingest", True
+
+        # Routine CLI step: use role router when multi-tier roster is present and base is not explicitly v-pro
+        can_route_routine = (
+            not escalated
+            and base_tier != "pro"
+            and (roster.flash is not None or roster.swift is not None)
+        )
+        return "cli_routine", can_route_routine
+
+    async def _run_layer2_critic(
+        state: AgentState,
+        messages: list[dict[str, Any]],
+        finish_summary: str,
+        *,
+        layer1_already_ran: bool,
+        layer1_report: str = "",
+    ) -> tuple[bool, str, dict[str, Any] | None]:
+        """Run 1 compact fresh-context v-pro(low) Critic call.
+
+        Returns (passed: bool, feedback: str, critic_log_entry: dict | None).
+        """
+        if roster.pro is None:
+            return True, "", None
+
+        rem_now = time_budget_sec - (time.monotonic() - started_at)
+        if rem_now < _CRITIC_MIN_REMAINING_SEC:
+            return True, "", None
+
+        critic_instruction = effective_instruction
+        if not critic_instruction:
+            for msg in messages:
+                if msg.get("role") == "user":
+                    raw_c = msg.get("content")
+                    if isinstance(raw_c, str) and raw_c.strip():
+                        critic_instruction = raw_c.strip()
+                        break
+
+        # Collect compact container evidence in one fast exec (if real environment exists)
+        env_obj = getattr(executor, "_env", None)
+        if env_obj is not None and hasattr(env_obj, "exec"):
+            try:
+                evidence = await collect_critic_evidence(
+                    env_obj,
+                    probe=env_probe,
+                    instruction=critic_instruction,
+                    inspected_files=getattr(executor, "inspected_files", None),
+                    inspected_patterns=getattr(executor, "inspected_patterns", None),
+                    run_layer1=not layer1_already_ran,
+                )
+            except Exception as exc:
+                evidence = {"layer1_ok": True, "layer1_report": f"evidence_error: {exc}"}
+        else:
+            evidence = {
+                "solve_py": "",
+                "facts_md": "",
+                "pre_state": "",
+                "output_files": [],
+                "output_previews": {},
+                "layer1_ok": True,
+                "layer1_report": "",
+                "uninspected_series": {},
+            }
+
+        if layer1_already_ran and layer1_report and not str(evidence.get("layer1_report") or "").strip():
+            evidence["layer1_report"] = layer1_report
+        if not str(evidence.get("solve_py") or "").strip() and last_inline_calc_script:
+            evidence["solve_py"] = last_inline_calc_script
+
+        # On GUI tasks, ensure we have the latest screenshot for visual Critic verification
+        gui_shot_for_critic = latest_gui_screenshot
+        if is_gui and not gui_shot_for_critic:
+            try:
+                shot_res = await executor.execute("gui_screenshot", '{"grid": false}', max_timeout_sec=15)
+                if not shot_res.is_error and shot_res.image_data_uri:
+                    gui_shot_for_critic = shot_res.image_data_uri
+            except Exception:
+                pass
+
+        pinned_policy = extract_pinned_policy_context(messages, max_chars=12_000)
+        critic_user_content = _format_critic_user_message(
+            instruction=critic_instruction,
+            finish_summary=finish_summary,
+            pinned_policy=pinned_policy,
+            evidence=evidence,
+            action_log=worker_action_log,
+            gui_mode=norm_gui_mode,
+            gui_act_count=gui_act_total_count,
+            gui_state_changing_count=gui_state_changing_count,
+            latest_gui_screenshot=gui_shot_for_critic,
+        )
+        critic_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _CRITIC_SYSTEM_PROMPT},
+            {"role": "user", "content": critic_user_content},
+        ]
+
+        critic_est_tokens = estimate_messages_tokens(critic_messages, 0) + 1500
+        critic_cfg, critic_opts = select_model_for_role(
+            "critic",
+            roster,
+            rate_limiter,
+            est_tokens=critic_est_tokens,
+            critic_reasoning="low",
+            max_tokens=12288,
+        )
+        critic_model_id = critic_cfg.model_id
+        critic_req_kwargs = dict(critic_opts["completion_kwargs"])
+        # Critic call has NO tools (pure text VERDICT: PASS/FAIL); omit tool_choice.
+        critic_req_kwargs.pop("tool_choice", None)
+        critic_req_kwargs["max_tokens"] = max(int(critic_req_kwargs.get("max_tokens") or 12288), 8192)
+
+        critic_response = None
+        for attempt in range(2):
+            rem_c = time_budget_sec - (time.monotonic() - started_at)
+            if rem_c < 20.0:
+                return True, "", None
+            acquired_critic = False
+            if rate_limiter is not None:
+                try:
+                    waited_s = await rate_limiter.acquire(
+                        critic_model_id,
+                        critic_est_tokens,
+                        deadline=started_at + time_budget_sec - 10.0,
+                        remaining_budget_sec=max(0.0, rem_c - 10.0),
+                    )
+                    acquired_critic = True
+                    if waited_s >= 1.0:
+                        trajectory.record_wait(
+                            step=state["step"],
+                            model=critic_model_id,
+                            reason="critic_rate_limit_pace",
+                            wait_sec=waited_s,
+                        )
+                except RateLimitWaitExceeded:
+                    # Critic NEVER fails over to v-swift; fail-open if time budget cannot fit v-pro.
+                    return True, "", None
+
+            try:
+                call_timeout = min(float(request_timeout_sec), max(15.0, rem_c - 10.0))
+                critic_response = await client.chat.completions.create(
+                    model=critic_model_id,
+                    messages=critic_messages,  # type: ignore[arg-type]
+                    timeout=call_timeout,
+                    **critic_req_kwargs,
+                )
+                if not getattr(critic_response, "choices", None):
+                    raise _make_empty_choices_error(client, "Critic returned empty choices.")
+                if rate_limiter is not None:
+                    u = getattr(critic_response, "usage", None)
+                    used = int(getattr(u, "total_tokens", 0) or 0)
+                    await rate_limiter.record_usage(
+                        critic_model_id,
+                        used,
+                        reserved_tokens=critic_est_tokens,
+                    )
+                    await rate_limiter.on_success(critic_model_id)
+                break
+            except APIError as exc:
+                status_code, _, _, _ = _extract_error_info(exc)
+                is_429 = isinstance(exc, RateLimitError) or status_code == 429
+                if rate_limiter is not None and acquired_critic:
+                    if is_429:
+                        await rate_limiter.on_rate_limit(
+                            critic_model_id,
+                            retry_after=_retry_after_seconds(exc),
+                            reserved_tokens=critic_est_tokens,
+                        )
+                    else:
+                        await rate_limiter.release(
+                            critic_model_id,
+                            reserved_tokens=critic_est_tokens,
+                        )
+                # Critic NEVER fails over to v-swift; retry v-pro once on 429 if budget allows, else fail-open.
+                if is_429 and attempt == 0:
+                    rem_after = time_budget_sec - (time.monotonic() - started_at)
+                    wait_s = _compute_rate_limit_wait(exc, 0, backoff_base_sec, rem_after)
+                    if rem_after > wait_s + 20.0:
+                        if wait_s > 0:
+                            await asyncio.sleep(wait_s)
+                        continue
+                return True, "", None
+            except Exception:
+                if rate_limiter is not None and acquired_critic:
+                    await rate_limiter.release(critic_model_id, reserved_tokens=critic_est_tokens)
+                return True, "", None
+
+        if critic_response is None:
+            return True, "", None
+
+        c_choice = critic_response.choices[0]
+        c_msg = c_choice.message
+        c_content = c_msg.content or ""
+        c_reasoning = getattr(c_msg, "reasoning_content", None)
+        c_finish_reason = c_choice.finish_reason
+        c_usage = getattr(critic_response, "usage", None)
+        c_pt = int(getattr(c_usage, "prompt_tokens", 0) or 0)
+        c_ct = int(getattr(c_usage, "completion_tokens", 0) or 0)
+        c_tt = int(getattr(c_usage, "total_tokens", c_pt + c_ct) or 0)
+
+        critic_log = {
+            "step": state["step"],
+            "model": critic_model_id,
+            "response_id": getattr(critic_response, "id", None),
+            "finish_reason": c_finish_reason,
+            "usage": {
+                "prompt_tokens": c_pt,
+                "completion_tokens": c_ct,
+                "total_tokens": c_tt,
+            },
+            "content": f"[CRITIC] {c_content}".strip(),
+            "reasoning_content": c_reasoning,
+        }
+
+        passed, feedback = _parse_critic_verdict(c_content)
+        return passed, feedback, critic_log
 
     async def compact_context(state: AgentState) -> dict[str, Any]:
         nonlocal switched_long_context
@@ -747,23 +1569,50 @@ def build_agent_graph(
         reserve = int(active_max_tokens) if active_max_tokens else (
             8192 if active_reasoning not in {"", "off", "false", "0", "none"} else 4096
         )
-        context_limit = get_context_limit(active_short)
+
+        # If we have v-flash (128K) available and we're in non-escalated non-GUI mode with >32K tokens,
+        # prefer offloading to v-flash's 128K window rather than prematurely compacting at 64K!
+        est_before = max(
+            state["last_prompt_tokens"],
+            estimate_messages_tokens(orig_msgs, state["last_prompt_tokens"]),
+        )
+        effective_short_for_limit = active_short
+        if (
+            not is_gui
+            and not escalated
+            and not audit_patching_active
+            and effective_flash_model is not None
+            and est_before > BULK_PROMPT_TOKEN_THRESHOLD
+            and get_context_limit(active_short) < get_context_limit(effective_flash_model[1])
+        ):
+            effective_short_for_limit = effective_flash_model[1]
+
+        context_limit = get_context_limit(effective_short_for_limit)
+        if is_gui:
+            eff_soft_limit = min(soft_prompt_token_limit, GUI_SOFT_PROMPT_TOKEN_LIMIT)
+        elif model_tier(effective_short_for_limit) == "flash":
+            eff_soft_limit = max(soft_prompt_token_limit, 90_000)
+        else:
+            eff_soft_limit = soft_prompt_token_limit
+
         new_messages, did_compact = compact_messages(
             orig_msgs,
             context_limit=context_limit,
             last_prompt_tokens=state["last_prompt_tokens"],
             force=False,
             reserve_output_tokens=reserve,
-            soft_token_limit=soft_prompt_token_limit,
+            soft_token_limit=eff_soft_limit,
+            gui_mode=is_gui,
         )
         updates: dict[str, Any] = {}
         if did_compact:
             updates["messages"] = new_messages
 
-        if long_context_model is not None and not switched_long_context:
-            lc_fid, lc_short = long_context_model
+        if effective_long_context_model is not None and not switched_long_context:
+            lc_fid, lc_short = effective_long_context_model
             active_fid = state.get("active_model_id") or full_model_id
-            if lc_fid != active_fid and get_context_limit(lc_short) > context_limit:
+            active_ctx_limit = get_context_limit(active_short)
+            if lc_fid != active_fid and get_context_limit(lc_short) > active_ctx_limit:
                 if did_compact and state["last_prompt_tokens"] > 0:
                     orig_chars = _estimate_chars(orig_msgs)
                     observed_cpt = (
@@ -773,14 +1622,11 @@ def build_agent_graph(
                     )
                     est_after = int(_estimate_chars(new_messages) / observed_cpt)
                 elif not did_compact:
-                    est_after = max(
-                        state["last_prompt_tokens"],
-                        estimate_messages_tokens(orig_msgs, state["last_prompt_tokens"]),
-                    )
+                    est_after = est_before
                 else:
                     est_after = estimate_messages_tokens(new_messages, 0)
 
-                if est_after > int(context_limit * 0.80):
+                if est_after > int(active_ctx_limit * 0.80):
                     switched_long_context = True
                     next_tc = _next_tool_choice_for(
                         lc_short,
@@ -791,7 +1637,7 @@ def build_agent_graph(
                         model=active_fid,
                         error_type="switch:long_context",
                         message=(
-                            f"Prompt tokens ~{est_after} > 80% of {context_limit} "
+                            f"Prompt tokens ~{est_after} > 80% of {active_ctx_limit} "
                             f"after compaction -> switching to {lc_fid}"
                         ),
                     )
@@ -807,6 +1653,7 @@ def build_agent_graph(
     async def call_llm(state: AgentState) -> dict[str, Any]:
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
+        nonlocal gui_pinned_pro, next_turn_role_hint
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -826,7 +1673,12 @@ def build_agent_graph(
             state["reasoning_override"] if state["reasoning_override"] is not None else reasoning
         )
         active_tool_choice = state.get("active_tool_choice") or tool_choice
-        if escalation_model is not None and active_model_id != escalation_model[0]:
+        active_max_tokens = (
+            state["max_tokens_override"] if state.get("max_tokens_override") is not None else max_tokens
+        )
+
+        # Budget-based escalation (escalate_after_steps / escalate_after_sec)
+        if effective_escalation_model is not None and active_model_id != effective_escalation_model[0]:
             elapsed = time.monotonic() - started_at
             budget_reason: str | None = None
             if escalate_after_steps is not None and state["step"] >= escalate_after_steps:
@@ -840,19 +1692,77 @@ def build_agent_graph(
                     active_short_name = esc.get("active_short_name", active_short_name)
                     active_reasoning = esc.get("reasoning_override", active_reasoning)
                     active_tool_choice = esc.get("active_tool_choice", active_tool_choice)
-        active_max_tokens = (
-            state["max_tokens_override"] if state.get("max_tokens_override") is not None else max_tokens
-        )
+                    if "max_tokens_override" in esc:
+                        active_max_tokens = esc["max_tokens_override"]
+
         persisted_model_id = active_model_id
         persisted_short_name = active_short_name
         persisted_reasoning = active_reasoning
         persisted_max_tokens = active_max_tokens
         persisted_tool_choice = active_tool_choice
-        boosted_this_call = False
-        if vision_boost_next_step:
+        transient_step_override = False
+
+        est_prompt_tokens = max(
+            state["last_prompt_tokens"],
+            estimate_messages_tokens(messages, state["last_prompt_tokens"]),
+        )
+        current_role, apply_role_router = _classify_step_role(state, messages, est_prompt_tokens)
+        role_allow_failover_to_swift = current_role not in ("critic", "pre_mutation_check", "gui_grounding")
+        if audit_patching_active:
+            role_allow_failover_to_swift = False
+        # Clear single-turn role hint once consumed
+        next_turn_role_hint = None
+
+        # Priority 1: Active audit patching stays strictly on v-pro(low)
+        if audit_patching_active and effective_escalation_model is not None:
+            esc_fid, esc_short = effective_escalation_model
+            active_model_id = esc_fid
+            active_short_name = esc_short
+            active_reasoning = _adapt_reasoning_for_model(esc_short, "low")
+            active_max_tokens = max(int(active_max_tokens) if active_max_tokens else 12288, 12288)
+            active_tool_choice = _next_tool_choice_for(esc_short, active_tool_choice)
+            persisted_model_id = active_model_id
+            persisted_short_name = active_short_name
+            persisted_reasoning = active_reasoning
+            persisted_max_tokens = active_max_tokens
+            persisted_tool_choice = active_tool_choice
+
+        # Priority 2: gui_desktop routes proactively to v-pro(low) for step 0 & all GUI/screenshot turns,
+        # while allowing pure local-file non-GUI turns (current_role == "cli_routine") to offload off v-pro!
+        elif is_gui_desktop and current_role == "gui_grounding" and roster.pro is not None:
+            role_cfg, role_opts = select_model_for_role(
+                "gui_grounding",
+                roster,
+                rate_limiter,
+                est_tokens=est_prompt_tokens + 1500,
+                prompt_tokens=est_prompt_tokens,
+                tool_choice_override=(active_tool_choice if tool_choice_explicit else None),
+                max_tokens=active_max_tokens,
+            )
+            active_model_id = role_cfg.model_id
+            active_short_name = role_cfg.short_name
+            # Keep higher reasoning if already escalated, otherwise low
+            if _reasoning_rank(active_short_name, active_reasoning) < _reasoning_rank(active_short_name, "low"):
+                active_reasoning = role_opts["reasoning"]
+            active_max_tokens = max(
+                int(active_max_tokens) if active_max_tokens else 12288,
+                int(role_opts["max_tokens"]),
+                12288,
+            )
+            active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
+            role_allow_failover_to_swift = role_cfg.allow_failover_to_swift
+            gui_pinned_pro = True
+            persisted_model_id = active_model_id
+            persisted_short_name = active_short_name
+            persisted_reasoning = active_reasoning
+            persisted_max_tokens = active_max_tokens
+            persisted_tool_choice = active_tool_choice
+
+        # Priority 3: 1-step vision boost for single non-/tmp/ view_image on v-swift
+        elif vision_boost_next_step:
             vision_boost_next_step = False
-            if escalation_model is not None and active_model_id != escalation_model[0]:
-                esc_fid, esc_short = escalation_model
+            if effective_escalation_model is not None and active_model_id != effective_escalation_model[0]:
+                esc_fid, esc_short = effective_escalation_model
                 trajectory.record_error(
                     step=state["step"],
                     model=active_model_id,
@@ -864,7 +1774,67 @@ def build_agent_graph(
                 active_reasoning = _adapt_reasoning_for_model(esc_short, "low")
                 active_max_tokens = 12288
                 active_tool_choice = _next_tool_choice_for(esc_short, active_tool_choice)
-                boosted_this_call = True
+                transient_step_override = True
+
+        # Priority 4: Sticky 429 failover (holds switched tier >=3 steps & cooldown to prevent ping-pong)
+        elif _is_sticky_failover_active(state["step"]) and not escalated:
+            assert sticky_failover_model is not None
+            active_model_id, active_short_name = sticky_failover_model
+            active_reasoning = sticky_failover_reasoning
+            active_max_tokens = sticky_failover_max_tokens
+            active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
+            persisted_model_id = active_model_id
+            persisted_short_name = active_short_name
+            persisted_reasoning = active_reasoning
+            persisted_max_tokens = active_max_tokens
+            persisted_tool_choice = active_tool_choice
+
+        # Priority 5: Dynamic Role-Routed ReAct selection via select_model_for_role
+        elif apply_role_router and not switched_long_context:
+            _clear_sticky_failover()
+            role_est_tokens = est_prompt_tokens + (1500 if current_role in ("logic_synthesis", "pre_mutation_check") else 600)
+            role_cfg, role_opts = select_model_for_role(
+                current_role,
+                roster,
+                rate_limiter,
+                est_tokens=role_est_tokens,
+                prompt_tokens=est_prompt_tokens,
+                tool_choice_override=(active_tool_choice if tool_choice_explicit else None),
+                max_tokens=active_max_tokens,
+            )
+            role_allow_failover_to_swift = role_cfg.allow_failover_to_swift
+            if role_cfg.model_id != active_model_id or role_opts["reasoning"] != active_reasoning:
+                # Per-turn role routing (e.g. bulk_ingest -> v-flash, logic_synthesis -> v-pro(low))
+                # should not permanently overwrite base model unless escalated.
+                transient_step_override = True
+                active_model_id = role_cfg.model_id
+                active_short_name = role_cfg.short_name
+                active_reasoning = role_opts["reasoning"]
+                active_max_tokens = int(role_opts["max_tokens"])
+                active_tool_choice = _next_tool_choice_for(
+                    active_short_name,
+                    str(role_opts["tool_choice"]),
+                )
+
+        # Clear expired sticky failover cleanly so we return to base tier after cooldown
+        if sticky_failover_model is not None and not _is_sticky_failover_active(state["step"]):
+            _clear_sticky_failover()
+            if not escalated and not audit_patching_active and not is_gui_desktop and not transient_step_override:
+                active_model_id = base_model_id
+                active_short_name = base_short_name
+                active_reasoning = base_reasoning
+                active_max_tokens = max_tokens
+                active_tool_choice = _next_tool_choice_for(base_short_name, tool_choice)
+                persisted_model_id = active_model_id
+                persisted_short_name = active_short_name
+                persisted_reasoning = active_reasoning
+                persisted_max_tokens = active_max_tokens
+                persisted_tool_choice = active_tool_choice
+
+        # Always enforce tool_choice="required" whenever calling v-flash with tools (AGENTS.md)
+        if model_tier(active_model_id) == "flash" and active_tool_schemas and not tool_choice_relaxed_global:
+            active_tool_choice = "required"
+
         drop_extra_body = False
         tool_choice_relaxed = tool_choice_relaxed_global
 
@@ -892,10 +1862,16 @@ def build_agent_graph(
                     "stop_reason": "time_budget",
                 }
 
-            slot_id = 0
+            est_tokens = 0
+            acquired_slot = False
             if rate_limiter is not None:
                 reasoning_enabled = active_reasoning not in {"", "off", "false", "0", "none"}
-                output_allowance = 1500 if reasoning_enabled else 600
+                eff_out_cap = (
+                    max(int(active_max_tokens) if active_max_tokens else 8192, 8192)
+                    if reasoning_enabled
+                    else (int(active_max_tokens) if active_max_tokens else 4096)
+                )
+                output_allowance = min(eff_out_cap, 2400 if reasoning_enabled else 1200)
                 schema_overhead = (
                     800 if (active_tool_schemas and state["last_prompt_tokens"] == 0) else 0
                 )
@@ -904,10 +1880,92 @@ def build_agent_graph(
                     + schema_overhead
                     + output_allowance
                 )
-                slot_id, waited_s = await rate_limiter.acquire(
-                    est_tokens,
-                    max_wait_sec=min(15.0, max(0.0, remaining - 15.0)),
-                )
+                deadline_ts = started_at + time_budget_sec - 10.0
+                rem_budget = max(0.0, remaining - 10.0)
+                # Bound acquire wait to 12.0s ONLY when an alternate tier is permitted by role policy
+                # and actually has a shorter wait (so rate_limit_wait_switch fires instead of 50s sleeps).
+                acquire_max_wait: float | None = None
+                if current_role in ("cli_routine", "bulk_ingest") and not escalated and not audit_patching_active:
+                    alt_preview = _pick_rate_limit_switch_candidate(
+                        current_fid=active_model_id,
+                        tried_models=tried_models,
+                        est_tokens=est_tokens,
+                        current_role=current_role,
+                        allow_failover_to_swift=role_allow_failover_to_swift,
+                    )
+                    if alt_preview is not None:
+                        alt_fid = alt_preview[0]
+                        if hasattr(rate_limiter, "wait_needed"):
+                            cur_w = float(rate_limiter.wait_needed(active_model_id, est_tokens))
+                            alt_w = float(rate_limiter.wait_needed(alt_fid, est_tokens))
+                            # Only trigger bounded switch when current tier actually faces a long wait (>12s)
+                            # AND the alternate tier is significantly freer (never switch for short 1-2s spacing!).
+                            if cur_w > 12.0 and alt_w + 2.0 < cur_w:
+                                acquire_max_wait = 12.0
+                try:
+                    waited_s = await rate_limiter.acquire(
+                        active_model_id,
+                        est_tokens,
+                        max_wait_sec=acquire_max_wait,
+                        deadline=deadline_ts,
+                        remaining_budget_sec=rem_budget,
+                    )
+                    acquired_slot = True
+                except RateLimitWaitExceeded as wait_exc:
+                    switched = _pick_rate_limit_switch_candidate(
+                        current_fid=active_model_id,
+                        tried_models=tried_models,
+                        est_tokens=est_tokens,
+                        current_role=current_role,
+                        allow_failover_to_swift=role_allow_failover_to_swift,
+                    )
+                    if switched is not None:
+                        next_fid, next_short, next_r, next_mt = switched
+                        prev_fid = active_model_id
+                        active_model_id = next_fid
+                        active_short_name = next_short
+                        active_reasoning = next_r
+                        active_max_tokens = next_mt
+                        active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
+                        drop_extra_body = False
+                        tried_models.add(active_model_id)
+                        transient_step_override = False
+                        _set_sticky_failover(
+                            active_model_id,
+                            active_short_name,
+                            state["step"],
+                            r_override=active_reasoning,
+                            mt_override=active_max_tokens,
+                        )
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=prev_fid,
+                            error_type="rate_limit_wait_switch",
+                            message=(
+                                f"{wait_exc} -> switched to {active_model_id} "
+                                f"(reasoning={active_reasoning})"
+                            ),
+                        )
+                        continue
+                    trajectory.record_error(
+                        step=state["step"],
+                        model=active_model_id,
+                        error_type="rate_limit_wait_exceeded",
+                        message=str(wait_exc),
+                    )
+                    trajectory.set_stop_reason("time_budget")
+                    return {
+                        "messages": messages,
+                        "tool_image_fallback": tool_image_fallback,
+                        "active_model_id": active_model_id,
+                        "active_short_name": active_short_name,
+                        "active_tool_choice": active_tool_choice,
+                        "reasoning_override": active_reasoning,
+                        "max_tokens_override": active_max_tokens,
+                        "done": True,
+                        "stop_reason": "time_budget",
+                    }
+
                 if waited_s >= 1.0:
                     trajectory.record_wait(
                         step=state["step"],
@@ -917,7 +1975,7 @@ def build_agent_graph(
                     )
                 remaining = time_budget_sec - (time.monotonic() - started_at)
                 if remaining <= 5:
-                    await rate_limiter.release(slot_id)
+                    await rate_limiter.release(active_model_id, reserved_tokens=est_tokens)
                     trajectory.set_stop_reason("time_budget")
                     return {
                         "messages": messages,
@@ -932,11 +1990,13 @@ def build_agent_graph(
                     }
 
             reasoning_enabled_now = active_reasoning not in {"", "off", "false", "0", "none"}
-            if active_short_name in {"v-swift", "v-flash"} and not reasoning_enabled_now:
+            if model_tier(active_model_id) in {"swift", "flash"} and not reasoning_enabled_now:
                 base_call_timeout = min(float(request_timeout_sec), 80.0)
             else:
                 base_call_timeout = float(request_timeout_sec)
             call_timeout = min(base_call_timeout, max(10.0, remaining - 5.0))
+            if model_tier(active_model_id) == "flash" and active_tool_schemas and not tool_choice_relaxed:
+                active_tool_choice = "required"
             req_kwargs = build_completion_kwargs(
                 short_name=active_short_name,
                 reasoning=active_reasoning,
@@ -955,29 +2015,31 @@ def build_agent_graph(
                     **req_kwargs,
                 )
                 if not getattr(response, "choices", None):
-                    raise InternalServerError(
-                        "Gateway returned response with empty choices.",
-                        response=None,  # type: ignore[arg-type]
-                        body={"error": {"code": "empty_choices", "message": "Empty choices"}},
-                    )
+                    raise _make_empty_choices_error(client, "Gateway returned response with empty choices.")
                 if rate_limiter is not None:
-                    if slot_id > 0:
-                        u = getattr(response, "usage", None)
-                        used = int(getattr(u, "total_tokens", 0) or 0)
-                        await rate_limiter.record_usage(slot_id, used)
-                    await rate_limiter.on_success()
+                    u = getattr(response, "usage", None)
+                    used = int(getattr(u, "total_tokens", 0) or 0)
+                    await rate_limiter.record_usage(
+                        active_model_id,
+                        used,
+                        reserved_tokens=est_tokens,
+                    )
+                    await rate_limiter.on_success(active_model_id)
                 break
             except APIError as exc:
-                if rate_limiter is not None and slot_id > 0:
-                    await rate_limiter.release(slot_id)
-
                 last_exc = exc
                 status_code, error_code, error_message, err_resp_id = _extract_error_info(exc)
                 error_type = type(exc).__name__
                 msg_l = error_message.lower()
+                is_rate_limit = isinstance(exc, RateLimitError) or status_code == 429
+
+                # Release reservation on non-429 errors (429 zeroes reservation inside on_rate_limit)
+                if rate_limiter is not None and acquired_slot and not is_rate_limit:
+                    await rate_limiter.release(active_model_id, reserved_tokens=est_tokens)
 
                 # 1. Authentication / virtual key failure: stop cleanly, do not retry.
-                if _is_auth_or_key_error(status_code, error_code, error_message):
+                # (Transient upstream LiteLLM 401s or mid-trial 401s fall through to #6b transient retry/failover.)
+                if _is_auth_or_key_error(status_code, error_code, error_message, step=state["step"]):
                     trajectory.record_error(
                         step=state["step"],
                         model=active_model_id,
@@ -996,8 +2058,8 @@ def build_agent_graph(
                         "stop_reason": "auth_error",
                     }
 
-                # 2. Context overflow (400 bad_request or context error on 400/500).
-                if _is_context_error(status_code, error_code, error_message):
+                # 2. Context overflow (400 bad_request or context error on 400/500 — NEVER on HTTP 429).
+                if not is_rate_limit and _is_context_error(status_code, error_code, error_message):
                     context_limit = get_context_limit(active_short_name)
                     if not compacted_once:
                         compacted, did_compact = compact_messages(
@@ -1060,8 +2122,8 @@ def build_agent_graph(
                         "stop_reason": "bad_request",
                     }
 
-                # 3. Multimodal tool content rejected (400 or 500).
-                if not multimodal_fallback_once and _is_multimodal_tool_error(error_message):
+                # 3. Multimodal tool content rejected (400 or 500 — NEVER on HTTP 429).
+                if not is_rate_limit and not multimodal_fallback_once and _is_multimodal_tool_error(error_message):
                     converted, did_convert = convert_multimodal_tool_messages(messages)
                     multimodal_fallback_once = True
                     if did_convert:
@@ -1078,8 +2140,8 @@ def build_agent_graph(
                         )
                         continue
 
-                # 4. Invalid / unsupported parameter (400 invalid_request or HTTP 500 per PDF §3.7).
-                if _is_param_error(status_code, error_code, error_message):
+                # 4. Invalid / unsupported parameter (400 invalid_request or HTTP 500 per PDF §3.7 — NEVER on HTTP 429).
+                if not is_rate_limit and _is_param_error(status_code, error_code, error_message):
                     relaxed = False
                     if active_tool_choice == "required" and (
                         "tool_choice" in msg_l or not tool_choice_relaxed
@@ -1192,10 +2254,17 @@ def build_agent_graph(
                         "stop_reason": "model_unavailable",
                     }
 
-                # 6a. Rate Limit (429): retry on the same model, with 1-step failover to an
-                # untried non-flash alternate model after the 1st retry fails.
-                is_rate_limit = isinstance(exc, RateLimitError) or status_code == 429
+                # 6a. Rate Limit (429): per-model isolated cooldown, NO context compaction on 429,
+                # sticky failover (>=3 steps & 45s) when permitted by role policy (NEVER v-pro -> v-swift
+                # during critic/pre_finish_audit/pre_mutation_check).
                 if is_rate_limit:
+                    if rate_limiter is not None:
+                        await rate_limiter.on_rate_limit(
+                            active_model_id,
+                            retry_after=_retry_after_seconds(exc),
+                            reserved_tokens=est_tokens,
+                        )
+
                     if _is_daily_quota_error(error_code, error_message):
                         trajectory.record_error(
                             step=state["step"],
@@ -1219,27 +2288,32 @@ def build_agent_graph(
                     if rate_limit_attempts < _MAX_RATE_LIMIT_RETRIES and remaining > 20:
                         rate_limit_attempts += 1
                         if rate_limit_attempts >= 2:
-                            alt = next(
-                                (
-                                    (fid, sn)
-                                    for fid, sn in fallbacks
-                                    if fid not in tried_models and sn != "v-flash"
-                                ),
-                                None,
+                            switched = _pick_rate_limit_switch_candidate(
+                                current_fid=active_model_id,
+                                tried_models=tried_models,
+                                est_tokens=max(1, est_tokens or 4_000),
+                                current_role=current_role,
+                                allow_failover_to_swift=role_allow_failover_to_swift,
                             )
-                            if alt is not None:
-                                next_fid, next_short = alt
+                            if switched is not None:
+                                next_fid, next_short, next_r, next_mt = switched
                                 prev_model_id = active_model_id
                                 active_model_id, active_short_name = next_fid, next_short
-                                active_reasoning = "low" if next_short == "v-pro" else "off"
-                                if next_short == "v-pro":
-                                    active_max_tokens = max(active_max_tokens or 8192, 12288)
+                                active_reasoning = next_r
+                                active_max_tokens = next_mt
                                 active_tool_choice = _next_tool_choice_for(
                                     active_short_name, active_tool_choice
                                 )
                                 drop_extra_body = False
-                                boosted_this_call = True
+                                transient_step_override = False
                                 tried_models.add(active_model_id)
+                                _set_sticky_failover(
+                                    active_model_id,
+                                    active_short_name,
+                                    state["step"],
+                                    r_override=active_reasoning,
+                                    mt_override=active_max_tokens,
+                                )
                                 failover_wait = (
                                     min(1.5, max(0.0, remaining - 15.0))
                                     if backoff_base_sec > 0.0
@@ -1250,8 +2324,9 @@ def build_agent_graph(
                                     model=prev_model_id,
                                     error_type="rate_limit_failover",
                                     message=(
-                                        f"{error_message} -> 1-step failover {prev_model_id} -> "
-                                        f"{active_model_id} (reasoning={active_reasoning}, sleep {failover_wait:.1f}s)"
+                                        f"{error_message} -> sticky failover {prev_model_id} -> "
+                                        f"{active_model_id} (reasoning={active_reasoning}, "
+                                        f"min_steps={_STICKY_FAILOVER_MIN_STEPS}, sleep {failover_wait:.1f}s)"
                                     ),
                                     status_code=status_code,
                                     error_code=error_code,
@@ -1268,28 +2343,12 @@ def build_agent_graph(
                                     await asyncio.sleep(failover_wait)
                                 continue
 
-                        if not compacted_once and estimate_messages_tokens(messages, state["last_prompt_tokens"]) > 6_000:
-                            compacted, did_compact = compact_messages(
-                                messages,
-                                context_limit=get_context_limit(active_short_name),
-                                last_prompt_tokens=state["last_prompt_tokens"],
-                                force=True,
-                                soft_token_limit=soft_prompt_token_limit,
-                            )
-                            compacted_once = True
-                            if did_compact:
-                                messages = compacted
-
                         wait_s = _compute_rate_limit_wait(
                             exc,
                             rate_limit_attempts - 1,
                             backoff_base_sec,
                             remaining,
                         )
-
-                        if rate_limiter is not None and wait_s > 0:
-                            await rate_limiter.on_rate_limit(wait_s, slot_id=slot_id)
-
                         trajectory.record_error(
                             step=state["step"],
                             model=active_model_id,
@@ -1335,10 +2394,15 @@ def build_agent_graph(
                         "stop_reason": stop,
                     }
 
-                # 6b. Other transient errors (500/503, timeout, connection error).
-                is_transient = isinstance(
-                    exc, (InternalServerError, APITimeoutError, APIConnectionError)
-                ) or (status_code is not None and status_code >= 500)
+                # 6b. Other transient errors (500/503, timeout, connection error, transient upstream 401).
+                is_upstream_401 = _is_transient_upstream_401(
+                    status_code, error_code, error_message, step=state["step"]
+                )
+                is_transient = (
+                    is_upstream_401
+                    or isinstance(exc, (InternalServerError, APITimeoutError, APIConnectionError))
+                    or (status_code is not None and status_code >= 500)
+                )
                 if is_transient:
                     is_timeout = isinstance(exc, APITimeoutError)
                     lowered_r: str | None = None
@@ -1359,11 +2423,17 @@ def build_agent_graph(
 
                     remaining = time_budget_sec - (time.monotonic() - started_at)
                     min_retry_rem = 12.0 if is_timeout else 20.0
+                    forbid_swift_now = (not role_allow_failover_to_swift) and (model_tier(active_model_id) == "pro")
 
                     # If v-pro times out (on 2nd timeout, already reasoning=off, or <=65s left),
-                    # immediately fall back to fast v-swift (off) rather than burning another 100s.
-                    if is_timeout and active_short_name == "v-pro" and remaining > min_retry_rem:
-                        swift_alt = _next_fallback_model(tried_models)
+                    # fall back to fast v-swift (off) when permitted by role policy.
+                    if (
+                        is_timeout
+                        and model_tier(active_model_id) == "pro"
+                        and remaining > min_retry_rem
+                        and not forbid_swift_now
+                    ):
+                        swift_alt = _next_fallback_model(tried_models, forbid_swift=forbid_swift_now)
                         if swift_alt is not None and (
                             transient_attempts >= 1 or lowered_r is None or remaining <= 65.0
                         ):
@@ -1387,7 +2457,7 @@ def build_agent_graph(
                             escalated = False
                             deescalate_after_progress = False
                             pro_progress_steps = 0
-                            boosted_this_call = False
+                            transient_step_override = False
                             continue
 
                     if transient_attempts < _MAX_TRANSIENT_RETRIES_PER_MODEL and remaining > min_retry_rem:
@@ -1410,12 +2480,12 @@ def build_agent_graph(
                         transient_attempts += 1
                         continue
 
-                    alt = _next_fallback_model(tried_models)
+                    alt = _next_fallback_model(tried_models, forbid_swift=forbid_swift_now)
                     if alt is not None and remaining > min_retry_rem:
                         next_fid, next_short = alt
                         next_reasoning = (
                             "off"
-                            if (is_timeout and next_short == "v-swift")
+                            if (is_timeout and model_tier(next_fid) == "swift")
                             else _adapt_reasoning_for_model(next_short, active_reasoning)
                         )
                         trajectory.record_error(
@@ -1430,7 +2500,7 @@ def build_agent_graph(
                         active_model_id, active_short_name = next_fid, next_short
                         active_reasoning = next_reasoning
                         active_tool_choice = _next_tool_choice_for(active_short_name, active_tool_choice)
-                        if next_short == "v-swift":
+                        if model_tier(next_fid) == "swift":
                             active_max_tokens = max_tokens
                             escalated = False
                             deescalate_after_progress = False
@@ -1438,7 +2508,7 @@ def build_agent_graph(
                         drop_extra_body = False
                         tried_models.add(active_model_id)
                         transient_attempts = 0
-                        boosted_this_call = False
+                        transient_step_override = False
                         continue
 
                     trajectory.record_error(
@@ -1450,8 +2520,13 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    if state["step"] == 0 and _is_harbor_retryable_infra_error(exc):
+                    if state["step"] == 0 and (_is_harbor_retryable_infra_error(exc) or is_upstream_401):
                         trajectory.set_stop_reason("infra_error")
+                        if is_upstream_401:
+                            raise _make_empty_choices_error(
+                                client,
+                                f"Transient upstream 401 on step 0: {error_message}",
+                            ) from exc
                         raise exc
                     if remaining <= min_retry_rem:
                         stop = "time_budget"
@@ -1551,11 +2626,11 @@ def build_agent_graph(
         updates: dict[str, Any] = {
             "messages": messages,
             "tool_image_fallback": tool_image_fallback,
-            "active_model_id": persisted_model_id if boosted_this_call else active_model_id,
-            "active_short_name": persisted_short_name if boosted_this_call else active_short_name,
-            "active_tool_choice": persisted_tool_choice if boosted_this_call else active_tool_choice,
-            "reasoning_override": persisted_reasoning if boosted_this_call else active_reasoning,
-            "max_tokens_override": persisted_max_tokens if boosted_this_call else active_max_tokens,
+            "active_model_id": persisted_model_id if transient_step_override else active_model_id,
+            "active_short_name": persisted_short_name if transient_step_override else active_short_name,
+            "active_tool_choice": persisted_tool_choice if transient_step_override else active_tool_choice,
+            "reasoning_override": persisted_reasoning if transient_step_override else active_reasoning,
+            "max_tokens_override": persisted_max_tokens if transient_step_override else active_max_tokens,
             "last_prompt_tokens": prompt_t,
             "total_prompt_tokens": state["total_prompt_tokens"] + prompt_t,
             "total_completion_tokens": state["total_completion_tokens"] + comp_t,
@@ -1593,8 +2668,6 @@ def build_agent_graph(
                         updates["reasoning_override"] = lowered
                     updates["max_tokens_override"] = bumped_mt
                 elif lowered is not None:
-                    # Empty-content length exhaustion (reasoning consumed max_tokens):
-                    # step down reasoning_effort AND bump max_tokens=16384 together.
                     updates["active_model_id"] = active_model_id
                     updates["active_short_name"] = active_short_name
                     updates["reasoning_override"] = lowered
@@ -1619,10 +2692,12 @@ def build_agent_graph(
                         response_id=getattr(response, "id", None),
                     )
                 else:
-                    # Already reasoning=off and max_tokens>=16384: if on v-pro, fall back to v-swift.
                     swift_alt = (
-                        _next_fallback_model({active_model_id})
-                        if active_short_name == "v-pro"
+                        _next_fallback_model(
+                            {active_model_id},
+                            forbid_swift=audit_patching_active,
+                        )
+                        if model_tier(active_model_id) == "pro"
                         else None
                     )
                     if swift_alt is not None:
@@ -1687,9 +2762,15 @@ def build_agent_graph(
     async def execute_tools(state: AgentState) -> dict[str, Any]:
         nonlocal warned_180, warned_90, warned_45, consecutive_dup_steps
         nonlocal consecutive_unchanged_gui_steps, consecutive_tool_errors
-        nonlocal finish_rejections, unverified_mutation, post_write_nudged, pre_finish_audited
+        nonlocal finish_rejections, unverified_mutation, unverified_mutation_kind, post_write_nudged
+        nonlocal critic_cycles, audit_patching_active, audit_vision_crops_used
         nonlocal warned_tmp_many_images, vision_boost_next_step
-        nonlocal pro_progress_steps
+        nonlocal pro_progress_steps, gui_interactive_progress_steps
+        nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot
+        nonlocal seen_policy_or_data_reads, last_turn_tool_chars
+        nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
+        nonlocal next_turn_role_hint, last_inline_calc_script
+
         messages = list(state["messages"])
         last = messages[-1]
         tool_calls = last.get("tool_calls") or []
@@ -1697,6 +2778,9 @@ def build_agent_graph(
 
         log_results: list[dict[str, Any]] = []
         pending_user_images: list[dict[str, Any]] = []
+        pending_critic_logs: list[dict[str, Any]] = []
+        critic_prompt_tokens_added = 0
+        critic_comp_tokens_added = 0
         finished = False
         last_tool_msg: dict[str, Any] | None = None
         sig_parts: list[str] = []
@@ -1707,16 +2791,49 @@ def build_agent_graph(
         same_image_loop_warning = False
         tmp_many_images_warning = False
         vision_boost_notice = False
+        any_needs_transcribe = False
+        audit_vision_reminder = False
         gui_act_called = False
+        gui_screenshot_called = False
         any_gui_screen_changed = False
+        any_gui_interactive_progress = False
         all_gui_screen_unchanged = True
         step_gui_click_pt: tuple[int, int] | None = None
+
+        turn_tool_chars = 0
+        turn_readonly_ingest = True
+        turn_had_image = False
+        turn_all_local_non_gui = True
 
         def _inject_notice(notice: str) -> None:
             if last_tool_msg is not None:
                 _append_step_notice(last_tool_msg, notice)
             if log_results:
                 log_results[-1]["output"] = f"{log_results[-1].get('output') or ''}{notice}"
+
+        async def _run_layer1_check() -> tuple[bool, str, bool]:
+            """Run Layer-1 deterministic verifier (0 LLM tokens). Returns (ok, diag, ran)."""
+            if pre_finish_check is not None:
+                try:
+                    ok_val, diag_val = await pre_finish_check()
+                    return ok_val, diag_val, True
+                except Exception as exc:
+                    return False, f"pre_finish_check raised error: {exc}", True
+            env_obj = getattr(executor, "_env", None)
+            if env_obj is not None and (effective_instruction or (env_probe and env_probe.readonly_snapshot)):
+                try:
+                    ok_val, diag_val = await verify_expected_outputs(
+                        env_obj,
+                        effective_instruction,
+                        readonly_snapshot=(env_probe.readonly_snapshot if env_probe else None),
+                        numbered_series=(env_probe.numbered_series if env_probe else None),
+                        inspected_files=getattr(executor, "inspected_files", None),
+                        inspected_patterns=getattr(executor, "inspected_patterns", None),
+                    )
+                    return ok_val, diag_val, True
+                except Exception as exc:
+                    return False, f"verify_expected_outputs raised error: {exc}", True
+            return True, "", False
 
         for tc in tool_calls:
             tc_id = tc["id"]
@@ -1728,89 +2845,186 @@ def build_agent_graph(
 
             remaining_for_tool = time_budget_sec - (time.monotonic() - started_at)
             max_tool_timeout = max(5, int(remaining_for_tool - 10))
+
+            # Cap vision re-crop steps during active audit patching to max 4 steps
+            if name == "view_image" and audit_patching_active:
+                audit_vision_crops_used += 1
+                if audit_vision_crops_used > _MAX_AUDIT_VISION_CROPS:
+                    result_text = (
+                        f"Audit vision re-crop cap reached ({_MAX_AUDIT_VISION_CROPS}/{_MAX_AUDIT_VISION_CROPS}). "
+                        "Do NOT re-crop further — keep values consistent with Vietnamese written-out words ('Bằng chữ') "
+                        "and arithmetic totals, finalize your surgical fix, and call finish."
+                    )
+                    result_is_error = True
+                    tool_msg = {
+                        "role": "tool",
+                        "tool_call_id": tc_id,
+                        "content": result_text,
+                    }
+                    messages.append(tool_msg)
+                    last_tool_msg = tool_msg
+                    log_results.append(
+                        {
+                            "tool_call_id": tc_id,
+                            "name": name,
+                            "output": result_text,
+                            "has_image": False,
+                            "is_error": True,
+                        }
+                    )
+                    non_finish_calls += 1
+                    non_finish_errors += 1
+                    continue
+                audit_vision_reminder = True
+
             result = await executor.execute(name, raw_args, max_timeout_sec=max_tool_timeout)
             result_text = result.text
             result_is_error = result.is_error
             if result.is_finish:
-                def _maybe_audit_finish() -> bool:
-                    nonlocal pre_finish_audited, result_is_error, result_text
-                    active_fid_now = state.get("active_model_id") or full_model_id
-                    if (
-                        not pre_finish_audited
-                        and escalation_model is not None
-                        and active_fid_now != escalation_model[0]
-                        and remaining_for_tool >= 120
-                    ):
-                        pre_finish_audited = True
-                        result_is_error = False
-                        result_text = (
-                            "Pre-finish audit checkpoint: before finalizing, re-read your output files and verify "
-                            "EVERY value and state change against EVERY clause of the instructions and policy documents "
-                            "(check formulas, deductions/refunds, taxes/fees, cutoff dates, exclusions, tie-breakers, "
-                            "reason codes, Vietnamese diacritics, and untouched out-of-scope records). Do NOT re-send "
-                            "already-sent emails or re-submit already-recorded POST/DB writes (inspect live outbox/DB "
-                            "first if unsure). If everything is verified exact, call finish immediately; otherwise fix "
-                            "ONLY what is wrong, re-verify, and call finish."
-                        )
-                        esc = _try_escalate(
-                            state,
-                            "pre_finish_audit",
-                            state["step"],
-                            target_override="low" if is_gui else None,
-                            temporary=is_gui,
-                        )
-                        if esc:
-                            esc_updates.update(esc)
-                        return True
-                    return False
+                active_fid_now = state.get("active_model_id") or full_model_id
+                # Guard: NEVER let a fallback v-swift call finish() during an active audit!
+                if audit_patching_active and model_tier(active_fid_now) == "swift" and effective_escalation_model is not None:
+                    result_is_error = True
+                    result_text = (
+                        "Audit guard: finish() cannot be approved from fallback v-swift during an active audit. "
+                        "Switching to v-pro(low) to verify audit fixes before calling finish."
+                    )
+                    esc = _try_escalate(state, "audit_guard_pro", state["step"], target_override="low")
+                    if esc:
+                        esc_updates.update(esc)
+                else:
+                    # Layer 1 (0 LLM tokens): deterministic verifier
+                    layer1_ok = True
+                    layer1_diag = ""
+                    layer1_ran = False
+                    if finish_rejections < _MAX_FINISH_REJECTIONS and remaining_for_tool >= 15:
+                        layer1_ok, layer1_diag, layer1_ran = await _run_layer1_check()
 
-                if pre_finish_check is not None and finish_rejections < _MAX_FINISH_REJECTIONS:
-                    try:
-                        check_ok, check_diag = await pre_finish_check()
-                    except Exception as exc:
-                        check_ok, check_diag = False, f"pre_finish_check raised error: {exc}"
-                    if not check_ok:
+                    if not layer1_ok:
                         finish_rejections += 1
                         result_is_error = True
                         result_text = (
                             f"Output verification FAILED ({finish_rejections}/{_MAX_FINISH_REJECTIONS}):\n"
-                            f"{check_diag}\n"
+                            f"{layer1_diag}\n"
                             "Fix the issue(s) above, verify the outputs, and call finish again."
                         )
-                        esc = _try_escalate(state, "pre_finish_reject", state["step"])
+                        esc = _try_escalate(
+                            state,
+                            "pre_finish_reject",
+                            state["step"],
+                        )
                         if esc:
                             esc_updates.update(esc)
-                    elif unverified_mutation and not post_write_nudged:
+                    elif (
+                        unverified_mutation
+                        and not post_write_nudged
+                        and remaining_for_tool >= _UNVERIFIED_MUTATION_MIN_REMAINING_SEC
+                    ):
                         post_write_nudged = True
                         result_is_error = True
                         result_text = (
                             "Post-write verification required: you performed a state-changing action "
-                            "(GUI/HTTP write/DB write/email send) without checking live state afterward. "
-                            "Re-read the DB/API/email/GUI state to verify persistence and confirm zero "
+                            f"({unverified_mutation_kind or 'GUI/HTTP write/DB write/email send'}) without checking live state afterward. "
+                            "Re-read the live DB/API/email/GUI state to verify persistence and confirm zero "
                             "unintended side effects, then call finish again."
                         )
-                    elif not _maybe_audit_finish():
+                    elif (
+                        critic_enabled
+                        and not (finish_rejections >= _MAX_FINISH_REJECTIONS and not layer1_ran)
+                        and critic_cycles < _MAX_CRITIC_CYCLES
+                        and remaining_for_tool >= _CRITIC_MIN_REMAINING_SEC
+                    ):
+                        # Layer 2: Compact Fresh-Context v-pro(low) Independent Critic
+                        finish_summary = _extract_finish_summary(raw_args)
+                        c_passed, c_feedback, c_log = await _run_layer2_critic(
+                            state,
+                            messages,
+                            finish_summary,
+                            layer1_already_ran=layer1_ran,
+                            layer1_report=layer1_diag,
+                        )
+                        if c_log is not None:
+                            pending_critic_logs.append(c_log)
+                            c_u = c_log.get("usage") or {}
+                            critic_prompt_tokens_added += int(c_u.get("prompt_tokens", 0) or 0)
+                            critic_comp_tokens_added += int(c_u.get("completion_tokens", 0) or 0)
+                        if c_passed:
+                            audit_patching_active = False
+                            finished = True
+                        else:
+                            critic_cycles += 1
+                            audit_patching_active = True
+                            audit_vision_crops_used = 0
+                            result_is_error = False
+                            result_text = (
+                                f"[Independent Critic Audit — VERDICT: FAIL (cycle {critic_cycles}/{_MAX_CRITIC_CYCLES})]\n"
+                                f"{c_feedback}\n\n"
+                                "Surgical patching rules: fix ONLY the concrete defect(s) listed above, re-verify live state/outputs, "
+                                "and call finish again. Do NOT re-send already-sent emails or re-submit already-persisted writes. "
+                                "If re-inspecting an image (max 4 vision re-crops), verify digit-vs-words ('Bằng chữ') consistency "
+                                "before changing any already-matching amount."
+                            )
+                            esc = _try_escalate(
+                                state,
+                                "critic_reject",
+                                state["step"],
+                                target_override="low",
+                                temporary=False,
+                            )
+                            if esc:
+                                esc_updates.update(esc)
+                            elif effective_escalation_model is not None:
+                                esc_fid, esc_short = effective_escalation_model
+                                esc_updates["active_model_id"] = esc_fid
+                                esc_updates["active_short_name"] = esc_short
+                                esc_updates["reasoning_override"] = _adapt_reasoning_for_model(esc_short, "low")
+                                esc_updates["active_tool_choice"] = _next_tool_choice_for(
+                                    esc_short, state.get("active_tool_choice") or tool_choice
+                                )
+                    else:
                         finished = True
-                elif unverified_mutation and not post_write_nudged:
-                    post_write_nudged = True
-                    result_is_error = True
-                    result_text = (
-                        "Post-write verification required: you performed a state-changing action "
-                        "(GUI/HTTP write/DB write/email send) without checking live state afterward. "
-                        "Re-read the DB/API/email/GUI state to verify persistence and confirm zero "
-                        "unintended side effects, then call finish again."
-                    )
-                elif not _maybe_audit_finish():
-                    finished = True
             else:
                 non_finish_calls += 1
+                turn_tool_chars += len(result_text or "")
+                if name in ("gui_act", "gui_screenshot", "view_image"):
+                    turn_all_local_non_gui = False
+                if result.image_data_uri:
+                    turn_had_image = True
+                if getattr(result, "needs_transcribe", False) and not result_is_error:
+                    any_needs_transcribe = True
+
+                # Record concise action summary for Critic (keep up to 400 chars for mutations so
+                # probe emails / POST payloads / recipients are never truncated out of Critic view).
+                if name in ("write_file", "edit_file", "run_shell", "gui_act"):
+                    is_mut_entry = name in ("write_file", "edit_file", "gui_act") or (
+                        name == "run_shell" and _is_mutation_shell_command(raw_args)
+                    )
+                    arg_cap = 400 if is_mut_entry else 160
+                    worker_action_log.append(
+                        f"step {state['step']}: {name}({raw_args[:arg_cap]}) -> {'ERR' if result_is_error else 'OK'}"
+                    )
+                    if len(worker_action_log) > 40:
+                        del worker_action_log[:-40]
+
                 if result_is_error:
                     non_finish_errors += 1
                 else:
                     if name == "gui_act":
-                        unverified_mutation = True
+                        gui_act_total_count += 1
+                        is_sc = bool(getattr(result, "state_changing", True))
+                        if is_sc:
+                            unverified_mutation = True
+                            unverified_mutation_kind = "gui"
+                            turn_readonly_ingest = False
+                        if result.image_data_uri:
+                            latest_gui_screenshot = result.image_data_uri
                     elif name == "gui_screenshot":
-                        unverified_mutation = False
+                        gui_screenshot_called = True
+                        if unverified_mutation_kind == "gui":
+                            unverified_mutation = False
+                            unverified_mutation_kind = None
+                        if result.image_data_uri:
+                            latest_gui_screenshot = result.image_data_uri
                     elif name == "run_shell":
                         cmd_str = ""
                         try:
@@ -1821,17 +3035,71 @@ def build_agent_graph(
                             cmd_str = raw_args
                         if _is_mutation_shell_command(cmd_str):
                             unverified_mutation = True
-                        elif unverified_mutation and _is_verification_shell_command(cmd_str):
+                            unverified_mutation_kind = "service"
+                            turn_readonly_ingest = False
+                        elif unverified_mutation and unverified_mutation_kind == "service" and _is_live_verification_shell_command(cmd_str):
                             unverified_mutation = False
-                    elif name == "read_file" and unverified_mutation:
-                        unverified_mutation = False
+                            unverified_mutation_kind = None
+                        # Capture nontrivial inline Python/heredoc calc scripts as fallback Critic evidence
+                        if len(cmd_str) > 200 and (
+                            "python3 <<" in cmd_str
+                            or "python3 - <<" in cmd_str
+                            or "python3 -c" in cmd_str
+                            or "/app/output/" in cmd_str
+                        ):
+                            last_inline_calc_script = f"# [captured inline shell step {state['step']}]\n{cmd_str[:7000]}"
+                        # Detect policy/data reads, form inspection, or script prep for proactive role routing
+                        # (strictly 1-shot on the specific transition step, NOT every subsequent read turn!)
+                        if "/app/files" in cmd_str or "http://" in cmd_str or "https://" in cmd_str or ".xlsx" in cmd_str or ".pdf" in cmd_str:
+                            seen_policy_or_data_reads += 1
+                        if (
+                            "/tmp/solve.py" in cmd_str
+                            and _is_mutation_shell_command(cmd_str)
+                            and seen_policy_or_data_reads >= 1
+                        ):
+                            turn_readonly_ingest = False
+                            next_turn_role_hint = "pre_mutation_check"
+                        elif _SOLVE_OR_MUTATION_SCRIPT_RE.search(cmd_str):
+                            turn_readonly_ingest = False
+                    elif name in ("write_file", "edit_file"):
+                        turn_readonly_ingest = False
+                        path_arg = ""
+                        content_arg = ""
+                        try:
+                            parsed_w = json.loads(raw_args)
+                            if isinstance(parsed_w, dict):
+                                path_arg = str(parsed_w.get("path") or "")
+                                content_arg = str(parsed_w.get("content") or parsed_w.get("new_text") or "")
+                        except Exception:
+                            pass
+                        if "/tmp/solve.py" in path_arg or "/tmp/pre_state.json" in path_arg:
+                            next_turn_role_hint = "pre_mutation_check"
+                        elif path_arg.endswith(".py") and _SOLVE_OR_MUTATION_SCRIPT_RE.search(content_arg):
+                            next_turn_role_hint = "pre_mutation_check"
+                        elif "/tmp/facts.md" in path_arg and seen_policy_or_data_reads >= 2:
+                            next_turn_role_hint = "logic_synthesis"
+                        if path_arg.endswith(".py") and len(content_arg) > 100:
+                            last_inline_calc_script = f"# [written {path_arg} at step {state['step']}]\n{content_arg[:7000]}"
+                    elif name in ("read_file", "inspect_pdf", "ocr_files"):
+                        # Note: read_file NEVER clears an ERP/DB/GUI unverified_mutation!
+                        seen_policy_or_data_reads += 1
+                        if (
+                            high_policy_complexity
+                            and seen_policy_or_data_reads == 3
+                            and is_protected_policy_message({"role": "tool", "content": result_text[:2000]}, tc)
+                        ):
+                            next_turn_role_hint = "logic_synthesis"
 
                 if name == "gui_act":
                     gui_act_called = True
                     sc = getattr(result, "screen_changed", None)
+                    is_state_chg = bool(getattr(result, "state_changing", True))
                     if sc is True:
                         any_gui_screen_changed = True
                         all_gui_screen_unchanged = False
+                        if is_state_chg and not result_is_error:
+                            any_gui_interactive_progress = True
+                            gui_state_changing_count += 1
                     elif sc is not False:
                         all_gui_screen_unchanged = False
                     pt = _extract_primary_gui_click(raw_args)
@@ -1869,8 +3137,8 @@ def build_agent_graph(
                         elif (
                             not result_is_error
                             and not img_path.startswith("grid:")
-                            and escalation_model is not None
-                            and (state.get("active_model_id") or full_model_id) != escalation_model[0]
+                            and effective_escalation_model is not None
+                            and (state.get("active_model_id") or full_model_id) != effective_escalation_model[0]
                         ):
                             vision_boost_next_step = True
                             vision_boost_notice = True
@@ -1884,7 +3152,7 @@ def build_agent_graph(
                 else:
                     tool_content = result_text
                     pending_user_images.append(
-                        {"type": "text", "text": f"Image from view_image({result.image_path}):"}
+                        {"type": "text", "text": f"Image from {name}({result.image_path}):"}
                     )
                     pending_user_images.append(
                         {"type": "image_url", "image_url": {"url": result.image_data_uri}}
@@ -1912,6 +3180,14 @@ def build_agent_graph(
         if pending_user_images:
             messages.append({"role": "user", "content": pending_user_images})
 
+        # Save turn-level ingest signals for next turn's role router
+        last_turn_tool_chars = turn_tool_chars
+        last_turn_was_readonly_ingest = turn_readonly_ingest and non_finish_calls > 0 and non_finish_errors == 0
+        last_turn_had_image = turn_had_image
+        last_turn_was_local_non_gui = (
+            turn_all_local_non_gui and not turn_had_image and non_finish_calls > 0 and non_finish_errors == 0
+        )
+
         next_step = state["step"] + 1
         repeat_stop = False
         if not finished:
@@ -1923,15 +3199,13 @@ def build_agent_graph(
                             state,
                             "consecutive_tool_errors",
                             state["step"],
-                            temporary=is_gui,
+                            temporary=is_gui_x11,
                         )
                         if esc:
                             esc_updates.update(esc)
                 else:
                     consecutive_tool_errors = 0
 
-                # Track rolling error signatures (hard tool errors + soft HTTP/script errors)
-                # to catch repeated identical failures like curl -L -X POST -> 404 HTML loops.
                 recent_step_error_sigs.append(step_error_sig)
                 if len(recent_step_error_sigs) > 6:
                     del recent_step_error_sigs[:-6]
@@ -1945,7 +3219,7 @@ def build_agent_graph(
                         "repeated_error",
                         state["step"],
                         target_override="low",
-                        temporary=is_gui,
+                        temporary=is_gui_x11,
                     )
                     if esc:
                         esc_updates.update(esc)
@@ -1978,7 +3252,7 @@ def build_agent_graph(
                             state,
                             "gui_no_screen_change",
                             state["step"],
-                            temporary=is_gui,
+                            temporary=is_gui_x11,
                         )
                         if esc:
                             esc_updates.update(esc)
@@ -2004,7 +3278,7 @@ def build_agent_graph(
                         state,
                         "gui_abab_loop" if (is_gui and is_abab) else "duplicate_call",
                         state["step"],
-                        temporary=is_gui,
+                        temporary=is_gui_x11,
                     )
                     if esc:
                         esc_updates.update(esc)
@@ -2015,38 +3289,56 @@ def build_agent_graph(
                 if len(recent_call_sigs) > 8:
                     del recent_call_sigs[:-8]
 
-            # Step back from temporary v-pro escalation to fast v-swift once unstuck/resolved!
+            # Calibrated de-escalation hysteresis:
+            # - gui_desktop: NEVER de-escalates (stays pinned to v-pro(low)).
+            # - gui_x11: NEVER counts gui_screenshot as progress; requires >=4 consecutive interactive
+            #   gui_act progress steps (screen_changed=True & state_changing=True) AND stays pinned
+            #   once escalated twice (gui_pinned_pro).
+            # - non-GUI: de-escalate only if temporary escalation was requested.
             active_fid_now = esc_updates.get("active_model_id") or state.get("active_model_id") or full_model_id
             if (
                 not repeat_stop
                 and not esc_updates
                 and deescalate_after_progress
+                and not gui_pinned_pro
+                and not is_gui_desktop
+                and not audit_patching_active
                 and active_fid_now != base_model_id
             ):
-                if is_gui and gui_made_progress:
-                    deesc = _deescalate_to_base(state, "gui_unstuck", state["step"])
-                    if deesc:
-                        esc_updates.update(deesc)
-                elif (
-                    non_finish_calls > 0
-                    and non_finish_errors == 0
-                    and step_error_sig is None
-                    and not is_exact_dup
-                    and not is_abab
-                    and not (gui_act_called and all_gui_screen_unchanged)
-                ):
-                    pro_progress_steps += 1
-                    if pro_progress_steps >= 2:
-                        reason = "gui_unstuck" if is_gui else "error_resolved"
-                        deesc = _deescalate_to_base(state, reason, state["step"])
-                        if deesc:
-                            esc_updates.update(deesc)
+                if is_gui_x11:
+                    if gui_act_called:
+                        if any_gui_interactive_progress and non_finish_errors == 0 and not is_exact_dup and not is_abab:
+                            gui_interactive_progress_steps += 1
+                            if gui_interactive_progress_steps >= _GUI_X11_DEESCALATE_PROGRESS_STEPS:
+                                deesc = _deescalate_to_base(state, "gui_unstuck", state["step"])
+                                if deesc:
+                                    esc_updates.update(deesc)
+                        else:
+                            gui_interactive_progress_steps = 0
+                    elif gui_screenshot_called:
+                        # NEVER count gui_screenshot as progress!
+                        pass
+                    elif non_finish_errors > 0 or is_exact_dup or is_abab:
+                        gui_interactive_progress_steps = 0
                 else:
-                    pro_progress_steps = 0
+                    if (
+                        non_finish_calls > 0
+                        and non_finish_errors == 0
+                        and step_error_sig is None
+                        and not is_exact_dup
+                        and not is_abab
+                    ):
+                        pro_progress_steps += 1
+                        if pro_progress_steps >= 2:
+                            deesc = _deescalate_to_base(state, "error_resolved", state["step"])
+                            if deesc:
+                                esc_updates.update(deesc)
+                    else:
+                        pro_progress_steps = 0
 
-        if not finished and not repeat_stop and escalation_model is not None and not esc_updates:
+        if not finished and not repeat_stop and effective_escalation_model is not None and not esc_updates:
             active_fid_now = state.get("active_model_id") or full_model_id
-            if active_fid_now != escalation_model[0]:
+            if active_fid_now != effective_escalation_model[0]:
                 elapsed_now = time.monotonic() - started_at
                 budget_reason: str | None = None
                 if escalate_after_steps is not None and next_step >= escalate_after_steps:
@@ -2059,11 +3351,16 @@ def build_agent_graph(
                         esc_updates.update(esc)
 
         if not finished and not repeat_stop and last_tool_msg is not None:
-            if vision_boost_notice:
+            if vision_boost_notice or any_needs_transcribe:
                 _inject_notice(
                     "\n[System notice: Image loaded — transcribe ALL text, dates, numbers, and checkmarks/crosses "
                     "from this image into your reply or /tmp/facts.md right now before running other commands, "
                     "as images are dropped from context after 2 turns.]",
+                )
+            if audit_vision_reminder:
+                _inject_notice(
+                    f"\n[System notice: Audit vision check {audit_vision_crops_used}/{_MAX_AUDIT_VISION_CROPS} — "
+                    "verify digit-vs-words ('Bằng chữ') and arithmetic totals consistency before changing any already-matching amount.]",
                 )
             if same_image_loop_warning:
                 _inject_notice(
@@ -2073,7 +3370,7 @@ def build_agent_graph(
             elif tmp_many_images_warning:
                 _inject_notice(
                     "\n[System notice: You have viewed >6 distinct /tmp/ images. For remaining multi-page PDFs or image sets, "
-                    "use inspect_pdf or view_image(paths=[...]) contact-sheet montages to save steps, and persist extracted facts to /tmp/facts.md.]",
+                    "use inspect_pdf(page_filter=...) or view_image(paths=[...]) contact-sheet montages to save steps, and persist extracted facts to /tmp/facts.md.]",
                 )
             remaining = time_budget_sec - (time.monotonic() - started_at)
             if remaining <= 45 and not warned_45:
@@ -2104,12 +3401,27 @@ def build_agent_graph(
                         f"\n[System notice: {steps_left} step(s) remaining; finalize and verify outputs then call finish.]",
                     )
 
+        # Record worker's tool results FIRST so they attach to the worker's LLM step,
+        # then record any Layer-2 Critic LLM call(s) with their response_id in trajectory.json.
         trajectory.record_tool_results(log_results)
+        for c_log in pending_critic_logs:
+            trajectory.record_llm_step(
+                step=int(c_log["step"]),
+                model=str(c_log["model"]),
+                response_id=c_log.get("response_id"),
+                finish_reason=c_log.get("finish_reason"),
+                usage=c_log.get("usage"),
+                content=c_log.get("content"),
+                reasoning_content=c_log.get("reasoning_content"),
+                tool_calls=[],
+            )
 
         updates: dict[str, Any] = {
             **esc_updates,
             "messages": messages,
             "step": next_step,
+            "total_prompt_tokens": state["total_prompt_tokens"] + critic_prompt_tokens_added,
+            "total_completion_tokens": state["total_completion_tokens"] + critic_comp_tokens_added,
         }
         if finished:
             trajectory.set_stop_reason("finish_tool")

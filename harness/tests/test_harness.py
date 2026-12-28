@@ -527,13 +527,13 @@ class TestGraphRecovery(unittest.IsolatedAsyncioTestCase):
     async def test_rate_limit_retries_without_model_switch(self) -> None:
         err = _make_http_error(RateLimitError, 429, "Rate limit exceeded")
         ok = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
+        # With fallback_models=[], retries stay strictly on v-swift.
         final, _, create_mock = await self._run_graph(
             [err, err, err, err, err, ok],
-            fallback_models=[("vnptai-hackathon-2026/v-flash", "v-flash")],
+            fallback_models=[],
         )
         self.assertEqual(final["stop_reason"], "finish_tool")
         self.assertEqual(create_mock.call_count, 6)
-        # Every attempt must stay on the same model because all 3 models share the bucket.
         models_called = [call.kwargs["model"] for call in create_mock.call_args_list]
         self.assertTrue(all(m == "vnptai-hackathon-2026/v-swift" for m in models_called))
 
@@ -817,9 +817,9 @@ class TestRollingCompaction(unittest.TestCase):
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "task"},
         ]
-        # Build 6 groups: group 0 has an old image + huge HTML dump (>1800 chars) with /tmp/ocr_batch_1.json;
-        # group 1 has a concise policy snippet (<=1800 chars, stays intact);
-        # group 2 has a 2500-char dump (>=3 turns old -> compacted to ~600 chars with path hint preserved!).
+        # Build 7 groups: group 0 has an old image + huge HTML dump (>4000 chars) with /tmp/ocr_batch_1.json;
+        # group 1 has a policy snippet (<=4000 chars, stays intact);
+        # group 2 has a 5000-char dump (>=4 turns old -> compacted to ~2000 chars with path hint preserved!).
         msgs.append(
             {
                 "role": "assistant",
@@ -832,7 +832,7 @@ class TestRollingCompaction(unittest.TestCase):
                 "role": "tool",
                 "tool_call_id": "c0",
                 "content": [
-                    {"type": "text", "text": ("H" * 1_500) + " saved to /tmp/ocr_batch_1.json " + ("H" * 2_000)},
+                    {"type": "text", "text": ("H" * 2_500) + " saved to /tmp/ocr_batch_1.json " + ("H" * 2_500)},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,OLDIMG"}},
                 ],
             }
@@ -846,7 +846,7 @@ class TestRollingCompaction(unittest.TestCase):
         )
         policy_text = "POLICY_RULE:" + ("R" * 1_200)
         msgs.append({"role": "tool", "tool_call_id": "c1", "content": policy_text})
-        for i in (2, 3, 4, 5):
+        for i in (2, 3, 4, 5, 6):
             msgs.append(
                 {
                     "role": "assistant",
@@ -856,8 +856,8 @@ class TestRollingCompaction(unittest.TestCase):
             )
             content: object = "ok"
             if i == 2:
-                content = ("D" * 1_000) + " /tmp/ocr_batch_2.json " + ("D" * 1_500)
-            elif i == 5:
+                content = ("D" * 2_500) + " /tmp/ocr_batch_2.json " + ("D" * 2_500)
+            elif i == 6:
                 content = [
                     {"type": "text", "text": "latest"},
                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,NEWIMG"}},
@@ -875,19 +875,19 @@ class TestRollingCompaction(unittest.TestCase):
         # Old image stripped, latest image kept.
         self.assertNotIn("OLDIMG", dumped)
         self.assertIn("NEWIMG", dumped)
-        # Concise policy snippet (<= 1800 chars) stays intact.
+        # Policy snippet stays intact.
         self.assertIn(policy_text, dumped)
-        # Oversized dumps (>1800 chars, >=3 turns old) compacted to ~600 chars while preserving /tmp/ocr_batch_* paths!
+        # Oversized dumps (>4000 chars, >=4 turns old) compacted to ~2000 chars while preserving /tmp/ocr_batch_* paths!
         self.assertIn("compacted", dumped)
         self.assertIn("/tmp/ocr_batch_1.json", dumped)
         self.assertIn("/tmp/ocr_batch_2.json", dumped)
 
-        # Soft prompt token ceiling (18,000) triggers Tier 2 well before 64K.
-        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 18_000)
+        # Soft prompt token ceiling (28,000) triggers Tier 2 well before 64K.
+        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 28_000)
         compacted_soft, did_soft = compact_messages(
             msgs,
             context_limit=64_000,
-            last_prompt_tokens=20_000,
+            last_prompt_tokens=30_000,
             soft_token_limit=DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
         )
         self.assertTrue(did_soft)
@@ -902,7 +902,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(agent._time_budget_sec, 520)
             self.assertEqual(agent._max_rpm, 20)
             self.assertEqual(agent._max_tpm, 200_000)
-            self.assertEqual(agent._soft_prompt_token_limit, 18_000)
+            self.assertEqual(agent._soft_prompt_token_limit, 28_000)
             self.assertFalse(agent._allow_fallback)
 
             explicit = BaselineAgent(logs_dir=Path(tmp), max_steps="12")
@@ -964,10 +964,10 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
     async def test_rate_limiter_aimd_and_min_interval(self) -> None:
         limiter = RateLimiter(max_rpm=10, max_tpm=100_000, window_sec=60.0, min_interval_sec=0.05)
-        self.assertEqual(SAFE_MAX_RPM, 16)
+        self.assertEqual(SAFE_MAX_RPM, 18)
         self.assertEqual(SAFE_MAX_TPM, 185_000)
         self.assertEqual(SAFE_WINDOW_SEC, 61.0)
-        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 1.2)
+        self.assertEqual(SAFE_MIN_INTERVAL_SEC, 0.4)
         s1, w1 = await limiter.acquire(100)
         self.assertEqual(w1, 0.0)
         await limiter.release(s1)
@@ -1000,29 +1000,48 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
         est_shrunk = estimate_messages_tokens(msgs, last_prompt_tokens=10_000)
         self.assertLess(est_shrunk, 6_500)
 
-    async def test_graph_rate_limiter_acquire_capped_at_15s_and_realistic_reservation(self) -> None:
-        calls: list[tuple[int, float | None]] = []
+    async def test_graph_rate_limiter_acquire_model_aware_no_15s_bypass(self) -> None:
+        calls: list[tuple[str, int, float | None, float | None]] = []
 
         class _RecordingLimiter:
             async def acquire(
                 self,
+                model_id: str,
                 est_tokens: int,
+                *,
                 max_wait_sec: float | None = None,
-            ) -> tuple[int, float]:
-                calls.append((est_tokens, max_wait_sec))
-                return len(calls), 0.0
+                deadline: float | None = None,
+                remaining_budget_sec: float | None = None,
+            ) -> float:
+                _ = max_wait_sec
+                calls.append((model_id, est_tokens, deadline, remaining_budget_sec))
+                return 0.0
 
-            async def record_usage(self, slot_id: int, actual_tokens: int) -> None:
-                _ = (slot_id, actual_tokens)
+            async def record_usage(
+                self,
+                model_id: str,
+                actual_tokens: int,
+                *,
+                reserved_tokens: int = 0,
+            ) -> None:
+                _ = (model_id, actual_tokens, reserved_tokens)
 
-            async def release(self, slot_id: int) -> None:
-                _ = slot_id
+            async def release(self, model_id: str, *, reserved_tokens: int = 0) -> None:
+                _ = (model_id, reserved_tokens)
 
-            async def on_success(self) -> None:
+            async def on_success(self, model_id: str | None = None) -> None:
+                _ = model_id
                 return None
 
-            async def on_rate_limit(self, cooldown_sec: float, *, slot_id: int | None = None) -> None:
-                _ = (cooldown_sec, slot_id)
+            async def on_rate_limit(
+                self,
+                model_id: str,
+                retry_after: float | None = None,
+                *,
+                reserved_tokens: int = 0,
+            ) -> float:
+                _ = (model_id, retry_after, reserved_tokens)
+                return 0.0
 
         shell_tc = SimpleNamespace(
             id="c_1",
@@ -1055,30 +1074,38 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
 
         self.assertEqual(final["stop_reason"], "finish_tool")
         self.assertEqual(len(calls), 2)
-        # Every single acquire() call is capped at <= 15.0s even with >500s remaining.
-        for _, max_wait in calls:
-            self.assertIsNotNone(max_wait)
-            self.assertLessEqual(max_wait, 15.0)
-            self.assertEqual(max_wait, 15.0)
-        # Turn 0 adds schema_overhead=800 + output_allowance=600; turn 1 omits schema_overhead (already in last_prompt_tokens).
-        est_turn0, _ = calls[0]
-        est_turn1, _ = calls[1]
-        self.assertGreater(est_turn0, 1_400)
-        # Turn 1 has last_prompt_tokens=1200 -> est_messages + 600 (no +800 schema overhead).
-        self.assertLess(est_turn1, 2_500)
+        # Model-aware acquire passes model_id, deadline, and remaining_budget_sec (NO 15s bypass!).
+        for model_id, _, dl, rem_b in calls:
+            self.assertEqual(model_id, "vnptai-hackathon-2026/v-swift")
+            self.assertIsNotNone(dl)
+            self.assertIsNotNone(rem_b)
+            self.assertGreater(rem_b or 0.0, 500.0)
+        # Turn 0 adds schema_overhead=800 + output_allowance=1200; turn 1 omits schema_overhead.
+        _, est_turn0, _, _ = calls[0]
+        _, est_turn1, _, _ = calls[1]
+        self.assertGreater(est_turn0, 2_000)
+        self.assertLess(est_turn1, 3_500)
 
-    async def test_rate_limit_one_step_failover_and_allow_fallback_false(self) -> None:
+    async def test_rate_limit_sticky_failover_and_allow_fallback_false(self) -> None:
         err = _make_http_error(RateLimitError, 429, "Rate limit exceeded", code="IDG_00000429")
         shell_tc = SimpleNamespace(
             id="c_s1",
             function=SimpleNamespace(name="run_shell", arguments='{"command":"echo step1"}'),
         )
         ok_step1 = _make_response(tool_calls=[shell_tc], finish_reason="tool_calls")
+        ok_step2 = _make_response(
+            tool_calls=[SimpleNamespace(id="c_s2", function=SimpleNamespace(name="run_shell", arguments='{"command":"echo step2"}'))],
+            finish_reason="tool_calls",
+        )
+        ok_step3 = _make_response(
+            tool_calls=[SimpleNamespace(id="c_s3", function=SimpleNamespace(name="run_shell", arguments='{"command":"echo step3"}'))],
+            finish_reason="tool_calls",
+        )
         ok_finish = _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls")
 
-        # 1) With v-pro in fallbacks: 1st 429 retries v-swift, 2nd 429 fails over 1 step to v-pro (low, max_tokens>=12288),
-        #    and the next step restores v-swift (off).
-        create_mock = AsyncMock(side_effect=[err, err, ok_step1, ok_finish])
+        # 1) With v-pro in fallbacks: 1st 429 retries v-swift, 2nd 429 triggers STICKY failover to v-pro
+        #    for >=3 steps (eliminating 1-step ping-pong), then returns to v-swift after cooldown!
+        create_mock = AsyncMock(side_effect=[err, err, ok_step1, ok_step2, ok_step3, ok_finish])
         fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
         with tempfile.TemporaryDirectory() as tmp:
             logs_dir = Path(tmp)
@@ -1094,7 +1121,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=300,
-                started_at=time.monotonic() - 210,  # <120s left so pre_finish_audit does not trigger
+                started_at=time.monotonic() - 260,  # <50s left so Layer-2 Critic does not trigger
                 fallback_models=[
                     ("vnptai-hackathon-2026/v-swift", "v-swift"),
                     ("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1106,18 +1133,18 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
 
         self.assertEqual(final["stop_reason"], "finish_tool")
-        self.assertEqual(create_mock.call_count, 4)
+        self.assertEqual(create_mock.call_count, 6)
         # Call 0 & 1: v-swift (initial + 1st retry)
         self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
         self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
-        # Call 2: 2nd 429 triggers 1-step failover to v-pro (low, max_tokens=12288)
-        self.assertEqual(create_mock.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
-        self.assertEqual(create_mock.call_args_list[2].kwargs["reasoning_effort"], "low")
-        self.assertGreaterEqual(create_mock.call_args_list[2].kwargs["max_tokens"], 12288)
-        # Call 3 (next step): restored cleanly to v-swift (off, max_tokens=8192)
-        self.assertEqual(create_mock.call_args_list[3].kwargs["model"], "vnptai-hackathon-2026/v-swift")
-        self.assertNotIn("reasoning_effort", create_mock.call_args_list[3].kwargs)
-        self.assertEqual(create_mock.call_args_list[3].kwargs["max_tokens"], 8192)
+        # Calls 2, 3, 4 (steps 0, 1, 2): STICKY on v-pro(low, max_tokens>=12288) — no 1-step ping-pong!
+        for idx in (2, 3, 4):
+            self.assertEqual(create_mock.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+            self.assertEqual(create_mock.call_args_list[idx].kwargs["reasoning_effort"], "low")
+            self.assertGreaterEqual(create_mock.call_args_list[idx].kwargs["max_tokens"], 12288)
+        # Call 5 (step 3): sticky cooldown expired -> cleanly back on v-swift(off)
+        self.assertEqual(create_mock.call_args_list[5].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+        self.assertNotIn("reasoning_effort", create_mock.call_args_list[5].kwargs)
         self.assertTrue(any(s.get("error_type") == "rate_limit_failover" for s in traj_data["steps"]))
 
         # 2) With allow_fallback=False (fallback_models=[]): stays on v-swift for all 429 retries.
@@ -1137,7 +1164,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=300,
-                started_at=time.monotonic() - 210,
+                started_at=time.monotonic() - 260,
                 fallback_models=[],
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
@@ -1641,6 +1668,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 _make_response(tool_calls=[view_tmp_tc], finish_reason="tool_calls"),   # call 2: back to v-swift off
                 _make_response(tool_calls=[view_grid_tc], finish_reason="tool_calls"),  # call 3: v-swift off (/tmp no boost)
                 _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),  # call 4: v-swift off (grid no boost)
+                _make_response(content="VERDICT: PASS\nVerified.", finish_reason="stop"),  # call 5: Layer-2 Critic PASS
             ]
         )
         fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
@@ -1659,7 +1687,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=520,
-                started_at=time.monotonic() - 430,  # <100s remaining so pre_finish_audit does not mask boost check
+                started_at=time.monotonic() - 400,  # ~120s left (>100s timeout check)
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1720,7 +1748,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=520,
-                started_at=time.monotonic() - 430,  # <100s remaining so pre_finish_audit does not mask boost check
+                started_at=time.monotonic() - 480,  # <50s remaining so Layer-2 Critic does not mask boost check
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1737,12 +1765,15 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(create_mock.call_args_list[4].kwargs["model"], "vnptai-hackathon-2026/v-pro")
             self.assertEqual(create_mock.call_args_list[4].kwargs["reasoning_effort"], "medium")
 
-    async def test_pre_finish_audit_gate_fires_once_and_skips_low_budget_or_pro(self) -> None:
-        # 1) On v-swift with >= 100s left -> fires ONCE, escalates to v-pro low, accepts 2nd finish.
+    async def test_pre_finish_critic_gate_fires_on_all_models_and_skips_low_budget(self) -> None:
+        # 1) On v-swift with >= 50s left -> Layer-2 fresh-context Critic fires (v-pro low, 2 msgs),
+        #    FAIL injects defects & switches worker to v-pro(low), then PASS accepts finish!
         cm1 = AsyncMock(
             side_effect=[
                 _make_response(tool_calls=[_make_finish_tc("f1")], finish_reason="tool_calls"),
+                _make_response(content="VERDICT: FAIL\n1. Missing policy clause 3 deduction.", finish_reason="stop", response_id="resp-critic-1"),
                 _make_response(tool_calls=[_make_finish_tc("f2")], finish_reason="tool_calls"),
+                _make_response(content="VERDICT: PASS\nAll clauses verified.", finish_reason="stop", response_id="resp-critic-2"),
             ]
         )
         fc1 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm1)))
@@ -1765,20 +1796,29 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
                 escalation_reasoning="low",
+                instruction="Verify policy clause 3 and write /app/output/answer.json.",
             )
             final1 = await g1.ainvoke(_initial_state())
             self.assertEqual(final1["stop_reason"], "finish_tool")
-            self.assertEqual(cm1.call_count, 2)
+            self.assertEqual(cm1.call_count, 4)
+            # Call 0: worker v-swift
             self.assertEqual(cm1.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
+            # Call 1: fresh-context Critic on v-pro(low) with clean 2-message prompt (NO tools!)
             self.assertEqual(cm1.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-pro")
             self.assertEqual(cm1.call_args_list[1].kwargs["reasoning_effort"], "low")
+            self.assertEqual(len(cm1.call_args_list[1].kwargs["messages"]), 2)
+            self.assertNotIn("tools", cm1.call_args_list[1].kwargs)
+            # Call 2: worker switched to v-pro(low) for surgical patching
+            self.assertEqual(cm1.call_args_list[2].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+            self.assertEqual(cm1.call_args_list[2].kwargs["reasoning_effort"], "low")
+            # Call 3: Critic PASS -> finishes!
+            self.assertEqual(cm1.call_args_list[3].kwargs["model"], "vnptai-hackathon-2026/v-pro")
             traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
-            self.assertTrue(any(s.get("error_type") == "escalate:pre_finish_audit" for s in traj_data["steps"]))
-            first_tool_out = next(s for s in traj_data["steps"] if s.get("tool_results"))["tool_results"][0]
-            self.assertFalse(first_tool_out["is_error"])
-            self.assertIn("Pre-finish audit checkpoint", first_tool_out["output"])
+            resp_ids = [s.get("response_id") for s in traj_data["steps"]]
+            self.assertIn("resp-critic-1", resp_ids)
+            self.assertIn("resp-critic-2", resp_ids)
 
-        # 2) On v-swift with < 100s remaining -> skipped (accepts 1st finish immediately).
+        # 2) With < 50s remaining -> Critic skipped (accepts 1st finish immediately).
         cm2 = AsyncMock(side_effect=[_make_response(tool_calls=[_make_finish_tc("f1")], finish_reason="tool_calls")])
         fc2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm2)))
         with tempfile.TemporaryDirectory() as tmp:
@@ -1794,7 +1834,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=300,
-                started_at=time.monotonic() - 220,  # ~80s left
+                started_at=time.monotonic() - 260,  # ~40s left (< 50s threshold)
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1804,8 +1844,13 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(final2["stop_reason"], "finish_tool")
             self.assertEqual(cm2.call_count, 1)
 
-        # 3) Already on v-pro -> skipped (accepts 1st finish immediately).
-        cm3 = AsyncMock(side_effect=[_make_response(tool_calls=[_make_finish_tc("f1")], finish_reason="tool_calls")])
+        # 3) Already on v-pro -> Critic STILL fires (old skip removed!) and accepts on PASS.
+        cm3 = AsyncMock(
+            side_effect=[
+                _make_response(tool_calls=[_make_finish_tc("f1")], finish_reason="tool_calls"),
+                _make_response(content="VERDICT: PASS\nExact match.", finish_reason="stop", response_id="resp-critic-pro"),
+            ]
+        )
         fc3 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm3)))
         with tempfile.TemporaryDirectory() as tmp:
             traj3 = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-pro"})
@@ -1828,7 +1873,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             )
             final3 = await g3.ainvoke(_initial_state(model_id="vnptai-hackathon-2026/v-pro", short_name="v-pro"))
             self.assertEqual(final3["stop_reason"], "finish_tool")
-            self.assertEqual(cm3.call_count, 1)
+            self.assertEqual(cm3.call_count, 2)
 
 
 if __name__ == "__main__":
