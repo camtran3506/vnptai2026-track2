@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import importlib.util
 import logging
 import math
 import os
@@ -32,6 +33,14 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_REQUIRED_OCR_MODULES: tuple[str, ...] = (
+    "onnxruntime",
+    "rapidocr_onnxruntime",
+    "cv2",
+    "numpy",
+    "pypdfium2",
+)
 
 REQUIRED_MODEL_FILES: tuple[str, ...] = (
     "ppocrv5_mobile_det.onnx",
@@ -182,7 +191,8 @@ def resolve_ocr_models_dir() -> Path | None:
     3. /harness/ocr_models
     4. harness/ocr_models (package root)
     5. <repo>/st_osv/ocr_models
-    6. <module_dir>/models
+    6. package-relative ocr_models/ (harness/src/harness/ocr_models, harness/src/ocr_models)
+    7. <module_dir>/models
     """
     candidates: list[Path] = []
     for env_key in ("VNPT_OCR_MODELS_DIR", "ST_OSV_OCR_MODELS_DIR"):
@@ -197,14 +207,44 @@ def resolve_ocr_models_dir() -> Path | None:
     candidates.extend([
         Path("/harness/ocr_models"),
         harness_root / "ocr_models",
-        here.parent.parent / "ocr_models",
         repo_root / "st_osv" / "ocr_models",
+        here.parent / "ocr_models",
+        here.parent.parent / "ocr_models",
         here.parent / "models",
     ])
     for cand in candidates:
         if _dir_has_all_models(cand):
             return cand
     return None
+
+
+def _is_ocr_disabled_by_env() -> bool:
+    for env_key in ("VNPT_DISABLE_LOCAL_OCR", "ST_OSV_DISABLE_LOCAL_OCR"):
+        if os.environ.get(env_key, "").strip().lower() in ("1", "true", "yes"):
+            return True
+    return False
+
+
+def is_ocr_available() -> bool:
+    """Return True iff offline CPU OCR is enabled, runtime deps are installed, and models exist.
+
+    Fast and side-effect-free (does not load ONNX sessions).
+    """
+    if _is_ocr_disabled_by_env():
+        return False
+    if _ENGINE_INSTANCE is not None:
+        return True
+    if _ENGINE_INIT_FAILED:
+        return False
+    if resolve_ocr_models_dir() is None:
+        return False
+    for mod_name in _REQUIRED_OCR_MODULES:
+        try:
+            if importlib.util.find_spec(mod_name) is None:
+                return False
+        except Exception:  # noqa: BLE001
+            return False
+    return True
 
 
 def _resolve_num_threads() -> int:
@@ -1104,6 +1144,7 @@ __all__ = [
     "OCRResult",
     "LocalOCREngine",
     "resolve_ocr_models_dir",
+    "is_ocr_available",
     "resolve_ocr_workers",
     "get_rotate_crop_image",
     "sort_and_group_boxes",
