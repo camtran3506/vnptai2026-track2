@@ -15,22 +15,28 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from harness.gui import (
     ACTION_ALIASES,
     DEFAULT_GUI_MAX_SIDE,
+    GLOBAL_CHANGED_FRAC_THRESHOLD,
     GUI_DESKTOP_MAX_SCROLL_DELTA,
     MAX_ACTIONS_PER_CALL,
+    PIXEL_CHANGE_CHANNEL_THRESHOLD,
     RECOMMENDED_MAX_BATCH_ACTIONS,
+    ROI_CHANGED_FRAC_THRESHOLD,
     VALID_ACTION_TYPES,
     GuiController,
     _DESKTOP_ACTION_RUNNER,
     _X11_ACTION_RUNNER,
+    _apply_ctrl_w_guard,
     _normalize_action_list,
     _unpack_xy_pairs,
+    compute_dual_pixel_diff,
     compute_pixel_diff_ratio,
     draw_coordinate_grid,
+    is_state_changing_action_batch,
 )
 from harness.probe import (
     MAX_SUMMARY_CHARS,
@@ -191,12 +197,149 @@ class TestGuiNormalizationAndActions(unittest.TestCase):
     def test_constants_and_action_types(self) -> None:
         self.assertEqual(MAX_ACTIONS_PER_CALL, 60)
         self.assertEqual(RECOMMENDED_MAX_BATCH_ACTIONS, 5)
-        self.assertEqual(DEFAULT_GUI_MAX_SIDE, 1024)
+        self.assertEqual(DEFAULT_GUI_MAX_SIDE, 1280)
         self.assertEqual(GUI_DESKTOP_MAX_SCROLL_DELTA, 10)
-        for required in ("click", "double_click", "triple_click", "clear_field", "drag", "type", "key", "scroll", "wait"):
+        self.assertEqual(PIXEL_CHANGE_CHANNEL_THRESHOLD, 12)
+        self.assertAlmostEqual(GLOBAL_CHANGED_FRAC_THRESHOLD, 0.0002)
+        self.assertAlmostEqual(ROI_CHANGED_FRAC_THRESHOLD, 0.002)
+        for required in (
+            "click",
+            "double_click",
+            "triple_click",
+            "clear_field",
+            "drag",
+            "type",
+            "key",
+            "scroll",
+            "wait",
+            "navigate",
+        ):
             self.assertIn(required, VALID_ACTION_TYPES)
-        for alias in ("left_click", "right_click", "middle_click", "clear", "clear_input", "clear_text"):
+        for alias in (
+            "left_click",
+            "right_click",
+            "middle_click",
+            "clear",
+            "clear_input",
+            "clear_text",
+            "goto",
+        ):
             self.assertIn(alias, ACTION_ALIASES)
+
+    def test_type_with_xy_auto_expands_to_click_and_type(self) -> None:
+        expanded = _normalize_action_list(
+            _unpack_xy_pairs({"type": "type", "x": 1100, "y": 615, "text": "51,52"}),
+            orig_size=(1280, 800),
+        )
+        self.assertEqual(
+            expanded,
+            [
+                {"type": "click", "x": 1100, "y": 615},
+                {"type": "type", "text": "51,52"},
+            ],
+        )
+        # Coordinate shorthand + clamping
+        expanded_coord = _normalize_action_list(
+            _unpack_xy_pairs({"type": "type", "coordinate": [2000, -5], "text": "abc"}),
+            orig_size=(1280, 720),
+        )
+        self.assertEqual(
+            expanded_coord,
+            [
+                {"type": "click", "x": 1279, "y": 0},
+                {"type": "type", "text": "abc"},
+            ],
+        )
+        # Type without coordinates stays single action
+        self.assertEqual(
+            _normalize_action_list({"type": "type", "text": "hello"}),
+            [{"type": "type", "text": "hello"}],
+        )
+        # Partial coordinate fails cleanly
+        with self.assertRaises(ValueError):
+            _normalize_action_list({"type": "type", "x": 100, "text": "bad"})
+
+    def test_navigate_and_goto_normalization(self) -> None:
+        self.assertEqual(
+            _normalize_action_list({"type": "navigate", "url": "http://erp.local:8080/admin"}),
+            [{"type": "navigate", "url": "http://erp.local:8080/admin"}],
+        )
+        self.assertEqual(
+            _normalize_action_list({"type": "goto", "url": "biz.local:8080/mail"}),
+            [{"type": "navigate", "url": "http://biz.local:8080/mail"}],
+        )
+        with self.assertRaises(ValueError):
+            _normalize_action_list({"type": "navigate", "url": ""})
+        with self.assertRaises(ValueError):
+            _normalize_action_list({"type": "navigate", "url": "javascript:alert(1)"})
+
+    def test_ctrl_w_guard_caps_batch_and_warns_on_repeat(self) -> None:
+        batch = [
+            {"type": "key", "keys": ["ctrl", "w"]},
+            {"type": "key", "keys": ["ctrl", "w"]},
+            {"type": "key", "keys": ["ctrl", "w"]},
+            {"type": "wait", "seconds": 0.2},
+        ]
+        guarded, warns, count, capped = _apply_ctrl_w_guard(batch, prior_ctrl_w_count=0)
+        self.assertTrue(capped)
+        self.assertEqual(count, 1)
+        self.assertEqual(len(guarded), 2)
+        self.assertEqual(guarded[0], {"type": "key", "keys": ["ctrl", "w"]})
+        self.assertTrue(any("Capped ctrl+w" in w for w in warns))
+
+        # Repeated ctrl+w on next turn emits repeat warning
+        guarded2, warns2, count2, capped2 = _apply_ctrl_w_guard(
+            [{"type": "key", "keys": ["ctrl", "w"]}],
+            prior_ctrl_w_count=1,
+        )
+        self.assertFalse(capped2)
+        self.assertEqual(count2, 1)
+        self.assertEqual(len(guarded2), 1)
+        self.assertTrue(any("Repeated ctrl+w" in w for w in warns2))
+
+    def test_is_state_changing_action_batch(self) -> None:
+        # Pure viewing / navigation batches -> False
+        self.assertFalse(is_state_changing_action_batch([]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "scroll", "x": 640, "y": 360, "dy": 5}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "wait", "seconds": 0.5}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "move", "x": 100, "y": 100}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "hover", "x": 100, "y": 100}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "screenshot"}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "navigate", "url": "http://erp.local:8080/"}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "goto", "url": "http://mail.local:8080/mail"}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "key", "key": "Alt+Left"}]))
+        self.assertFalse(is_state_changing_action_batch([{"type": "key", "keys": ["pagedown"]}, {"type": "wait", "seconds": 0.2}]))
+        self.assertFalse(
+            is_state_changing_action_batch(
+                [
+                    {"type": "key", "keys": ["ctrl", "l"]},
+                    {"type": "type", "text": "http://biz.local:8080/mail"},
+                    {"type": "key", "keys": ["enter"]},
+                ]
+            )
+        )
+        self.assertFalse(
+            is_state_changing_action_batch(
+                [
+                    {"type": "click", "x": 400, "y": 62},
+                    {"type": "key", "keys": ["ctrl", "a"]},
+                    {"type": "type", "text": "http://erp.local:8080/admin/phieu-chi"},
+                    {"type": "key", "keys": ["enter"]},
+                ]
+            )
+        )
+
+        # Interactive / mutating batches -> True
+        self.assertTrue(is_state_changing_action_batch([{"type": "click", "x": 300, "y": 400}]))
+        self.assertTrue(is_state_changing_action_batch([{"type": "double_click", "x": 300, "y": 400}]))
+        self.assertTrue(is_state_changing_action_batch([{"type": "clear_field", "x": 1100, "y": 650, "text": "9.985.000"}]))
+        self.assertTrue(is_state_changing_action_batch([{"type": "type", "text": "VUOT_HAN_MUC"}]))
+        self.assertTrue(is_state_changing_action_batch([{"type": "key", "key": "Return"}]))
+        self.assertTrue(
+            is_state_changing_action_batch(
+                [{"type": "scroll", "x": 500, "y": 300, "dy": 4}, {"type": "click", "x": 500, "y": 300}]
+            )
+        )
 
     def test_clear_field_normalization_and_aliases(self) -> None:
         out = _normalize_action_list(
@@ -269,21 +412,37 @@ class TestGuiNormalizationAndActions(unittest.TestCase):
             [{"type": "key", "keys": ["down"]}],
         )
 
-    def test_pixel_diff_ratio_and_red_crosshair_grid(self) -> None:
-        img_a = Image.new("RGB", (600, 400), (240, 240, 240))
-        img_b = Image.new("RGB", (600, 400), (240, 240, 240))
-        img_c = Image.new("RGB", (600, 400), (20, 40, 180))
+    def test_pixel_diff_ratio_and_four_edge_grid_with_intersection_ticks(self) -> None:
+        img_a = Image.new("RGB", (1280, 800), (240, 240, 240))
+        img_b = Image.new("RGB", (1280, 800), (240, 240, 240))
+        img_c = Image.new("RGB", (1280, 800), (20, 40, 180))
         self.assertEqual(compute_pixel_diff_ratio(img_a, img_b), 0.0)
         diff_ac = compute_pixel_diff_ratio(img_a, img_c)
         self.assertGreater(diff_ac, 0.5)
         self.assertLessEqual(diff_ac, 1.0)
 
-        # Draw grid with red crosshair at (250, 180)
-        gridded = draw_coordinate_grid(img_a, orig_size=(600, 400), last_click_xy=(250, 180))
+        # Draw 4-edge grid with red crosshair at (250, 180)
+        gridded = draw_coordinate_grid(img_a, orig_size=(1280, 800), last_click_xy=(250, 180))
         r, g, b = gridded.getpixel((250, 180))
         self.assertGreater(r, 200)
         self.assertLess(g, 80)
         self.assertLess(b, 80)
+
+        # Verify labels exist on ALL 4 edges: top, bottom, left, right
+        def _has_dark_badge(box: tuple[int, int, int, int], max_rgb: int = 120) -> bool:
+            patch_img = gridded.crop(box)
+            raw = patch_img.tobytes()
+            for idx in range(0, len(raw), 3):
+                if raw[idx] < max_rgb and raw[idx + 1] < max_rgb and raw[idx + 2] < max_rgb:
+                    return True
+            return False
+
+        self.assertTrue(_has_dark_badge((980, 0, 1030, 20)), "Missing top X label near x=1000")
+        self.assertTrue(_has_dark_badge((980, 775, 1030, 800)), "Missing bottom X label near x=1000")
+        self.assertTrue(_has_dark_badge((0, 595, 35, 625)), "Missing left Y label near y=600")
+        self.assertTrue(_has_dark_badge((1235, 595, 1280, 625)), "Missing right Y label near y=600")
+        # Verify 200px interior intersection marker near (1000, 600)
+        self.assertTrue(_has_dark_badge((1000, 600, 1065, 625)), "Missing 200px intersection badge at (1000,600)")
 
         # Cropped & scaled view maps original click (450, 300) into cropped space
         cropped = Image.new("RGB", (200, 200), (240, 240, 240))
@@ -298,6 +457,49 @@ class TestGuiNormalizationAndActions(unittest.TestCase):
         self.assertGreater(rc, 200)
         self.assertLess(gc, 80)
         self.assertLess(bc, 80)
+
+    def test_dual_pixel_diff_detects_small_tkinter_typing_and_ignores_noise(self) -> None:
+        base = Image.new("RGB", (1280, 800), (245, 245, 245))
+        # Simulate tiny Tkinter typing edit at (1100, 650): 11x10 = 110 dark pixels
+        # Global fraction = 110 / 1,024,000 = 0.000107 < 0.0002,
+        # but local ROI (321x121 = 38,841 px) fraction = 110 / 38,841 = 0.00283 >= 0.002!
+        typed = base.copy()
+        ImageDraw.Draw(typed).rectangle([1095, 645, 1105, 654], fill=(10, 10, 10))
+        dual_roi = compute_dual_pixel_diff(
+            base,
+            typed,
+            action_points=[(1100, 650)],
+            orig_size=(1280, 800),
+        )
+        self.assertTrue(dual_roi["screen_changed"])
+        self.assertLess(dual_roi["pixel_diff_ratio"], GLOBAL_CHANGED_FRAC_THRESHOLD)
+        self.assertIsNotNone(dual_roi["roi_diff_ratio"])
+        self.assertGreaterEqual(dual_roi["roi_diff_ratio"], ROI_CHANGED_FRAC_THRESHOLD)
+
+        # Simulate moderate global edit (20x15 = 300 pixels anywhere -> global >= 0.0002)
+        saved_banner = base.copy()
+        ImageDraw.Draw(saved_banner).rectangle([820, 740, 839, 754], fill=(0, 140, 0))
+        dual_global = compute_dual_pixel_diff(
+            base,
+            saved_banner,
+            action_points=[(100, 100)],  # far away from banner
+            orig_size=(1280, 800),
+        )
+        self.assertTrue(dual_global["screen_changed"])
+        self.assertGreaterEqual(dual_global["pixel_diff_ratio"], GLOBAL_CHANGED_FRAC_THRESHOLD)
+        self.assertEqual(dual_global["roi_diff_ratio"], 0.0)
+
+        # Simulate sub-threshold JPEG compression noise (channel diff = 5 < 12)
+        noisy = Image.new("RGB", (1280, 800), (240, 240, 240))
+        dual_noise = compute_dual_pixel_diff(
+            base,
+            noisy,
+            action_points=[(640, 400)],
+            orig_size=(1280, 800),
+        )
+        self.assertFalse(dual_noise["screen_changed"])
+        self.assertEqual(dual_noise["pixel_diff_ratio"], 0.0)
+        self.assertEqual(dual_noise["roi_diff_ratio"], 0.0)
 
     def test_no_macos_fonts_or_xdotool_sync(self) -> None:
         gui_src = (Path(__file__).resolve().parents[1] / "src" / "harness" / "gui.py").read_text(encoding="utf-8")
@@ -364,13 +566,17 @@ class TestDesktopAndX11Runners(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out["ok"])
         self.assertTrue(all(u == "http://gui.local:8000/v1/action" for u in seen_urls))
-        # Verify clear_field sent double_click -> click -> keys -> type
-        types = [b["type"] for b in seen_bodies]
-        self.assertIn("double_click", types)
-        self.assertIn("click", types)
-        self.assertIn("key", types)
-        self.assertIn("type", types)
-        self.assertTrue(any(b.get("text") == "Cập nhật 500.000" for b in seen_bodies))
+        # Verify clean desktop clear_field: click -> ctrl+a -> backspace -> type (NO double_click / home / shift+end)
+        clear_bodies = seen_bodies[:4]
+        self.assertEqual(
+            clear_bodies,
+            [
+                {"type": "click", "x": 320, "y": 240},
+                {"type": "key", "keys": ["ctrl", "a"]},
+                {"type": "key", "keys": ["backspace"]},
+                {"type": "type", "text": "Cập nhật 500.000"},
+            ],
+        )
         # Verify scroll clamped dy=42 -> 10 before POSTing and fell back to direction/amount
         scroll_posts = [b for b in seen_bodies if b.get("type") == "scroll"]
         self.assertEqual(scroll_posts[0]["dy"], 10)
@@ -378,7 +584,35 @@ class TestDesktopAndX11Runners(unittest.TestCase):
         self.assertEqual(scroll_posts[1]["amount"], 10)
         self.assertTrue(any("dy=+10 DOWN" in r for r in out["results"]))
 
-    def test_x11_runner_atomic_clear_field_with_vietnamese_clipboard(self) -> None:
+    def test_desktop_runner_navigate_executes_ctrl_l_type_enter(self) -> None:
+        seen_bodies: list[dict[str, Any]] = []
+
+        def _handler(url: str, headers: dict[str, str], body: dict[str, Any]) -> tuple[int, str]:
+            _ = (url, headers)
+            seen_bodies.append(body)
+            return 200, '{"ok": true}'
+
+        rc, out = _run_desktop_runner_in_process(
+            {
+                "actions": [
+                    {"type": "navigate", "url": "http://erp.local:8080/admin/phieu-chi/PC-4509"},
+                ],
+                "wait_after_ms": 100,
+            },
+            _handler,
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertEqual(
+            seen_bodies,
+            [
+                {"type": "key", "keys": ["ctrl", "l"]},
+                {"type": "type", "text": "http://erp.local:8080/admin/phieu-chi/PC-4509"},
+                {"type": "key", "keys": ["enter"]},
+            ],
+        )
+
+    def test_x11_runner_reliable_separate_clear_field_with_vietnamese_clipboard(self) -> None:
         rc, out, calls = _run_x11_runner_in_process(
             {
                 "actions": [
@@ -393,19 +627,19 @@ class TestDesktopAndX11Runners(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out["ok"])
         cmds = [c[0] for c in calls]
-        # Atomic clear_field sequence: mousemove -> click --repeat 3 -> BackSpace/Home/shift+End/BackSpace/ctrl+slash/BackSpace -> xsel + ctrl+v
-        self.assertIn(["xdotool", "mousemove", "420", "280"], cmds)
-        self.assertIn(["xdotool", "click", "--repeat", "3", "--delay", "60", "1"], cmds)
-        clear_key_cmd = [
-            "xdotool",
-            "key", "--clearmodifiers", "BackSpace",
-            "key", "--clearmodifiers", "Home",
-            "key", "--clearmodifiers", "shift+End",
-            "key", "--clearmodifiers", "BackSpace",
-            "key", "--clearmodifiers", "ctrl+slash",
-            "key", "--clearmodifiers", "BackSpace",
+        # Reliable separate xdotool calls: mousemove -> click 1 -> End -> shift+Home -> BackSpace -> ctrl+slash -> BackSpace -> xsel + ctrl+v
+        expected_clear_seq = [
+            ["xdotool", "mousemove", "420", "280"],
+            ["xdotool", "click", "1"],
+            ["xdotool", "key", "--clearmodifiers", "End"],
+            ["xdotool", "key", "--clearmodifiers", "shift+Home"],
+            ["xdotool", "key", "--clearmodifiers", "BackSpace"],
+            ["xdotool", "key", "--clearmodifiers", "ctrl+slash"],
+            ["xdotool", "key", "--clearmodifiers", "BackSpace"],
         ]
-        self.assertIn(clear_key_cmd, cmds)
+        self.assertEqual(cmds[: len(expected_clear_seq)], expected_clear_seq)
+        # Ensure no flaky multi-key chained xdotool invocation exists
+        self.assertFalse(any(c.count("key") > 1 for c in cmds))
         # Vietnamese text pasted via xsel + ctrl+v
         xsel_calls = [c for c in calls if c[0] == ["xsel", "-b", "-i"]]
         self.assertEqual(len(xsel_calls), 1)
@@ -429,6 +663,8 @@ class TestGuiControllerAsync(unittest.IsolatedAsyncioTestCase):
         shot0 = await ctrl.screenshot()
         self.assertFalse(shot0.is_error)
         self.assertIn("POSITIVE dy = DOWN", shot0.text)
+        # Native 1:1 resolution (1280x720 sent as 1280x720 with DEFAULT_GUI_MAX_SIDE=1280)
+        self.assertIn("orig=1280x720, sent=1280x720", shot0.text)
 
         # Multi-action batch (5 primitive actions -> 1 action exec + 1 screenshot exec!)
         env.commands.clear()
@@ -447,10 +683,14 @@ class TestGuiControllerAsync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(env.commands), 2)  # 1 runner + 1 post-batch screenshot
         self.assertIs(res_batch.screen_changed, True)
         self.assertIn("pixel_diff_ratio=", res_batch.text)
+        self.assertIn("roi_diff_ratio=", res_batch.text)
+        self.assertIn("state_changing=True", res_batch.text)
         self.assertIn("last_click=(500,300)", res_batch.text)
         self.assertEqual(ctrl.last_click_xy, (500, 300))
         self.assertIsNotNone(ctrl.last_pixel_diff_ratio)
         self.assertGreater(ctrl.last_pixel_diff_ratio or 0.0, 0.2)
+        self.assertIs(getattr(res_batch, "state_changing", None), True)
+        self.assertIs(ctrl.last_action_metadata.get("state_changing"), True)
 
         # Verify preferred_key_mode was persisted from runner output to next call
         payload_next_check = _extract_runner_payload(env.commands[0][0])
@@ -462,23 +702,113 @@ class TestGuiControllerAsync(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(res_single.is_error)
         self.assertIs(res_single.screen_changed, False)
         self.assertIn("pixel_diff_ratio=0.0000", res_single.text)
+        self.assertIn("roi_diff_ratio=0.0000", res_single.text)
         self.assertIn("red crosshair at (510,310)", res_single.text)
         payload2 = _extract_runner_payload(env.commands[0][0])
         self.assertEqual(payload2.get("preferred_key_mode"), "keys_list")
 
-        # Backward-compatible single dict passed as `actions={...}`
+        # Backward-compatible single dict passed as `actions={...}` -> non-state-changing wait
         res_dict = await ctrl.act(actions={"type": "wait", "seconds": 0.1})
         self.assertFalse(res_dict.is_error)
+        self.assertIs(getattr(res_dict, "state_changing", None), False)
+        self.assertIn("state_changing=False", res_dict.text)
 
-        # Red crosshair is visually drawn on returned screenshot
+        # Red crosshair is visually drawn at exact native 1:1 coordinates (510, 310) on 1280x720
         returned_img = _decode_data_uri(res_single.image_data_uri or "")
-        # Original 1280x720 scaled to max_side=1024 -> 1024x576; (510,310) -> (408, 248)
-        px = int(round(510 * (returned_img.width / 1280.0)))
-        py = int(round(310 * (returned_img.height / 720.0)))
-        r, g, b = returned_img.getpixel((px, py))
+        self.assertEqual(returned_img.size, (1280, 720))
+        r, g, b = returned_img.getpixel((510, 310))
         self.assertGreater(r, 200)
         self.assertLess(g, 80)
         self.assertLess(b, 80)
+
+    async def test_x11_native_1280x800_and_roi_detects_small_typing_edit(self) -> None:
+        base_img = Image.new("RGB", (1280, 800), (245, 245, 245))
+        buf0 = io.BytesIO()
+        base_img.save(buf0, format="PNG")
+        typed_img = base_img.copy()
+        # Small 12x10 = 120px typing change inside field at (1100, 650)
+        ImageDraw.Draw(typed_img).rectangle([1094, 645, 1105, 654], fill=(15, 15, 15))
+        buf1 = io.BytesIO()
+        typed_img.save(buf1, format="PNG")
+
+        env = _FakeEnv(
+            png_bytes=buf0.getvalue(),
+            stdout=json.dumps({"ok": True, "results": ["#0:click->ok", "#1:type->ok"], "warnings": []}),
+        )
+        ctrl = GuiController(env, "gui_x11")  # type: ignore[arg-type]
+        shot0 = await ctrl.screenshot()
+        self.assertIn("orig=1280x800, sent=1280x800", shot0.text)
+
+        env.commands.clear()
+        env.png_bytes = buf1.getvalue()
+        res = await ctrl.act(
+            actions=[{"type": "type", "x": 1100, "y": 650, "text": "51,52"}],
+            wait_after_ms=200,
+        )
+        self.assertFalse(res.is_error, res.text)
+        # type(x, y, text) auto-expanded into [click, type]
+        payload = _extract_runner_payload(env.commands[0][0])
+        self.assertEqual(
+            payload["actions"],
+            [{"type": "click", "x": 1100, "y": 650}, {"type": "type", "text": "51,52"}],
+        )
+        # Dual-metric ROI catches small 120px edit even though global diff < 0.0002
+        self.assertIs(res.screen_changed, True)
+        self.assertIsNotNone(ctrl.last_roi_diff_ratio)
+        self.assertGreaterEqual(ctrl.last_roi_diff_ratio or 0.0, ROI_CHANGED_FRAC_THRESHOLD)
+        self.assertNotIn("WARNING: Screen unchanged", res.text)
+
+        # Navigate is rejected cleanly on gui_x11
+        res_nav = await ctrl.act(actions=[{"type": "navigate", "url": "http://erp.local:8080"}])
+        self.assertTrue(res_nav.is_error)
+        self.assertIn("gui_desktop", res_nav.text)
+
+    async def test_desktop_navigate_and_ctrl_w_guard_metadata(self) -> None:
+        png_a = _make_png(1280, 720, (240, 240, 240))
+        png_b = _make_png(1280, 720, (200, 220, 240))
+        env = _FakeEnv(
+            png_bytes=png_a,
+            stdout=json.dumps({"ok": True, "results": ["#0:navigate->200"], "key_mode": "keys_list"}),
+        )
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+        await ctrl.screenshot()
+
+        env.commands.clear()
+        env.png_bytes = png_b
+        res_nav = await ctrl.act(
+            actions=[{"type": "goto", "url": "erp.local:8080/admin/phieu-chi"}],
+            wait_after_ms=200,
+        )
+        self.assertFalse(res_nav.is_error, res_nav.text)
+        self.assertIs(getattr(res_nav, "state_changing", None), False)
+        self.assertIn("state_changing=False", res_nav.text)
+        payload = _extract_runner_payload(env.commands[0][0])
+        self.assertEqual(
+            payload["actions"],
+            [{"type": "navigate", "url": "http://erp.local:8080/admin/phieu-chi"}],
+        )
+
+        # ctrl+w spam capped to 1 in batch + warning emitted + metadata updated
+        env.commands.clear()
+        env.stdout = json.dumps({"ok": True, "results": ["#0:key->200"], "key_mode": "keys_list"})
+        res_cw = await ctrl.act(
+            actions=[
+                {"type": "key", "key": "ctrl+w"},
+                {"type": "key", "key": "ctrl+w"},
+                {"type": "key", "key": "ctrl+w"},
+            ],
+            wait_after_ms=100,
+        )
+        payload_cw = _extract_runner_payload(env.commands[0][0])
+        self.assertEqual(payload_cw["actions"], [{"type": "key", "keys": ["ctrl", "w"]}])
+        self.assertIn("Capped ctrl+w", res_cw.text)
+        self.assertTrue(getattr(res_cw, "gui_metadata", {}).get("ctrl_w_capped"))
+        self.assertEqual(getattr(res_cw, "gui_metadata", {}).get("ctrl_w_count"), 1)
+
+        # Second turn with ctrl+w triggers repeated ctrl+w warning
+        res_cw2 = await ctrl.act(actions=[{"type": "key", "key": "ctrl+w"}], wait_after_ms=100)
+        self.assertIn("Repeated ctrl+w", res_cw2.text)
+        self.assertEqual(getattr(res_cw2, "gui_metadata", {}).get("ctrl_w_count"), 2)
 
 
 class TestProbeScreenOnlyAndModes(unittest.IsolatedAsyncioTestCase):
