@@ -16,3 +16,5 @@ harness/tests
 harness/scripts
 # Exclude FP32 HTR model (264 MB); keep quantized INT8 model (~64 MB) to stay well under 2 GB.
 harness/ocr_models/htr_convtext_vnondb.onnx
+# Exclude PyTorch checkpoints (e.g., hands-vnondb.pth ~505 MB); container has no torch runtime.
+**/*.pth
