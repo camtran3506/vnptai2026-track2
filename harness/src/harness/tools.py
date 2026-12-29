@@ -642,6 +642,39 @@ def _extract_shell_inspected_paths(command: str) -> tuple[set[str], set[str]]:
     return files, patterns
 
 
+_HTML_TAG_RE = re.compile(r"<(?:html|table|a\s|nav|ul|div)\b", re.IGNORECASE)
+_HTML_PAGINATION_RE = re.compile(
+    r"(?:(?:[?&]|&amp;)(?:page|p|trang|pg)=(?:[2-9]|[1-9]\d+)\b"
+    r"|(?:[?&]|&amp;)offset=[1-9]\d*\b"
+    r"|/page/(?:[2-9]|[1-9]\d+)\b"
+    r"|rel=[\"']?next[\"']?)",
+    re.IGNORECASE,
+)
+_HTML_PAGE_FRAC_RE = re.compile(r"(?:Trang|Page)\s+(\d+)\s*/\s*(\d+)\b", re.IGNORECASE)
+
+
+def _html_pagination_warning(stdout: str) -> str | None:
+    """Warn when HTML shell output shows multi-page pagination signals."""
+    if not stdout or not _HTML_TAG_RE.search(stdout):
+        return None
+    has_more = bool(_HTML_PAGINATION_RE.search(stdout))
+    if not has_more:
+        for cur_s, tot_s in _HTML_PAGE_FRAC_RE.findall(stdout):
+            try:
+                if int(tot_s) >= 2 and int(cur_s) < int(tot_s):
+                    has_more = True
+                    break
+            except ValueError:
+                continue
+    if not has_more:
+        return None
+    return (
+        "[System notice: HTML pagination detected (multiple pages exist) — "
+        "fetch ALL pages (e.g. kh.extract_pagination_links(html, base_url=...)) "
+        "before concluding any record is missing.]"
+    )
+
+
 def _curl_redirect_post_warning(command: str) -> str | None:
     """Warn when a shell command combines curl -L with -X POST (breaks POST-Redirect-GET forms)."""
     if (
@@ -1900,6 +1933,31 @@ async def verify_expected_outputs(
         "            hits.extend(find_missing_reason_codes(v, f'{loc}[{i}]'))\n"
         "    return hits\n"
         "\n"
+        "REFUSAL_MAP_KEYS = ('tu_choi', 'bi_loai', 'rejected', 'refused')\n"
+        "SUSPICIOUS_CODE_RE = re.compile(r'^(?:\\d+|[A-Z]{1,3})$')\n"
+        "\n"
+        "def find_suspicious_reason_codes(obj, loc='$', in_refusal_map=False):\n"
+        "    hits = []\n"
+        "    if isinstance(obj, dict):\n"
+        "        for k, v in obj.items():\n"
+        "            child_loc = f'{loc}.{k}'\n"
+        "            if isinstance(v, str):\n"
+        "                s = v.strip()\n"
+        "                if s and (in_refusal_map or k in REASON_KEYS) and SUSPICIOUS_CODE_RE.match(s):\n"
+        "                    hits.append(f'{child_loc}={s!r}')\n"
+        "            else:\n"
+        "                hits.extend(\n"
+        "                    find_suspicious_reason_codes(\n"
+        "                        v,\n"
+        "                        child_loc,\n"
+        "                        in_refusal_map=(k in REFUSAL_MAP_KEYS and isinstance(v, dict)),\n"
+        "                    )\n"
+        "                )\n"
+        "    elif isinstance(obj, list):\n"
+        "        for i, v in enumerate(obj[:200]):\n"
+        "            hits.extend(find_suspicious_reason_codes(v, f'{loc}[{i}]', in_refusal_map=False))\n"
+        "    return hits\n"
+        "\n"
         "def inspect_xlsx_file(path):\n"
         "    x_errs = []\n"
         "    x_warns = []\n"
@@ -2057,6 +2115,8 @@ async def verify_expected_outputs(
         "            mrc_hits = find_missing_reason_codes(obj)\n"
         "            for loc, status_val, rk in mrc_hits:\n"
         "                errors.append(f'MISSING_REASON_CODE: {path} at {loc} has status={status_val!r} with empty/null {rk}')\n"
+        "            for s_hit in find_suspicious_reason_codes(obj)[:5]:\n"
+        "                warnings.append(f'SUSPICIOUS_REASON_CODE: {path} {s_hit} (verify exact verbatim policy code — not an abbreviation or bare digit)')\n"
         "            abs_hits = find_abs_app_paths(obj)\n"
         "            if abs_hits:\n"
         "                msg = f'ABSOLUTE_PATH_IN_JSON: {path} has absolute container path(s) ({\", \".join(abs_hits[:3])}); verify whether relative paths are required'\n"
@@ -2675,6 +2735,10 @@ class ToolExecutor:
         http_warn = _curl_redirect_post_warning(command)
         if http_warn:
             parts.append(http_warn)
+        if stdout and not _looks_binary_text(stdout):
+            page_warn = _html_pagination_warning(stdout)
+            if page_warn:
+                parts.append(page_warn)
         return ToolResult(text=truncate_middle("\n".join(parts)), is_error=(res.return_code != 0))
 
     async def _read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> ToolResult:
@@ -4109,24 +4173,48 @@ class ToolExecutor:
                     limit = min(total, max_pages)
                     for idx in range(limit):
                         page = doc[idx]
+                        has_substantial_image = False
                         try:
                             tp = page.get_textpage()
                             try:
                                 txt = (tp.get_text_range() or "").strip()
                             finally:
                                 tp.close()
+                            non_ws = len("".join(txt.split()))
+                            if 40 <= non_ws < 400:
+                                try:
+                                    pw, ph = page.get_size()
+                                    page_area = max(1.0, float(pw) * float(ph))
+                                    img_type = getattr(pdfium.raw, "FPDF_PAGEOBJ_IMAGE", 3)
+                                    cum_ratio = 0.0
+                                    for obj in page.get_objects(filter=[img_type]):
+                                        l, b, r, t = obj.get_bounds()
+                                        w = abs(float(r) - float(l))
+                                        h = abs(float(t) - float(b))
+                                        ratio = (w * h) / page_area
+                                        cum_ratio += ratio
+                                        if (ratio >= 0.15 and min(w, h) >= 72.0) or cum_ratio >= 0.20:
+                                            has_substantial_image = True
+                                            break
+                                except Exception:
+                                    has_substantial_image = False
                         finally:
                             page.close()
-                        non_ws = len("".join(txt.split()))
-                        if non_ws >= 40:
+                        if non_ws >= 40 and not (non_ws < 400 and has_substantial_image):
+                            rows = [ln.strip() for ln in txt.splitlines() if ln.strip()]
                             text_pages.append(
                                 (
                                     idx + 1,
                                     OCRResult(
-                                        text=txt,
                                         lines=[],
-                                        avg_confidence=1.0,
-                                        line_count=len([ln for ln in txt.splitlines() if ln.strip()]),
+                                        rows=rows,
+                                        full_text=txt,
+                                        box_count=len(rows),
+                                        det_s=0.0,
+                                        rec_s=0.0,
+                                        has_checkbox_hint=("☑" in txt or "☒" in txt or "☐" in txt),
+                                        is_handwritten_hint=False,
+                                        image_size=(0, 0),
                                         recognizers_used=["pdf_text_layer"],
                                     ),
                                 )

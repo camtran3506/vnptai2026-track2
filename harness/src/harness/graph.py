@@ -70,11 +70,11 @@ Rules:
 1. Only final container state (/app/output/*, DB/web/GUI state) is graded—never chat text.
 2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
-4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
+4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits, handwritten IDs/dates/prefixes, and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
 5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `kit_helpers.read_xlsx` / `write_xlsx_cells` FIRST (do NOT `import openpyxl` unless `py:openpyxl` appears in `[Environment]`; fallback to `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
 6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
-   - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
+   - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write—post-hoc checks cannot undo committed POSTs/GUI clicks (zero-side-effect gate).
    - Snapshot pre-mutation live ERP/DB/email state to `/tmp/pre_state.json` BEFORE sending any mutation.
    - Compute ALL mutations AND `/app/output/*` (e.g. `answer.json`) in ONE clean `/tmp/solve.py` file (NOT throwaway inline heredocs — write `/tmp/solve.py` via `write_file`, using dynamic header lookup, `ws.max_column`, and aggregate invariant assertions, then execute `python3 /tmp/solve.py` and patch with `edit_file`) BEFORE any irreversible POST/DB write or email send.
    - If an email/mutation script crashes mid-loop, ALWAYS inspect outbox/live state first and skip already-sent/already-mutated items before retrying!
@@ -98,7 +98,7 @@ GUI Rules:
 - **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, NEVER click Chromium's PDF viewer rotate/zoom toolbar buttons — read it in <=3 steps using `pagedown` + `gui_screenshot(crop=...)`, then immediately return (`Alt+Left` or `navigate`) to the app to execute the UI actions.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
-- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, start performing live UI Approve/Reject/Save actions early (by `remaining ~240s`) rather than exhausting steps on exploration.
+- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits) and confirm active status filters (e.g., pending-only) before clicking irreversible Approve/Reject/Save actions, and start live UI actions well before `remaining ~240s`.
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
 - For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER navigate Chromium to `http://gui.local:8000` or `http://localhost:8000`, NEVER click window close/minimize at top-right (`y<35, x>1180`), and NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
@@ -1002,6 +1002,7 @@ def build_agent_graph(
     unverified_mutation = False
     unverified_mutation_kind: str | None = None
     post_write_nudged = False
+    suspicious_code_nudged = False
 
     # Two-layer pre-finish Critic state
     critic_cycles = 0
@@ -1029,6 +1030,7 @@ def build_agent_graph(
     gui_act_total_count = 0
     gui_state_changing_count = 0
     latest_gui_screenshot: str | None = None
+    last_tool_was_pure_screenshot = False
 
     # Sticky 429 failover state (prevents 1-step v-swift <-> v-pro ping-pong)
     sticky_failover_model: tuple[str, str] | None = None
@@ -1489,11 +1491,17 @@ def build_agent_graph(
         if not str(evidence.get("solve_py") or "").strip() and last_inline_calc_script:
             evidence["solve_py"] = last_inline_calc_script
 
-        # On GUI tasks, ensure we have the latest screenshot for visual Critic verification
+        # On GUI tasks, capture a fresh screenshot for visual Critic verification unless the
+        # immediately preceding step already took a pure gui_screenshot; bound with asyncio.wait_for
+        # because gui.py hardcodes a 30s exec timeout.
         gui_shot_for_critic = latest_gui_screenshot
-        if is_gui and not gui_shot_for_critic:
+        if is_gui and (not gui_shot_for_critic or not last_tool_was_pure_screenshot):
             try:
-                shot_res = await executor.execute("gui_screenshot", '{"grid": false}', max_timeout_sec=15)
+                shot_timeout = min(12.0, max(5.0, rem_now - 35.0))
+                shot_res = await asyncio.wait_for(
+                    executor.execute("gui_screenshot", '{"grid": false}'),
+                    timeout=shot_timeout,
+                )
                 if not shot_res.is_error and shot_res.image_data_uri:
                     gui_shot_for_critic = shot_res.image_data_uri
             except Exception:
@@ -2886,12 +2894,12 @@ def build_agent_graph(
     async def execute_tools(state: AgentState) -> dict[str, Any]:
         nonlocal warned_180, warned_90, warned_45, consecutive_dup_steps
         nonlocal consecutive_unchanged_gui_steps, consecutive_tool_errors
-        nonlocal finish_rejections, unverified_mutation, unverified_mutation_kind, post_write_nudged
+        nonlocal finish_rejections, unverified_mutation, unverified_mutation_kind, post_write_nudged, suspicious_code_nudged
         nonlocal critic_cycles, audit_patching_active, audit_patching_steps, audit_vision_crops_used
         nonlocal warned_tmp_many_images, vision_boost_next_step
         nonlocal consecutive_dup_steps, consecutive_tool_errors
         nonlocal pro_progress_steps, gui_interactive_progress_steps
-        nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot
+        nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot, last_tool_was_pure_screenshot
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
         nonlocal next_turn_role_hint, last_inline_calc_script
@@ -3108,6 +3116,23 @@ def build_agent_graph(
                                 esc_updates["active_tool_choice"] = _next_tool_choice_for(
                                     esc_short, state.get("active_tool_choice") or tool_choice
                                 )
+                    elif (
+                        "SUSPICIOUS_REASON_CODE" in layer1_diag
+                        and not suspicious_code_nudged
+                        and remaining_for_tool >= 20.0
+                    ):
+                        suspicious_code_nudged = True
+                        result_is_error = True
+                        flagged_items = re.findall(r"SUSPICIOUS_REASON_CODE:[^;.\n]+", layer1_diag)[:5]
+                        if not flagged_items:
+                            flagged_items = [layer1_diag[:240]]
+                        result_text = (
+                            "Reason code verification required (abbreviated or bare-digit code detected):\n"
+                            + "\n".join(item.strip() for item in flagged_items)
+                            + "\nVerify each flagged value verbatim against the policy/instruction "
+                            "(use the exact full code if defined, do not invent abbreviations), "
+                            "update the output file if needed, and call finish again."
+                        )
                     else:
                         finished = True
             else:
@@ -3133,6 +3158,9 @@ def build_agent_graph(
                     if len(worker_action_log) > 40:
                         del worker_action_log[:-40]
 
+                if name in ("gui_act", "run_shell"):
+                    last_tool_was_pure_screenshot = False
+
                 if result_is_error:
                     non_finish_errors += 1
                 else:
@@ -3150,8 +3178,18 @@ def build_agent_graph(
                         if unverified_mutation_kind == "gui":
                             unverified_mutation = False
                             unverified_mutation_kind = None
+                        is_partial_shot = True
+                        try:
+                            parsed_gs = json.loads(raw_args)
+                            if isinstance(parsed_gs, dict):
+                                is_partial_shot = bool(parsed_gs.get("crop")) or bool(parsed_gs.get("grid"))
+                        except Exception:
+                            is_partial_shot = True
                         if result.image_data_uri:
                             latest_gui_screenshot = result.image_data_uri
+                            last_tool_was_pure_screenshot = not is_partial_shot
+                        else:
+                            last_tool_was_pure_screenshot = False
                     elif name == "run_shell":
                         cmd_str = ""
                         try:
