@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import hashlib
 import os
 import time
@@ -151,8 +150,6 @@ class RateLimiter:
         self._clock = clock or time.monotonic
         self._locks: dict[int, asyncio.Lock] = {}
         self._next_slot_id = 1
-        self._next_waiter_id = 1
-        self._tier_waiters: dict[tuple[int, ModelTier], deque[int]] = {}
         # slot_id -> [request_start_timestamp, reserved_or_actual_tokens, tier_or_empty, reconciled_bool]
         self._records: dict[int, list[object]] = {}
 
@@ -421,91 +418,52 @@ class RateLimiter:
             eff_deadline = min(eff_deadline, budget_deadline) if eff_deadline is not None else budget_deadline
 
         lock = self._get_lock()
-        try:
-            loop_id = id(asyncio.get_running_loop())
-        except RuntimeError:
-            loop_id = 0
-        q_key = (loop_id, tier)
-        waiter_id: int | None = None
-        try:
-            while True:
-                async with lock:
-                    now = self._clock()
-                    self._prune(now)
-                    wait = self._required_wait(now, tokens, tier=tier)
+        while True:
+            async with lock:
+                now = self._clock()
+                self._prune(now)
+                wait = self._required_wait(now, tokens, tier=tier)
+                if wait <= 0.0:
+                    slot_id = self._next_slot_id
+                    self._next_slot_id += 1
+                    self._records[slot_id] = [now, tokens, tier, False]
+                    interval = self._tier_adaptive_interval.get(tier, self._base_interval_for(tier))
+                    self._tier_next_allowed_at[tier] = max(
+                        self._tier_next_allowed_at.get(tier, 0.0),
+                        now + interval,
+                    )
+                    return slept
 
-                    cap_sec: float | None = None
+                cap_sec: float | None = None
+                cap_reason = "max_wait"
+                if max_wait_sec is not None:
+                    cap_sec = max(0.0, float(max_wait_sec) - slept)
                     cap_reason = "max_wait"
-                    if max_wait_sec is not None:
-                        cap_sec = max(0.0, float(max_wait_sec) - slept)
-                        cap_reason = "max_wait"
-                    if eff_deadline is not None:
-                        dl_rem = max(0.0, eff_deadline - now)
-                        if cap_sec is None or dl_rem < cap_sec:
-                            cap_sec = dl_rem
-                            cap_reason = "deadline"
+                if eff_deadline is not None:
+                    dl_rem = max(0.0, eff_deadline - now)
+                    if cap_sec is None or dl_rem < cap_sec:
+                        cap_sec = dl_rem
+                        cap_reason = "deadline"
 
-                    q = self._tier_waiters.get(q_key)
-                    if wait <= 0.0 and (not q or (waiter_id is not None and q[0] == waiter_id)):
-                        if q and waiter_id is not None and q[0] == waiter_id:
-                            q.popleft()
-                            waiter_id = None
-                            if not q:
-                                self._tier_waiters.pop(q_key, None)
+                if cap_sec is not None and wait > cap_sec:
+                    if not allow_overrun:
+                        raise RateLimitWaitExceeded(
+                            model_id=model_id,
+                            wait_needed_sec=wait,
+                            max_wait_sec=cap_sec,
+                            reason=cap_reason,
+                        )
+                    if cap_sec <= 0.0:
                         slot_id = self._next_slot_id
                         self._next_slot_id += 1
                         self._records[slot_id] = [now, tokens, tier, False]
-                        interval = self._tier_adaptive_interval.get(tier, self._base_interval_for(tier))
-                        self._tier_next_allowed_at[tier] = max(
-                            self._tier_next_allowed_at.get(tier, 0.0),
-                            now + interval,
-                        )
                         return slept
+                    sleep_for = cap_sec
+                else:
+                    sleep_for = wait
 
-                    if wait <= 0.0 and q:
-                        # Another waiter is ahead in the FIFO queue; yield briefly instead of stealing.
-                        wait = 0.05
-
-                    if cap_sec is not None and wait > cap_sec:
-                        if not allow_overrun:
-                            raise RateLimitWaitExceeded(
-                                model_id=model_id,
-                                wait_needed_sec=wait,
-                                max_wait_sec=cap_sec,
-                                reason=cap_reason,
-                            )
-                        if cap_sec <= 0.0:
-                            if waiter_id is not None and q is not None:
-                                try:
-                                    q.remove(waiter_id)
-                                except ValueError:
-                                    pass
-                                waiter_id = None
-                            slot_id = self._next_slot_id
-                            self._next_slot_id += 1
-                            self._records[slot_id] = [now, tokens, tier, False]
-                            return slept
-                        sleep_for = cap_sec
-                    else:
-                        sleep_for = wait
-
-                    if waiter_id is None:
-                        waiter_id = self._next_waiter_id
-                        self._next_waiter_id += 1
-                        self._tier_waiters.setdefault(q_key, deque()).append(waiter_id)
-
-                await asyncio.sleep(sleep_for)
-                slept += sleep_for
-        finally:
-            if waiter_id is not None:
-                q = self._tier_waiters.get(q_key)
-                if q is not None:
-                    try:
-                        q.remove(waiter_id)
-                    except ValueError:
-                        pass
-                    if not q:
-                        self._tier_waiters.pop(q_key, None)
+            await asyncio.sleep(sleep_for)
+            slept += sleep_for
 
     async def _acquire_legacy(
         self,

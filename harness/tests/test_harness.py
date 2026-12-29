@@ -918,8 +918,8 @@ class TestRollingCompaction(unittest.TestCase):
         self.assertIn("/tmp/ocr_batch_1.json", dumped)
         self.assertIn("/tmp/ocr_batch_2.json", dumped)
 
-        # Soft prompt token ceiling (18,000) triggers Tier 2 well before 64K.
-        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 18_000)
+        # Soft prompt token ceiling (28,000) triggers Tier 2 well before 64K.
+        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 28_000)
         compacted_soft, did_soft = compact_messages(
             msgs,
             context_limit=64_000,
@@ -938,7 +938,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(agent._time_budget_sec, 520)
             self.assertEqual(agent._max_rpm, 20)
             self.assertEqual(agent._max_tpm, 200_000)
-            self.assertEqual(agent._soft_prompt_token_limit, 18_000)
+            self.assertEqual(agent._soft_prompt_token_limit, 28_000)
             self.assertFalse(agent._allow_fallback)
 
             explicit = BaselineAgent(logs_dir=Path(tmp), max_steps="12")
@@ -1173,10 +1173,11 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
         # Call 0 & 1: v-swift (initial + 1st retry)
         self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
         self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
-        # Calls 2, 3, 4 (steps 0, 1, 2): STICKY on v-pro(off) for routine 429 relief — no reasoning burn!
+        # Calls 2, 3, 4 (steps 0, 1, 2): STICKY on v-pro(low, max_tokens>=12288) — no 1-step ping-pong!
         for idx in (2, 3, 4):
             self.assertEqual(create_mock.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-pro")
-            self.assertNotIn("reasoning_effort", create_mock.call_args_list[idx].kwargs)
+            self.assertEqual(create_mock.call_args_list[idx].kwargs["reasoning_effort"], "low")
+            self.assertGreaterEqual(create_mock.call_args_list[idx].kwargs["max_tokens"], 12288)
         # Call 5 (step 3): sticky cooldown expired -> cleanly back on v-swift(off)
         self.assertEqual(create_mock.call_args_list[5].kwargs["model"], "vnptai-hackathon-2026/v-swift")
         self.assertNotIn("reasoning_effort", create_mock.call_args_list[5].kwargs)

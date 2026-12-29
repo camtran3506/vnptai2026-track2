@@ -628,32 +628,3 @@ def test_helpers_http_post_json_iri_and_run_shell_pythonpath(tmp_path: Path) -> 
     assert env.exec_calls[-1].startswith('export PYTHONPATH="/tmp/work${PYTHONPATH:+:$PYTHONPATH}"\npython3')
     asyncio.run(executor.execute("run_shell", json.dumps({"command": "echo plain"})))
     assert env.exec_calls[-1] == "echo plain"
-
-
-def test_helpers_detect_encoding_str_and_write_xlsx_invalid_zip(tmp_path: Path) -> None:
-    mod_path = tmp_path / "kit_helpers_safe.py"
-    mod_path.write_text(KIT_HELPERS_SOURCE, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location("kit_helpers_safe_test", mod_path)
-    assert spec and spec.loader
-    kh = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(kh)
-
-    # Already-decoded str no longer crashes with TypeError
-    assert kh.detect_vietnamese_encoding("Tiếng Việt có dấu")["encoding"] == "utf-8"
-    assert kh.detect_vietnamese_encoding("Chuoi khong co dau")["encoding"] == "utf-8"
-    assert kh.detect_vietnamese_encoding("Co\u0302ng ty")["encoding"] == "utf-8"
-    assert kh.detect_vietnamese_encoding("a\u00f8 o\u00fb \u00f1 \u00f6")["encoding"] == "vni"
-
-    # Non-zip or zip missing xl/workbook.xml raises clear ValueError
-    not_zip = tmp_path / "broken.xlsx"
-    not_zip.write_text("not a zip", encoding="utf-8")
-    with pytest.raises(ValueError) as exc1:
-        kh.write_xlsx_cells(not_zip, tmp_path / "out1.xlsx", 0, {"A1": "x"}, recalc=False)
-    assert "xl/workbook.xml" in str(exc1.value)
-
-    empty_zip = tmp_path / "empty.xlsx"
-    with zipfile.ZipFile(empty_zip, "w") as zf:
-        zf.writestr("dummy.txt", "hello")
-    with pytest.raises(ValueError) as exc2:
-        kh.write_xlsx_cells(empty_zip, tmp_path / "out2.xlsx", 0, {"A1": "x"}, recalc=False)
-    assert "xl/workbook.xml" in str(exc2.value)

@@ -428,20 +428,10 @@ def write_xlsx_cells(
     """Update targeted cells in an OOXML .xlsx preserving untouched sheets/styles/rels verbatim."""
     src = Path(src_path)
     dst = Path(dst_path)
-    if not src.is_file() or not zipfile.is_zipfile(src):
-        raise ValueError(
-            f"{src} is not a valid .xlsx workbook (missing xl/workbook.xml). "
-            "Pass an existing template .xlsx as src_path."
-        )
     dst.parent.mkdir(parents=True, exist_ok=True)
     norm_updates = _normalize_updates(updates)
 
     with zipfile.ZipFile(src, "r") as zin:
-        if "xl/workbook.xml" not in zin.namelist():
-            raise ValueError(
-                f"{src} is not a valid .xlsx workbook (missing xl/workbook.xml). "
-                "Pass an existing template .xlsx as src_path."
-            )
         sheets = _read_workbook_sheets(zin)
         target_xml_path: str | None = None
         if isinstance(sheet, int):
@@ -1179,12 +1169,8 @@ def _decode_vni(raw: bytes) -> str:
     return unicodedata.normalize("NFC", txt)
 
 
-def detect_vietnamese_encoding(raw: bytes | str) -> dict[str, Any]:
-    """Detect encoding of raw bytes (or already-decoded str): UTF-8, UTF-8-SIG, UTF-16, CP1258, TCVN3, VNI, or CP1252."""
-    if isinstance(raw, str):
-        if not _VN_DIACRITIC_RE.search(raw) and len(_VNI_MARKER_RE.findall(raw)) >= 3:
-            return {"encoding": "vni", "confidence": 0.8}
-        return {"encoding": "utf-8", "confidence": 1.0}
+def detect_vietnamese_encoding(raw: bytes) -> dict[str, Any]:
+    """Detect encoding of raw bytes: UTF-8, UTF-8-SIG, UTF-16, CP1258, TCVN3, VNI, or CP1252."""
     if raw.startswith(b"\xef\xbb\xbf"):
         return {"encoding": "utf-8-sig", "confidence": 1.0}
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):

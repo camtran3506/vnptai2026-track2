@@ -1523,20 +1523,17 @@ class LocalOCREngine:
                 )
 
         # Optional orientation, layout, and table models.
-        # Keep doc_ori default ON (fast single 224x224 pass per page); make heavy
-        # per-line/layout/table models opt-in so bulk CPU OCR stays well under time budgets.
         if _env_flag("VNPT_OCR_ENABLE_ORI", True):
             doc_ori_p = self.models_dir / DOC_ORI_MODEL_FILE
             if doc_ori_p.is_file():
                 self._doc_ori = ort.InferenceSession(str(doc_ori_p), so, providers=["CPUExecutionProvider"])
                 self._doc_ori_input_name = self._doc_ori.get_inputs()[0].name
-        if _env_flag("VNPT_OCR_ENABLE_LINE_ORI", False):
             line_ori_p = self.models_dir / TEXTLINE_ORI_MODEL_FILE
             if line_ori_p.is_file():
                 self._textline_ori = ort.InferenceSession(str(line_ori_p), so, providers=["CPUExecutionProvider"])
                 self._textline_ori_input_name = self._textline_ori.get_inputs()[0].name
 
-        if _env_flag("VNPT_OCR_ENABLE_LAYOUT", False):
+        if _env_flag("VNPT_OCR_ENABLE_LAYOUT", True):
             layout_p = self.models_dir / DOC_LAYOUT_MODEL_FILE
             if layout_p.is_file():
                 self._doc_layout = ort.InferenceSession(str(layout_p), so, providers=["CPUExecutionProvider"])
@@ -1548,7 +1545,7 @@ class LocalOCREngine:
                     DEFAULT_DOC_LAYOUT_LABELS,
                 )
 
-        if _env_flag("VNPT_OCR_ENABLE_TABLE", False):
+        if _env_flag("VNPT_OCR_ENABLE_TABLE", True):
             slanet_p = self.models_dir / SLANET_MODEL_FILE
             if slanet_p.is_file():
                 self._slanet = ort.InferenceSession(str(slanet_p), so, providers=["CPUExecutionProvider"])

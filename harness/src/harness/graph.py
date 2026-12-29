@@ -71,7 +71,7 @@ Rules:
 2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
 4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
-5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use **`kit_helpers.read_xlsx` / `write_xlsx_cells`** FIRST (pure stdlib, always available!) or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets. Do NOT `import openpyxl` unless `py:openpyxl` appears in `[Environment]`. Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
+5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` or `kit_helpers.read_xlsx` / `write_xlsx_cells` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
 6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
@@ -98,9 +98,9 @@ GUI Rules:
 - **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, NEVER click Chromium's PDF viewer rotate/zoom toolbar buttons — read it in <=3 steps using `pagedown` + `gui_screenshot(crop=...)`, then immediately return (`Alt+Left` or `navigate`) to the app to execute the UI actions.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
-- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, start performing live UI Approve/Reject/Save actions early (by `remaining ~240s`) rather than exhausting steps on exploration.
+- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
-- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER navigate Chromium to `http://gui.local:8000` or `http://localhost:8000`, NEVER click window close/minimize at top-right (`y<35, x>1180`), and NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
+- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
 """
 
@@ -1278,23 +1278,12 @@ def build_agent_graph(
             seen_ids.add(fid)
             pool_pairs.append((fid, sn))
 
-        is_routine_role = (
-            current_role in ("cli_routine", "bulk_ingest")
-            and not is_gui
-            and not escalated
-            and not audit_patching_active
-        )
-        # Prefer flash offload first on routine/bulk_ingest when available; on flash congestion
-        # prefer v-swift over v-pro so routine shell steps do not drain the v-pro bucket.
+        # Prefer flash offload first on routine/bulk_ingest when available; otherwise v-swift/fallbacks.
         if allow_flash and effective_flash_model is not None and (
             model_roster is not None or flash_model is not None
         ):
             _push(effective_flash_model)
-        if (
-            (model_tier(current_fid) == "pro" or (is_routine_role and model_tier(current_fid) == "flash"))
-            and not forbid_swift
-            and roster.swift is not None
-        ):
+        if model_tier(current_fid) == "pro" and not forbid_swift and roster.swift is not None:
             _push(roster.swift)
         for pair in fallbacks:
             _push(pair)
@@ -1318,12 +1307,8 @@ def build_agent_graph(
         chosen_sn = next((sn for fid, sn in pool_pairs if fid == chosen_fid), model_short_name(chosen_fid))
         chosen_tier = model_tier(chosen_fid)
         if chosen_tier == "pro":
-            if is_routine_role:
-                next_r = "off"
-                next_mt = max_tokens
-            else:
-                next_r = "low"
-                next_mt = max(max_tokens or 8192, 12288)
+            next_r = "low"
+            next_mt = max(max_tokens or 8192, 12288)
         else:
             next_r = "off"
             next_mt = max_tokens
@@ -1926,21 +1911,20 @@ def build_agent_graph(
                         and not audit_patching_active
                     )
                     wait_cap = 12.0 if (is_gui or is_routine_switch) else 18.0
-                    forbid_flash_now = is_vision_boost_turn or (transient_attempts > 0)
                     alt_preview = _pick_rate_limit_switch_candidate(
                         current_fid=active_model_id,
                         tried_models=tried_models,
                         est_tokens=est_tokens,
                         current_role=current_role,
                         allow_failover_to_swift=role_allow_failover_to_swift,
-                        forbid_flash=forbid_flash_now,
+                        forbid_flash=is_vision_boost_turn,
                     )
                     if alt_preview is not None:
                         alt_fid = alt_preview[0]
                         if hasattr(rate_limiter, "wait_needed"):
                             cur_w = float(rate_limiter.wait_needed(active_model_id, est_tokens))
                             alt_w = float(rate_limiter.wait_needed(alt_fid, est_tokens))
-                            if cur_w > 2.0 and alt_w + 2.0 < max(cur_w, wait_cap):
+                            if cur_w > wait_cap and alt_w + 2.0 < cur_w:
                                 acquire_max_wait = wait_cap
                 try:
                     waited_s = await rate_limiter.acquire(
@@ -1958,7 +1942,7 @@ def build_agent_graph(
                         est_tokens=est_tokens,
                         current_role=current_role,
                         allow_failover_to_swift=role_allow_failover_to_swift,
-                        forbid_flash=is_vision_boost_turn or (transient_attempts > 0),
+                        forbid_flash=is_vision_boost_turn,
                     )
                     if switched is not None:
                         next_fid, next_short, next_r, next_mt = switched

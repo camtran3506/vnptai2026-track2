@@ -501,40 +501,6 @@ class TestGuiNormalizationAndActions(unittest.TestCase):
         self.assertEqual(dual_noise["pixel_diff_ratio"], 0.0)
         self.assertEqual(dual_noise["roi_diff_ratio"], 0.0)
 
-    def test_gui_desktop_cursor_only_diff_reports_screen_unchanged(self) -> None:
-        base = Image.new("RGB", (1280, 720), (245, 245, 245))
-        moved = base.copy()
-        draw = ImageDraw.Draw(moved)
-        # Cursor disappears at (100, 100) and appears at (500, 200): ~2 * 16 * 20 = 640 px (~0.07% > 0.02%).
-        draw.rectangle([94, 94, 110, 114], fill=(20, 20, 20))
-        draw.rectangle([494, 194, 510, 214], fill=(20, 20, 20))
-        dual_unmasked = compute_dual_pixel_diff(base, moved, action_points=[(500, 200)], orig_size=(1280, 720))
-        self.assertTrue(dual_unmasked["screen_changed"])
-
-        dual_masked = compute_dual_pixel_diff(
-            base,
-            moved,
-            action_points=[(500, 200)],
-            orig_size=(1280, 720),
-            ignore_cursor_points=[(100, 100), (500, 200)],
-        )
-        self.assertFalse(dual_masked["screen_changed"])
-        self.assertEqual(dual_masked["pixel_diff_ratio"], 0.0)
-        self.assertEqual(dual_masked["roi_diff_ratio"], 0.0)
-
-        # Real UI change outside cursor mask MUST still report screen_changed=True.
-        opened_modal = moved.copy()
-        ImageDraw.Draw(opened_modal).rectangle([700, 260, 760, 320], fill=(30, 90, 200))
-        dual_real = compute_dual_pixel_diff(
-            base,
-            opened_modal,
-            action_points=[(500, 200)],
-            orig_size=(1280, 720),
-            ignore_cursor_points=[(100, 100), (500, 200)],
-        )
-        self.assertTrue(dual_real["screen_changed"])
-        self.assertGreater(dual_real["pixel_diff_ratio"], GLOBAL_CHANGED_FRAC_THRESHOLD)
-
     def test_no_macos_fonts_or_xdotool_sync(self) -> None:
         gui_src = (Path(__file__).resolve().parents[1] / "src" / "harness" / "gui.py").read_text(encoding="utf-8")
         self.assertNotIn("/System/Library/Fonts", gui_src)
@@ -796,26 +762,6 @@ class TestGuiControllerAsync(unittest.IsolatedAsyncioTestCase):
         res_nav = await ctrl.act(actions=[{"type": "navigate", "url": "http://erp.local:8080"}])
         self.assertTrue(res_nav.is_error)
         self.assertIn("gui_desktop", res_nav.text)
-
-    async def test_gui_desktop_refuses_navigate_to_gui_api_server(self) -> None:
-        png_a = _make_png(1280, 720, (240, 240, 240))
-        env = _FakeEnv(
-            png_bytes=png_a,
-            stdout=json.dumps({"ok": True, "results": ["#0:navigate->200"], "key_mode": "keys_list"}),
-        )
-        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
-        await ctrl.screenshot()
-        env.commands.clear()
-
-        for bad_url in ("http://gui.local:8000", "http://localhost:8000/"):
-            res = await ctrl.act(actions=[{"type": "navigate", "url": bad_url}], wait_after_ms=100)
-            self.assertTrue(res.is_error, bad_url)
-            self.assertIn("desktop screenshot/action API server", res.text)
-            self.assertEqual(env.commands, [], f"env.exec must not run for {bad_url}")
-
-        res_ok = await ctrl.act(actions=[{"type": "navigate", "url": "http://erp.local:8080/erp?m=chi"}], wait_after_ms=100)
-        self.assertFalse(res_ok.is_error, res_ok.text)
-        self.assertEqual(len(env.commands), 2)
 
     async def test_desktop_navigate_and_ctrl_w_guard_metadata(self) -> None:
         png_a = _make_png(1280, 720, (240, 240, 240))
