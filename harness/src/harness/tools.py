@@ -35,6 +35,7 @@ from .gui import (
 )
 from .ocr import (
     OCRResult,
+    _PDFIUM_LOCK,
     get_ocr_engine,
     is_ocr_available,
     ocr_pdf_async,
@@ -2679,6 +2680,9 @@ class ToolExecutor:
         os.close(fd)
         tmp_path = Path(tmp_name)
         ext = posixpath.splitext(path)[1].lower()
+        if ext == ".pdf":
+            tmp_path.unlink(missing_ok=True)
+            return await self._inspect_pdf(path=path, pages="1-6")
         header_tag = ""
         extracted_text: str | None = None
         raw: bytes = b""
@@ -4080,6 +4084,49 @@ class ToolExecutor:
         max_pages = max(1, min(int(max_pages_per_pdf), MAX_OCR_MAX_PAGES_PER_PDF))
         t0 = time.perf_counter()
 
+        def _extract_pdf_text_and_scan_pages(
+            local_path: Path,
+        ) -> tuple[int, list[tuple[int, OCRResult]], list[int]]:
+            """Return (total_pages, embedded_text_layer_pages, scanned_page_numbers_to_ocr)."""
+            import pypdfium2 as pdfium
+
+            text_pages: list[tuple[int, OCRResult]] = []
+            scan_nums: list[int] = []
+            with _PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(local_path))
+                try:
+                    total = len(doc)
+                    limit = min(total, max_pages)
+                    for idx in range(limit):
+                        page = doc[idx]
+                        try:
+                            tp = page.get_textpage()
+                            try:
+                                txt = (tp.get_text_range() or "").strip()
+                            finally:
+                                tp.close()
+                        finally:
+                            page.close()
+                        non_ws = len("".join(txt.split()))
+                        if non_ws >= 40:
+                            text_pages.append(
+                                (
+                                    idx + 1,
+                                    OCRResult(
+                                        text=txt,
+                                        lines=[],
+                                        avg_confidence=1.0,
+                                        line_count=len([ln for ln in txt.splitlines() if ln.strip()]),
+                                        recognizers_used=["pdf_text_layer"],
+                                    ),
+                                )
+                            )
+                        else:
+                            scan_nums.append(idx + 1)
+                finally:
+                    doc.close()
+            return total, text_pages, scan_nums
+
         with tempfile.TemporaryDirectory(prefix="vnpt_ocr_batch_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             dl_sem = asyncio.Semaphore(4)
@@ -4121,17 +4168,22 @@ class ToolExecutor:
                     ext = posixpath.splitext(cpath)[1].lower()
                     if ext == ".pdf":
                         try:
-                            total_p, rendered = render_pdf_pages_bgr(
-                                local_path,
-                                dpi=DEFAULT_OCR_PDF_DPI,
-                                max_pages=max_pages,
+                            total_p, text_layer_pages, scan_page_nums = _extract_pdf_text_and_scan_pages(
+                                local_path
                             )
                             records[idx]["total_pages"] = total_p
-                            if not rendered:
-                                records[idx]["error"] = "PDF has 0 renderable pages"
-                            else:
+                            if text_layer_pages:
+                                records[idx]["pages"].extend(text_layer_pages)
+                            if scan_page_nums:
+                                _, rendered = render_pdf_pages_bgr(
+                                    local_path,
+                                    dpi=DEFAULT_OCR_PDF_DPI,
+                                    pages=scan_page_nums,
+                                )
                                 for pnum, img_bgr in rendered:
                                     work_units.append((idx, cpath, pnum, "bgr", img_bgr))
+                            elif not text_layer_pages:
+                                records[idx]["error"] = "PDF has 0 renderable pages"
                         except Exception as exc:
                             records[idx]["error"] = f"PDF render error: {type(exc).__name__}: {exc}"
                     elif ext in _OCR_IMAGE_EXTENSIONS or not ext:

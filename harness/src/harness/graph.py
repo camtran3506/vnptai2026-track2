@@ -71,7 +71,7 @@ Rules:
 2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
 4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images.
-5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `openpyxl` or `kit_helpers.read_xlsx` / `write_xlsx_cells` (or `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
+5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `kit_helpers.read_xlsx` / `write_xlsx_cells` FIRST (do NOT `import openpyxl` unless `py:openpyxl` appears in `[Environment]`; fallback to `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
 6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write.
@@ -98,9 +98,9 @@ GUI Rules:
 - **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, NEVER click Chromium's PDF viewer rotate/zoom toolbar buttons — read it in <=3 steps using `pagedown` + `gui_screenshot(crop=...)`, then immediately return (`Alt+Left` or `navigate`) to the app to execute the UI actions.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
-- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks.
+- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, start performing live UI Approve/Reject/Save actions early (by `remaining ~240s`) rather than exhausting steps on exploration.
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
-- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
+- For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER navigate Chromium to `http://gui.local:8000` or `http://localhost:8000`, NEVER click window close/minimize at top-right (`y<35, x>1180`), and NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
 """
 
@@ -1096,6 +1096,8 @@ def build_agent_graph(
             if _reasoning_rank(esc_short, active_reasoning) >= _reasoning_rank(esc_short, target_reasoning):
                 return {}
             escalated = True
+            deescalate_after_progress = temporary and (base_model_id != esc_fid) and not gui_pinned_pro
+            pro_progress_steps = 0
             _clear_sticky_failover()
             consecutive_dup_steps = 0
             consecutive_tool_errors = 0
@@ -1113,7 +1115,13 @@ def build_agent_graph(
                 esc_out["max_tokens_override"] = 12288
             return esc_out
 
-        if escalated:
+        if escalated and reason not in {
+            "gui_no_screen_change",
+            "gui_abab_loop",
+            "duplicate_call",
+            "consecutive_tool_errors",
+            "repeated_error",
+        }:
             return {}
         raw_target = target_override if target_override is not None else escalation_reasoning
         target_reasoning = _adapt_reasoning_for_model(esc_short, raw_target)
@@ -1581,27 +1589,16 @@ def build_agent_graph(
             8192 if active_reasoning not in {"", "off", "false", "0", "none"} else 4096
         )
 
-        # If we have v-flash (128K) available and we're in non-escalated non-GUI mode with >32K tokens,
-        # prefer offloading to v-flash's 128K window rather than prematurely compacting at 64K!
         est_before = max(
             state["last_prompt_tokens"],
             estimate_messages_tokens(orig_msgs, state["last_prompt_tokens"]),
         )
-        effective_short_for_limit = active_short
-        if (
-            not is_gui
-            and not escalated
-            and not audit_patching_active
-            and effective_flash_model is not None
-            and est_before > BULK_PROMPT_TOKEN_THRESHOLD
-            and get_context_limit(active_short) < get_context_limit(effective_flash_model[1])
-        ):
-            effective_short_for_limit = effective_flash_model[1]
-
-        context_limit = get_context_limit(effective_short_for_limit)
+        # Keep the 28K soft compaction cap on mixed v-swift/v-pro tasks so 35K-48.5K prompts
+        # never hit v-pro's 52K TPM bucket; only widen to 90K when locked on v-flash.
+        context_limit = get_context_limit(active_short)
         if is_gui:
             eff_soft_limit = min(soft_prompt_token_limit, GUI_SOFT_PROMPT_TOKEN_LIMIT)
-        elif model_tier(effective_short_for_limit) == "flash":
+        elif switched_long_context or base_tier == "flash":
             eff_soft_limit = max(soft_prompt_token_limit, 90_000)
         else:
             eff_soft_limit = soft_prompt_token_limit

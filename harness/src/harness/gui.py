@@ -9,6 +9,7 @@ import shlex
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
@@ -1439,7 +1440,7 @@ for idx, act in enumerate(actions):
                     r = run(['xdotool', 'click', '1'])
                     time.sleep(0.04)
             if r is None or r.returncode == 0:
-                for _ck in ('End', 'shift+Home', 'BackSpace', 'ctrl+slash', 'BackSpace'):
+                for _ck in ('Home', 'ctrl+k', 'End', 'ctrl+u', 'ctrl+slash', 'BackSpace', 'ctrl+a', 'BackSpace'):
                     r = run(['xdotool', 'key', '--clearmodifiers', _ck])
                     if r.returncode != 0:
                         break
@@ -1836,6 +1837,23 @@ class GuiController:
                 text="Error: invalid GUI action: 'navigate' is only supported in gui_desktop mode.",
                 is_error=True,
             )
+
+        if self._gui_mode == "gui_desktop":
+            for a in norm_actions:
+                if a.get("type") == "navigate":
+                    nav_url = str(a.get("url") or "").strip()
+                    parsed_url = urlparse(nav_url if "://" in nav_url else f"http://{nav_url}")
+                    nav_host = (parsed_url.hostname or "").strip().lower()
+                    nav_port = parsed_url.port
+                    if nav_host == "gui.local" or (nav_host in ("localhost", "127.0.0.1") and nav_port == 8000):
+                        return ToolResult(
+                            text=(
+                                f"Error: refused navigate to {nav_url!r} — http://gui.local:8000 "
+                                "(port 8000) is the desktop screenshot/action API server, NOT the web app. "
+                                "Stay on the web app URL shown in Chromium's address bar."
+                            ),
+                            is_error=True,
+                        )
 
         guarded_actions, guard_warnings, batch_ctrl_w, ctrl_w_capped = _apply_ctrl_w_guard(
             norm_actions,

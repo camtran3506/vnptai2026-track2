@@ -3083,6 +3083,273 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create_mock.call_args_list[0].kwargs["model"], "vnptai-hackathon-2026/v-swift")
         self.assertEqual(create_mock.call_args_list[1].kwargs["model"], "vnptai-hackathon-2026/v-swift")
 
+    async def test_read_file_delegates_pdf_to_inspect_pdf(self) -> None:
+        env = _FakeEnv()
+        executor = ToolExecutor(env)  # type: ignore[arg-type]
+        inspect_mock = AsyncMock(return_value=ToolResult(text="inspect_pdf(/app/files/policy.pdf): OK"))
+        with patch.object(executor, "_inspect_pdf", inspect_mock):
+            res = await executor.execute("read_file", json.dumps({"path": "/app/files/policy.pdf"}))
+        self.assertFalse(res.is_error)
+        self.assertIn("inspect_pdf(/app/files/policy.pdf): OK", res.text)
+        inspect_mock.assert_awaited_once_with(path="/app/files/policy.pdf", pages="1-6")
+
+    def test_gui_soft_compaction_preserves_latest_screenshot_and_recent_turns(self) -> None:
+        def _count_images(msg_list: list[dict[str, Any]]) -> int:
+            return sum(
+                1
+                for m in msg_list
+                if isinstance(m.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            )
+
+        msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "S" * 12_500},
+            {"role": "user", "content": "U" * 2_000},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "fact0",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": "/tmp/facts.md", "content": "FACT_PIN_123"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "fact0", "content": "Wrote /tmp/facts.md: FACT_PIN_123 " + ("F" * 400)},
+        ]
+        for i in range(1, 16):
+            tc_id = f"g_{i}"
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": f"Step {i} checking voucher. " + ("analysis " * 25),
+                    "tool_calls": [
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": "gui_act",
+                                "arguments": json.dumps({"actions": [{"type": "click", "x": 100 + i, "y": 200}]}),
+                            },
+                        }
+                    ],
+                }
+            )
+            msgs.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc_id,
+                    "content": [
+                        {"type": "text", "text": f"gui_act step {i}: screen_changed=True\n" + ("row " * 60)},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,IMG_{i}_DATA"}},
+                    ],
+                }
+            )
+
+        comp, did_compact = compact_messages(
+            msgs,
+            context_limit=64_000,
+            last_prompt_tokens=13_500,
+            gui_mode=True,
+            force=False,
+        )
+        self.assertTrue(did_compact)
+        self.assertEqual(_count_images(comp), 1)
+        dumped = json.dumps(comp)
+        self.assertIn("IMG_15_DATA", dumped)
+        self.assertNotIn("IMG_14_DATA", dumped)
+        self.assertIn("FACT_PIN_123", dumped)
+        assistant_turns = [m for m in comp if m.get("role") == "assistant"]
+        self.assertGreaterEqual(len(assistant_turns), 4)
+        self.assertLess(len(assistant_turns), 16)
+
+        forced, did_force = compact_messages(
+            msgs,
+            context_limit=16_000,
+            last_prompt_tokens=15_500,
+            gui_mode=True,
+            force=True,
+        )
+        self.assertTrue(did_force)
+        self.assertEqual(_count_images(forced), 0)
+
+    async def test_compact_context_keeps_28k_cap_before_long_context_switch(self) -> None:
+        # Build history with last_prompt_tokens=36_000 (>32K BULK_PROMPT_TOKEN_THRESHOLD).
+        # Must STILL compact at 28K instead of lifting eff_soft_limit to 90K and sending ~36K+ to v-pro/v-swift!
+        big_msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "instruction"},
+        ]
+        for i in range(1, 10):
+            tid = f"b_{i}"
+            big_msgs.append(
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": tid,
+                            "type": "function",
+                            "function": {"name": "run_shell", "arguments": json.dumps({"command": f"echo {i}"})},
+                        }
+                    ],
+                }
+            )
+            big_msgs.append({"role": "tool", "tool_call_id": tid, "content": f"OUT_{i} " + ("X" * 3_500)})
+
+        create_mock = AsyncMock(return_value=_make_response(tool_calls=[_make_finish_tc("bfin")]))
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+        roster = build_model_roster(ENV_MODELS)
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=4,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                long_context_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+            )
+            st = _initial_state()
+            st["messages"] = big_msgs
+            st["last_prompt_tokens"] = 36_000
+            final = await graph.ainvoke(st)
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        sent_msgs = create_mock.call_args_list[0].kwargs["messages"]
+        self.assertLess(len(json.dumps(sent_msgs)), len(json.dumps(big_msgs)) * 0.7)
+
+    async def test_try_escalate_pro_medium_deescalates_and_post_429_downgrade_reescalates(self) -> None:
+        # Part 1: v-pro(low) -> v-pro(medium) on duplicate_call MUST de-escalate back to base after 3 clean progress steps!
+        dup_tc = _make_tc("d1", "run_shell", {"command": "echo same"})
+        dup_tc2 = _make_tc("d2", "run_shell", {"command": "echo same"})
+        responses = [
+            _make_response(tool_calls=[dup_tc]),
+            _make_response(tool_calls=[dup_tc2]),
+            _make_response(tool_calls=[_make_tc("p1", "run_shell", {"command": "echo step1"})]),
+            _make_response(tool_calls=[_make_tc("p2", "run_shell", {"command": "echo step2"})]),
+            _make_response(tool_calls=[_make_tc("p3", "run_shell", {"command": "echo step3"})]),
+            _make_response(tool_calls=[_make_finish_tc("pf")]),
+        ]
+        create_mock = AsyncMock(side_effect=responses)
+        fake_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock)))
+        roster = build_model_roster(ENV_MODELS)
+        with tempfile.TemporaryDirectory() as tmp:
+            traj = TrajectoryLogger(Path(tmp), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph = build_agent_graph(
+                client=fake_client,  # type: ignore[arg-type]
+                executor=_FakeExecutor(),  # type: ignore[arg-type]
+                trajectory=traj,
+                full_model_id="vnptai-hackathon-2026/v-pro",
+                short_name="v-pro",
+                reasoning="low",
+                max_tokens=12288,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+            )
+            st = _initial_state(model_id="vnptai-hackathon-2026/v-pro", short_name="v-pro")
+            st["reasoning_override"] = "low"
+            final = await graph.ainvoke(st)
+            traj_data = json.loads((Path(tmp) / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final["stop_reason"], "finish_tool")
+        err_types = [s.get("error_type") for s in traj_data["steps"] if s.get("error_type")]
+        self.assertIn("escalate:duplicate_call", err_types)
+        self.assertIn("deescalate:pro_unstuck", err_types)
+        self.assertEqual(create_mock.call_args_list[2].kwargs.get("reasoning_effort"), "medium")
+
+        # Part 2: After a 429 failover downgrades v-pro -> v-swift while escalated=True,
+        # a stuck gui_no_screen_change on v-swift MUST re-escalate back to v-pro instead of staying trapped!
+        rate_err = RateLimitError(
+            "Rate limit exceeded",
+            response=httpx.Response(429, request=httpx.Request("POST", "https://api.example.com/v1/chat/completions")),
+            body={"error": {"message": "Rate limit exceeded"}},
+        )
+        click_args = {"actions": [{"type": "click", "x": 100, "y": 200}]}
+        gui_responses = [
+            _make_response(tool_calls=[_make_tc("g1", "gui_act", click_args)]),
+            _make_response(tool_calls=[_make_tc("g2", "gui_act", click_args)]),
+            rate_err,  # 429 retry 1 on v-pro
+            rate_err,  # 429 retry -> failover to v-swift
+            _make_response(tool_calls=[_make_tc("g3", "gui_act", click_args)]),
+            _make_response(tool_calls=[_make_tc("g4", "gui_act", click_args)]),
+            _make_response(tool_calls=[_make_tc("gs", "gui_screenshot", {"grid": False})]),
+            _make_response(tool_calls=[_make_finish_tc("gf")]),
+            _make_response(content="VERDICT: PASS"),
+        ]
+        create_mock_2 = AsyncMock(side_effect=gui_responses)
+        fake_client_2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock_2)))
+
+        class _UnchangedGuiExec:
+            def __init__(self) -> None:
+                self._env = None
+
+            async def execute(self, name: str, raw_args: str, max_timeout_sec: int = 120) -> ToolResult:
+                _ = (raw_args, max_timeout_sec)
+                if name == "finish":
+                    return ToolResult(text="done", is_finish=True)
+                return ToolResult(
+                    text="gui_act unchanged",
+                    image_data_uri="data:image/png;base64,AAAA",
+                    screen_changed=False,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            traj2 = TrajectoryLogger(Path(tmp2), {"model": "vnptai-hackathon-2026/v-swift"})
+            graph2 = build_agent_graph(
+                client=fake_client_2,  # type: ignore[arg-type]
+                executor=_UnchangedGuiExec(),  # type: ignore[arg-type]
+                trajectory=traj2,
+                full_model_id="vnptai-hackathon-2026/v-swift",
+                short_name="v-swift",
+                reasoning="off",
+                max_tokens=8192,
+                tool_choice="auto",
+                max_steps=10,
+                time_budget_sec=300,
+                started_at=time.monotonic(),
+                request_timeout_sec=30,
+                backoff_base_sec=0.0,
+                model_roster=roster,
+                primary_model=("vnptai-hackathon-2026/v-swift", "v-swift"),
+                flash_model=("vnptai-hackathon-2026/v-flash", "v-flash"),
+                escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
+                fallback_models=roster.non_flash_pairs(),
+                gui_mode="gui_x11",
+            )
+            final2 = await graph2.ainvoke(_initial_state())
+            traj2_data = json.loads((Path(tmp2) / "trajectory.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(final2["stop_reason"], "finish_tool")
+        err2_types = [s.get("error_type") for s in traj2_data["steps"] if s.get("error_type")]
+        self.assertIn("rate_limit_failover", err2_types)
+        self.assertGreaterEqual(err2_types.count("escalate:gui_no_screen_change"), 2)
+        self.assertEqual(create_mock_2.call_args_list[-1].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+
 
 if __name__ == "__main__":
     unittest.main()
