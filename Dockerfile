@@ -16,7 +16,9 @@ RUN pip install --no-cache-dir \
     "opencv-python-headless>=4.9" \
     "numpy>=1.26" \
     "pypdfium2>=4.30" \
-    "pyyaml>=6.0"
+    "pyyaml>=6.0" \
+    && pip uninstall -y opencv-python \
+    && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.9"
 
 WORKDIR /harness
 
