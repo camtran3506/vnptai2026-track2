@@ -9,6 +9,7 @@ import shlex
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
@@ -136,6 +137,8 @@ def compute_dual_pixel_diff(
     roi_half_h: int = ROI_HALF_H,
     global_threshold: float = GLOBAL_CHANGED_FRAC_THRESHOLD,
     roi_threshold: float = ROI_CHANGED_FRAC_THRESHOLD,
+    ignore_cursor_points: list[tuple[int, int]] | None = None,
+    cursor_mask_radius: int = 24,
 ) -> dict[str, Any]:
     """Compute dual-metric pixel change detection (global + local action ROI union).
 
@@ -157,6 +160,24 @@ def compute_dual_pixel_diff(
     r_ch, g_ch, b_ch = diff_rgb.split()
     max_ch = ImageChops.lighter(ImageChops.lighter(r_ch, g_ch), b_ch)
 
+    ow = int(orig_size[0]) if orig_size is not None and orig_size[0] > 0 else w
+    oh = int(orig_size[1]) if orig_size is not None and orig_size[1] > 0 else h
+    sx = w / float(ow)
+    sy = h / float(oh)
+
+    if ignore_cursor_points and cursor_mask_radius > 0:
+        crx = max(1, int(round(cursor_mask_radius * sx)))
+        cry = max(1, int(round(cursor_mask_radius * sy)))
+        max_draw = ImageDraw.Draw(max_ch)
+        for cx_raw, cy_raw in ignore_cursor_points:
+            cx = int(round(cx_raw * sx))
+            cy = int(round(cy_raw * sy))
+            x1 = max(0, min(w - 1, cx - crx))
+            y1 = max(0, min(h - 1, cy - cry))
+            x2 = max(x1, min(w - 1, cx + crx))
+            y2 = max(y1, min(h - 1, cy + cry))
+            max_draw.rectangle([x1, y1, x2, y2], fill=0)
+
     thresh = max(1, min(255, int(channel_threshold)))
     global_hist = max_ch.histogram()
     global_changed_px = sum(global_hist[thresh:])
@@ -164,10 +185,6 @@ def compute_dual_pixel_diff(
 
     roi_diff_ratio: float | None = None
     if action_points:
-        ow = int(orig_size[0]) if orig_size is not None and orig_size[0] > 0 else w
-        oh = int(orig_size[1]) if orig_size is not None and orig_size[1] > 0 else h
-        sx = w / float(ow)
-        sy = h / float(oh)
         rx = max(1, int(round(roi_half_w * sx)))
         ry = max(1, int(round(roi_half_h * sy)))
 
@@ -1837,6 +1854,23 @@ class GuiController:
                 is_error=True,
             )
 
+        if self._gui_mode == "gui_desktop":
+            for a in norm_actions:
+                if a.get("type") == "navigate":
+                    nav_url = str(a.get("url") or "").strip()
+                    parsed_url = urlparse(nav_url if "://" in nav_url else f"http://{nav_url}")
+                    nav_host = (parsed_url.hostname or "").strip().lower()
+                    nav_port = parsed_url.port
+                    if nav_host == "gui.local" or (nav_host in ("localhost", "127.0.0.1") and nav_port == 8000):
+                        return ToolResult(
+                            text=(
+                                f"Error: refused navigate to {nav_url!r} — http://gui.local:8000 "
+                                "(port 8000) is the desktop screenshot/action API server, NOT the web app. "
+                                "Stay on the web app URL shown in Chromium's address bar."
+                            ),
+                            is_error=True,
+                        )
+
         guarded_actions, guard_warnings, batch_ctrl_w, ctrl_w_capped = _apply_ctrl_w_guard(
             norm_actions,
             prior_ctrl_w_count=self._ctrl_w_count,
@@ -1856,9 +1890,16 @@ class GuiController:
         ):
             roi_points = [self._last_click_xy]
 
+        prev_click_xy = self._last_click_xy
         batch_click_xy = _extract_last_pointer_xy(guarded_actions)
         if batch_click_xy is not None:
             self._last_click_xy = batch_click_xy
+        has_text_or_key = any(a.get("type") in ("type", "clear_field", "key") for a in guarded_actions)
+        cursor_ignore_pts = (
+            [pt for pt in (prev_click_xy, batch_click_xy) if pt is not None]
+            if (self._gui_mode == "gui_desktop" and not has_text_or_key)
+            else None
+        )
 
         payload_obj: dict[str, Any] = {
             "actions": guarded_actions,
@@ -1907,6 +1948,7 @@ class GuiController:
                 self._last_raw_img,
                 action_points=roi_points or None,
                 orig_size=self._last_orig_size,
+                ignore_cursor_points=cursor_ignore_pts,
             )
             pixel_diff_ratio = dual["pixel_diff_ratio"]
             roi_diff_ratio = dual["roi_diff_ratio"]

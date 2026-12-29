@@ -35,6 +35,7 @@ from .gui import (
 )
 from .ocr import (
     OCRResult,
+    _PDFIUM_LOCK,
     get_ocr_engine,
     is_ocr_available,
     ocr_pdf_async,
@@ -2583,6 +2584,7 @@ class ToolExecutor:
                 return await self._ocr_files(
                     paths=args["paths"],
                     max_pages_per_pdf=int(args.get("max_pages_per_pdf") or DEFAULT_OCR_MAX_PAGES_PER_PDF),
+                    max_timeout_sec=max_timeout_sec,
                 )
             if tool_name == "gui_screenshot":
                 if self._gui is None:
@@ -2679,6 +2681,9 @@ class ToolExecutor:
         os.close(fd)
         tmp_path = Path(tmp_name)
         ext = posixpath.splitext(path)[1].lower()
+        if ext == ".pdf":
+            tmp_path.unlink(missing_ok=True)
+            return await self._inspect_pdf(path=path, pages="1-6")
         header_tag = ""
         extracted_text: str | None = None
         raw: bytes = b""
@@ -4064,6 +4069,7 @@ class ToolExecutor:
         self,
         paths: list[str],
         max_pages_per_pdf: int = DEFAULT_OCR_MAX_PAGES_PER_PDF,
+        max_timeout_sec: int | None = None,
     ) -> ToolResult:
         """Batch-OCR 1-60 scanned PDFs and/or PNG/JPEG images offline on CPU (0 VLM tokens)."""
         engine = get_ocr_engine()
@@ -4078,7 +4084,63 @@ class ToolExecutor:
 
         batch_paths = [normalize_container_path(p) for p in paths[:MAX_OCR_FILES_BATCH]]
         max_pages = max(1, min(int(max_pages_per_pdf), MAX_OCR_MAX_PAGES_PER_PDF))
+        ocr_budget_sec = (
+            min(110.0, max(25.0, float(max_timeout_sec) * 0.45))
+            if max_timeout_sec is not None
+            else 110.0
+        )
         t0 = time.perf_counter()
+
+        def _extract_pdf_text_and_scan_pages(
+            local_path: Path,
+        ) -> tuple[int, list[tuple[int, OCRResult]], list[int]]:
+            """Return (total_pages, embedded_text_layer_pages, scanned_page_numbers_to_ocr)."""
+            import pypdfium2 as pdfium
+
+            text_pages: list[tuple[int, OCRResult]] = []
+            scan_nums: list[int] = []
+            with _PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(local_path))
+                try:
+                    total = len(doc)
+                    limit = min(total, max_pages)
+                    for idx in range(limit):
+                        page = doc[idx]
+                        try:
+                            tp = page.get_textpage()
+                            try:
+                                txt = (tp.get_text_range() or "").strip()
+                            finally:
+                                tp.close()
+                        except Exception:
+                            txt = ""
+                        finally:
+                            page.close()
+                        non_ws = len(re.sub(r"\s+", "", txt))
+                        if non_ws >= 40:
+                            rows = [ln for ln in txt.splitlines() if ln.strip()]
+                            text_pages.append(
+                                (
+                                    idx + 1,
+                                    OCRResult(
+                                        lines=[],
+                                        rows=rows,
+                                        full_text=txt,
+                                        box_count=len(rows),
+                                        det_s=0.0,
+                                        rec_s=0.0,
+                                        has_checkbox_hint=any(c in txt for c in "✓✔✗✘☑☒"),
+                                        is_handwritten_hint=False,
+                                        image_size=(0, 0),
+                                        recognizers_used=["pdf_text_layer"],
+                                    ),
+                                )
+                            )
+                        else:
+                            scan_nums.append(idx + 1)
+                finally:
+                    doc.close()
+            return total, text_pages, scan_nums
 
         with tempfile.TemporaryDirectory(prefix="vnpt_ocr_batch_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
@@ -4121,17 +4183,22 @@ class ToolExecutor:
                     ext = posixpath.splitext(cpath)[1].lower()
                     if ext == ".pdf":
                         try:
-                            total_p, rendered = render_pdf_pages_bgr(
-                                local_path,
-                                dpi=DEFAULT_OCR_PDF_DPI,
-                                max_pages=max_pages,
+                            total_p, text_layer_pages, scan_page_nums = _extract_pdf_text_and_scan_pages(
+                                local_path
                             )
                             records[idx]["total_pages"] = total_p
-                            if not rendered:
-                                records[idx]["error"] = "PDF has 0 renderable pages"
-                            else:
+                            if text_layer_pages:
+                                records[idx]["pages"].extend(text_layer_pages)
+                            if scan_page_nums:
+                                _, rendered = render_pdf_pages_bgr(
+                                    local_path,
+                                    dpi=DEFAULT_OCR_PDF_DPI,
+                                    pages=scan_page_nums,
+                                )
                                 for pnum, img_bgr in rendered:
                                     work_units.append((idx, cpath, pnum, "bgr", img_bgr))
+                            elif not text_layer_pages:
+                                records[idx]["error"] = "PDF has 0 renderable pages"
                         except Exception as exc:
                             records[idx]["error"] = f"PDF render error: {type(exc).__name__}: {exc}"
                     elif ext in _OCR_IMAGE_EXTENSIONS or not ext:
@@ -4140,10 +4207,14 @@ class ToolExecutor:
                         # Attempt image decode for unusual extensions; record clean error if unsupported.
                         work_units.append((idx, cpath, None, "image", local_path))
 
+                skipped_by_cap = 0
+
                 def _exec_unit(
                     unit: tuple[int, str, int | None, str, Any],
                 ) -> tuple[int, int | None, OCRResult | None, str | None]:
                     f_idx, cpath, pnum, kind, payload = unit
+                    if (time.perf_counter() - t0) >= ocr_budget_sec:
+                        return f_idx, pnum, None, "OCR_TIME_CAP"
                     try:
                         if kind == "bgr":
                             res = engine.ocr_bgr(payload, source_label=f"{cpath}#page={pnum}")
@@ -4163,7 +4234,11 @@ class ToolExecutor:
 
                     for f_idx, pnum, ores, uerr in unit_results:
                         rec = records[f_idx]
-                        if uerr is not None or ores is None:
+                        if uerr == "OCR_TIME_CAP":
+                            skipped_by_cap += 1
+                            if not rec["error"]:
+                                rec["error"] = "Skipped due to OCR time cap"
+                        elif uerr is not None or ores is None:
                             if not rec["error"]:
                                 rec["error"] = uerr or "OCR failed"
                         else:
@@ -4173,9 +4248,9 @@ class ToolExecutor:
                     if rec["pages"]:
                         rec["pages"].sort(key=lambda t: (t[0] or 0))
                         rec["ok"] = True
-                return records
+                return records, skipped_by_cap
 
-            records = await asyncio.to_thread(_run_batch_sync)
+            records, skipped_by_cap = await asyncio.to_thread(_run_batch_sync)
 
         for rec in records:
             if rec.get("ok") and rec.get("path"):
@@ -4224,6 +4299,11 @@ class ToolExecutor:
         if capped_pdfs:
             header_lines.append(
                 f"NOTE: max_pages_per_pdf={max_pages} capped: {', '.join(capped_pdfs[:15])}."
+            )
+        if skipped_by_cap > 0:
+            header_lines.append(
+                f"NOTE: ocr_files time cap ({ocr_budget_sec:.0f}s) reached — {skipped_by_cap} page(s) skipped; "
+                "call ocr_files on specific remaining files if needed."
             )
         header_lines.append(
             "TIP: Offline CPU OCR is accurate for printed Vietnamese & ☑/☒ checkboxes. "

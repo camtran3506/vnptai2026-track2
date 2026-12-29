@@ -250,6 +250,52 @@ class TestPerModelRateLimiter(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(l1, l4)
         self.assertEqual(l4.tier_tpm_limits["pro"], 40_000)
 
+    async def test_fifo_fairness_prevents_slot_starvation(self) -> None:
+        import asyncio
+
+        now = [1000.0]
+        limiter = RateLimiter(
+            max_rpm=18,
+            max_tpm=185_000,
+            window_sec=60.0,
+            min_interval_sec=0.0,
+            clock=lambda: now[0],
+        )
+        # Fill v-pro (52K cap) with 40K so a 20K request must wait 60s.
+        await limiter.acquire("org/v-pro", 40_000)
+        order: list[str] = []
+
+        async def _first_waiter() -> None:
+            await limiter.acquire("org/v-pro", 20_000, max_wait_sec=120.0)
+            order.append("first")
+
+        async def _second_waiter() -> None:
+            await limiter.acquire("org/v-pro", 20_000, max_wait_sec=120.0)
+            order.append("second")
+
+        orig_sleep = asyncio.sleep
+
+        async def _fake_sleep(delay: float) -> None:
+            # Advance clock only on real waits; yield on 0.05s FIFO handoffs.
+            if delay > 0.1:
+                now[0] += delay
+            await orig_sleep(0)
+
+        with patch("harness.ratelimit.asyncio.sleep", side_effect=_fake_sleep):
+            t1 = asyncio.create_task(_first_waiter())
+            await orig_sleep(0)
+            # Release slot after t1 queued, and immediately launch t2 to try stealing.
+            t2 = asyncio.create_task(_second_waiter())
+            await orig_sleep(0)
+            await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+
+        self.assertEqual(order, ["first", "second"])
+        self.assertEqual(limiter._tier_waiters, {})
+
+        # Bounded max_wait_sec still raises immediately without sleeping past cap.
+        with self.assertRaises(RateLimitWaitExceeded):
+            await limiter.acquire("org/v-pro", 20_000, max_wait_sec=5.0)
+
 
 class TestDynamicRosterAndRoleRouter(unittest.IsolatedAsyncioTestCase):
     def test_model_tier_and_roster_round2_dynamic(self) -> None:
@@ -362,7 +408,7 @@ class TestPolicyPinningAndMemory(unittest.TestCase):
         self.assertEqual(ROLLING_TOOL_RESULT_KEEP_CHARS, 2_000)
         self.assertEqual(POLICY_TOOL_RESULT_KEEP_CHARS, 8_000)
         self.assertEqual(DEFAULT_KEEP_RECENT_GROUPS, 4)
-        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 28_000)
+        self.assertEqual(DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, 18_000)
 
     def test_policy_reads_protected_during_tier1_and_tier2(self) -> None:
         msgs: list[dict] = [
@@ -557,7 +603,7 @@ class TestVnptAgentWiring(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             agent = VnptAgent(logs_dir=Path(tmp))
             self.assertEqual(agent._time_budget_sec, 560)
-            self.assertEqual(agent._soft_prompt_token_limit, 28_000)
+            self.assertEqual(agent._soft_prompt_token_limit, 18_000)
             self.assertEqual(agent._max_rpm, SAFE_MAX_RPM)
             self.assertEqual(agent._max_tpm, SAFE_MAX_TPM)
 
