@@ -1243,6 +1243,8 @@ def build_agent_graph(
         forbid_flash: bool = False,
     ) -> tuple[str, str, str, int | None] | None:
         """Pick an alternate allowed tier with headroom when current tier is rate-limited/waiting."""
+        if rate_limiter is not None and bool(getattr(rate_limiter, "shared_bucket", False)):
+            return None
         if current_role == "critic" or not allow_any_failover:
             return None
 
@@ -1902,7 +1904,8 @@ def build_agent_graph(
                 # Bound acquire wait on ALL non-Critic turns when an allowed alternate tier is
                 # significantly freer (12s for routine/GUI, 18s for vision_boost/escalated/audit/pro roles).
                 acquire_max_wait: float | None = None
-                if current_role != "critic":
+                is_shared_rl = bool(getattr(rate_limiter, "shared_bucket", False))
+                if current_role != "critic" and not is_shared_rl:
                     is_routine_switch = (
                         current_role in ("cli_routine", "bulk_ingest")
                         and not is_gui
@@ -1936,13 +1939,17 @@ def build_agent_graph(
                     )
                     acquired_slot = True
                 except RateLimitWaitExceeded as wait_exc:
-                    switched = _pick_rate_limit_switch_candidate(
-                        current_fid=active_model_id,
-                        tried_models=tried_models,
-                        est_tokens=est_tokens,
-                        current_role=current_role,
-                        allow_failover_to_swift=role_allow_failover_to_swift,
-                        forbid_flash=is_vision_boost_turn,
+                    switched = (
+                        None
+                        if is_shared_rl
+                        else _pick_rate_limit_switch_candidate(
+                            current_fid=active_model_id,
+                            tried_models=tried_models,
+                            est_tokens=est_tokens,
+                            current_role=current_role,
+                            allow_failover_to_swift=role_allow_failover_to_swift,
+                            forbid_flash=is_vision_boost_turn,
+                        )
                     )
                     if switched is not None:
                         next_fid, next_short, next_r, next_mt = switched

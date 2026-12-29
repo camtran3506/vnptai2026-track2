@@ -1,0 +1,18 @@
+.git
+.gitignore
+.github
+.env
+.env.*
+kit
+docs
+worktrees
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pytest_cache
+**/*.zip
+**/*.tar.gz
+harness/tests
+harness/scripts
+# Exclude FP32 HTR model (264 MB); keep quantized INT8 model (~64 MB) to stay well under 2 GB.
+harness/ocr_models/htr_convtext_vnondb.onnx
