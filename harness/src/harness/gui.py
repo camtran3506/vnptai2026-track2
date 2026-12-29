@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import shlex
 import tempfile
@@ -24,6 +25,112 @@ DEFAULT_GUI_MAX_SIDE = 1280
 MAX_ACTIONS_PER_CALL = 60
 RECOMMENDED_MAX_BATCH_ACTIONS = 5
 GUI_DESKTOP_MAX_SCROLL_DELTA = 10
+MIN_CROP_SIDE_PX = 32
+MAX_IMAGE_ASPECT_RATIO = 200.0
+
+
+class InvalidCropError(ValueError):
+    """Raised when a requested crop box falls completely outside or invalidates image bounds."""
+
+
+def _expand_span_in_bounds(lo: int, hi: int, min_span: int, bound: int) -> tuple[int, int]:
+    """Expand [lo, hi] around its center to at least min_span, clamped within [0, bound]."""
+    cur = hi - lo
+    if cur >= min_span or bound <= 0:
+        return lo, hi
+    target = min(bound, min_span)
+    center = (lo + hi) / 2.0
+    new_lo = int(round(center - target / 2.0))
+    new_hi = new_lo + target
+    if new_lo < 0:
+        new_lo = 0
+        new_hi = target
+    elif new_hi > bound:
+        new_hi = bound
+        new_lo = max(0, bound - target)
+    return new_lo, new_hi
+
+
+def apply_safe_crop(
+    img: Image.Image,
+    crop: list[int | float],
+    *,
+    min_side: int = MIN_CROP_SIDE_PX,
+    max_aspect: float = MAX_IMAGE_ASPECT_RATIO,
+) -> tuple[Image.Image, tuple[int, int], tuple[int, int], bool]:
+    """Validate and crop `img` in original pixel coords, expanding thin in-bounds boxes around center.
+
+    Returns (cropped_img, (x1, y1), (crop_w, crop_h), was_adjusted).
+    Raises InvalidCropError when `crop` is empty/inverted or lies completely outside [0, orig_w]x[0, orig_h].
+    """
+    orig_w, orig_h = img.size
+    if orig_w <= 0 or orig_h <= 0:
+        raise InvalidCropError(f"Invalid image dimensions orig={orig_w}x{orig_h}.")
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        raise InvalidCropError(
+            f"Invalid crop {crop!r}: expected 4 numeric pixel coordinates [x1, y1, x2, y2] "
+            f"for orig={orig_w}x{orig_h}."
+        )
+    for v in crop:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise InvalidCropError(
+                f"Invalid crop value {v!r} in {crop!r}: expected finite pixel coordinates "
+                f"for orig={orig_w}x{orig_h}."
+            )
+    if any(isinstance(v, float) and not v.is_integer() for v in crop) and all(
+        0.0 <= float(v) <= 1.0 for v in crop
+    ):
+        raise InvalidCropError(
+            f"Crop {crop!r} appears to use normalized [0,1] coordinates. "
+            f"Pass ORIGINAL pixel coordinates within 0..{orig_w} (x) and 0..{orig_h} (y)."
+        )
+    rx1, ry1, rx2, ry2 = (int(round(float(v))) for v in crop)
+    if rx2 <= rx1 or ry2 <= ry1 or rx1 >= orig_w or ry1 >= orig_h or rx2 <= 0 or ry2 <= 0:
+        raise InvalidCropError(
+            f"Invalid crop [{rx1},{ry1},{rx2},{ry2}] outside original image bounds "
+            f"orig={orig_w}x{orig_h}. Use pixel coordinates within 0..{orig_w} (x) and 0..{orig_h} (y)."
+        )
+    x1 = max(0, rx1)
+    y1 = max(0, ry1)
+    x2 = min(orig_w, rx2)
+    y2 = min(orig_h, ry2)
+    cw, ch = x2 - x1, y2 - y1
+
+    adj_x1, adj_y1, adj_x2, adj_y2 = x1, y1, x2, y2
+    for _ in range(2):
+        cw, ch = adj_x2 - adj_x1, adj_y2 - adj_y1
+        req_w = max(min_side, math.ceil(ch / max_aspect))
+        req_h = max(min_side, math.ceil(cw / max_aspect))
+        if cw < req_w:
+            adj_x1, adj_x2 = _expand_span_in_bounds(adj_x1, adj_x2, req_w, orig_w)
+        if ch < req_h:
+            adj_y1, adj_y2 = _expand_span_in_bounds(adj_y1, adj_y2, req_h, orig_h)
+
+    adjusted = (adj_x1, adj_y1, adj_x2, adj_y2) != (rx1, ry1, rx2, ry2)
+    return img.crop((adj_x1, adj_y1, adj_x2, adj_y2)), (adj_x1, adj_y1), (adj_x2 - adj_x1, adj_y2 - adj_y1), adjusted
+
+
+def ensure_safe_image_geometry(
+    img: Image.Image,
+    *,
+    min_side: int = MIN_CROP_SIDE_PX,
+    max_aspect: float = MAX_IMAGE_ASPECT_RATIO,
+) -> tuple[Image.Image, bool]:
+    """Pad `img` onto white RGB if either side < min_side or aspect ratio > max_aspect."""
+    w, h = img.size
+    target_w = max(w, min_side, math.ceil(h / max_aspect))
+    target_h = max(h, min_side, math.ceil(w / max_aspect))
+    if target_w == w and target_h == h:
+        return img, False
+    canvas = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+    paste_x = (target_w - w) // 2
+    paste_y = (target_h - h) // 2
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        canvas.paste(rgba, (paste_x, paste_y), mask=rgba.split()[3])
+    else:
+        canvas.paste(img.convert("RGB"), (paste_x, paste_y))
+    return canvas, True
 
 VALID_ACTION_TYPES: frozenset[str] = frozenset(
     {
@@ -1687,15 +1794,11 @@ class GuiController:
                 crop_info = ""
 
                 if crop is not None:
-                    x1, y1, x2, y2 = (int(round(v)) for v in crop)
-                    x1 = max(0, min(x1, orig_w - 1))
-                    y1 = max(0, min(y1, orig_h - 1))
-                    x2 = max(x1 + 1, min(x2, orig_w))
-                    y2 = max(y1 + 1, min(y2, orig_h))
-                    img = img.crop((x1, y1, x2, y2))
-                    crop_origin = (x1, y1)
-                    crop_size = (x2 - x1, y2 - y1)
-                    crop_info = f", cropped=[{x1},{y1},{x2},{y2}]"
+                    img, crop_origin, crop_size, adjusted = apply_safe_crop(img, crop)
+                    x1, y1 = crop_origin
+                    x2, y2 = x1 + crop_size[0], y1 + crop_size[1]
+                    adj_tag = " (crop_adjusted)" if adjusted else ""
+                    crop_info = f", cropped=[{x1},{y1},{x2},{y2}]{adj_tag}"
 
                 cur_w, cur_h = img.size
                 if max(cur_w, cur_h) > max_side:
@@ -1712,6 +1815,10 @@ class GuiController:
                         crop_size=crop_size,
                         last_click_xy=self._last_click_xy,
                     )
+
+                img, was_padded = ensure_safe_image_geometry(img)
+                if was_padded:
+                    crop_info += f", padded_to={img.width}x{img.height}"
 
                 final_w, final_h = img.size
                 data_uri, mime, nbytes = _encode_pil_image(img)
@@ -1736,6 +1843,11 @@ class GuiController:
                 text=text,
                 image_data_uri=data_uri,
                 image_path=GUI_SCREENSHOT_PATH,
+            )
+        except InvalidCropError as exc:
+            return ToolResult(
+                text=f"InvalidCropError: {exc}",
+                is_error=True,
             )
         except Exception as exc:
             return ToolResult(

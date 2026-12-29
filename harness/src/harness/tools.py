@@ -29,9 +29,12 @@ from .gui import (
     MAX_ACTIONS_PER_CALL,
     VALID_ACTION_TYPES,
     GuiController,
+    InvalidCropError,
     _encode_pil_image,
     _load_label_font,
+    apply_safe_crop,
     draw_coordinate_grid,
+    ensure_safe_image_geometry,
 )
 from .ocr import (
     OCRResult,
@@ -220,7 +223,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "items": {"type": "integer"},
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x1, y1, x2, y2] crop box (single image only).",
+                        "description": (
+                            "Optional [x1, y1, x2, y2] crop box in ORIGINAL image pixel coordinates "
+                            "(0..orig_w, 0..orig_h; single image only)."
+                        ),
                     },
                     "grid": {
                         "type": "boolean",
@@ -1012,15 +1018,11 @@ def _encode_image(
         crop_size = (orig_w, orig_h)
         crop_info = ""
         if crop is not None:
-            x1, y1, x2, y2 = (int(round(v)) for v in crop)
-            x1 = max(0, min(x1, orig_w - 1))
-            y1 = max(0, min(y1, orig_h - 1))
-            x2 = max(x1 + 1, min(x2, orig_w))
-            y2 = max(y1 + 1, min(y2, orig_h))
-            img = img.crop((x1, y1, x2, y2))
-            crop_origin = (x1, y1)
-            crop_size = (x2 - x1, y2 - y1)
-            crop_info = f", cropped=[{x1},{y1},{x2},{y2}]"
+            img, crop_origin, crop_size, adjusted = apply_safe_crop(img, crop)
+            x1, y1 = crop_origin
+            x2, y2 = x1 + crop_size[0], y1 + crop_size[1]
+            adj_tag = " (crop_adjusted)" if adjusted else ""
+            crop_info = f", cropped=[{x1},{y1},{x2},{y2}]{adj_tag}"
 
         cur_w, cur_h = img.size
         if max(cur_w, cur_h) > max_side:
@@ -1036,6 +1038,10 @@ def _encode_image(
                 crop_origin=crop_origin,
                 crop_size=crop_size,
             )
+
+        img, was_padded = ensure_safe_image_geometry(img)
+        if was_padded:
+            crop_info += f", padded_to={img.width}x{img.height}"
 
         final_w, final_h = img.size
         buf = io.BytesIO()
@@ -2911,6 +2917,8 @@ class ToolExecutor:
                 image_path=path,
                 needs_transcribe=True,
             )
+        except InvalidCropError as exc:
+            return ToolResult(text=f"InvalidCropError: {exc}", is_error=True)
         except Exception as exc:
             return ToolResult(text=f"Error loading image {path}: {exc}", is_error=True)
         finally:
@@ -2962,7 +2970,9 @@ class ToolExecutor:
             sheet = _build_contact_sheet(tiles, max_side=max_side)
             data_uri, mime, nbytes = _encode_pil_image(sheet)
             cols, rows = _grid_dims(len(tiles))
-            names = ", ".join(posixpath.basename(p) for p in norm_paths[:MAX_CONTACT_SHEET_ITEMS])
+            names = ", ".join(
+                f"{label}(orig={tile_img.width}x{tile_img.height})" for label, tile_img in tiles
+            )
             desc = (
                 f"view_image(grid {cols}x{rows}, {len(tiles)} images: {names}): "
                 f"sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"

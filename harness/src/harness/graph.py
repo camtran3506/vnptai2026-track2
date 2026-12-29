@@ -181,6 +181,19 @@ _PARAM_ERROR_HINTS = (
 
 _MAX_RECOVERY_ACTIONS = 10
 _MAX_RATE_LIMIT_RETRIES = 6
+MAX_IMAGE_ERROR_RECOVERIES_PER_TASK = 3
+_IMAGE_PROCESSING_ERROR_HINTS = (
+    "qwen3vlprocessor",
+    "pil.image",
+    "image_pad",
+    "vision_start",
+    "invalid image",
+    "cannot identify image",
+    "image size",
+)
+_IMAGE_REMOVED_PLACEHOLDER = (
+    "[image removed after gateway image-processing error; retry with valid crop or full image]"
+)
 _RATE_LIMIT_BACKOFF_RANGES: tuple[tuple[float, float], ...] = (
     (3.0, 6.0),
     (7.0, 13.0),
@@ -409,6 +422,51 @@ def _is_multimodal_tool_error(msg: str) -> bool:
     ):
         return True
     return False
+
+
+def _is_image_processing_error(status_code: int | None, msg: str) -> bool:
+    """Detect gateway HTTP 400/500 failures caused by malformed/degenerate image inputs."""
+    if status_code not in (400, 500):
+        return False
+    msg_l = (msg or "").lower()
+    return any(hint in msg_l for hint in _IMAGE_PROCESSING_ERROR_HINTS)
+
+
+def _strip_images_for_recovery(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Remove image_url parts from messages while preserving role/tool_call_id/tool_calls structure.
+
+    Strips the most recent message(s) containing image_url first, returning (updated_messages, removed_count).
+    """
+    updated = list(messages)
+    removed = 0
+    for idx in range(len(updated) - 1, -1, -1):
+        msg = updated[idx]
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        if not any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+            continue
+        new_parts: list[dict[str, Any]] = []
+        msg_removed = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image_url":
+                new_parts.append({"type": "text", "text": _IMAGE_REMOVED_PLACEHOLDER})
+                msg_removed += 1
+            else:
+                new_parts.append(part)
+        if msg_removed > 0:
+            new_msg = dict(msg)
+            if msg.get("role") == "tool" and all(
+                isinstance(p, dict) and p.get("type") == "text" for p in new_parts
+            ):
+                new_msg["content"] = "\n".join(str(p.get("text", "")) for p in new_parts)
+            else:
+                new_msg["content"] = new_parts
+            updated[idx] = new_msg
+            removed += msg_removed
+            # Remove newest offending image message first; next recovery handles older ones if needed.
+            break
+    return updated, removed
 
 
 def _is_param_error(status_code: int | None, error_code: str | None, msg: str) -> bool:
@@ -987,6 +1045,7 @@ def build_agent_graph(
     last_turn_was_local_non_gui = False
     next_turn_role_hint: StepRole | None = None
     last_llm_model_id: str = full_model_id
+    image_error_recoveries = 0
     worker_action_log: list[str] = []
     last_inline_calc_script: str = ""
 
@@ -1665,6 +1724,7 @@ def build_agent_graph(
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
         nonlocal gui_pinned_pro, next_turn_role_hint, last_llm_model_id
+        nonlocal image_error_recoveries
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -2155,6 +2215,32 @@ def build_agent_graph(
                         "done": True,
                         "stop_reason": "bad_request",
                     }
+
+                # 2b. Gateway image-processing failure (e.g. Qwen3VLProcessor HTTP 500 on sliver image).
+                # Strip the offending image while preserving role/tool_call structure and retry through rate_limiter.
+                if (
+                    not is_rate_limit
+                    and _is_image_processing_error(status_code, error_message)
+                    and image_error_recoveries < MAX_IMAGE_ERROR_RECOVERIES_PER_TASK
+                ):
+                    cleaned_msgs, removed_cnt = _strip_images_for_recovery(messages)
+                    if removed_cnt > 0:
+                        image_error_recoveries += 1
+                        messages = cleaned_msgs
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=active_model_id,
+                            error_type=f"{error_type}:image_error_recovered",
+                            message=(
+                                f"Removed {removed_cnt} image(s) "
+                                f"(recovery {image_error_recoveries}/{MAX_IMAGE_ERROR_RECOVERIES_PER_TASK}): "
+                                f"{error_message}"
+                            ),
+                            status_code=status_code,
+                            error_code=error_code,
+                            response_id=err_resp_id,
+                        )
+                        continue
 
                 # 3. Multimodal tool content rejected (400 or 500 — NEVER on HTTP 429).
                 if not is_rate_limit and not multimodal_fallback_once and _is_multimodal_tool_error(error_message):
