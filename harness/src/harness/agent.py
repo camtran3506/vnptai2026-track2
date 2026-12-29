@@ -34,6 +34,7 @@ from .ratelimit import (
     SAFE_MIN_INTERVAL_SEC,
     SAFE_WINDOW_SEC,
     get_rate_limiter,
+    resolve_rate_limit_config,
 )
 from .tools import ToolExecutor, get_tool_schemas, verify_expected_outputs
 from .trajectory import DEFAULT_SOFT_PROMPT_TOKEN_LIMIT, TrajectoryLogger
@@ -83,8 +84,8 @@ class BaselineAgent(BaseAgent):
         max_tokens: int | str | None = None,
         time_budget_sec: int | str = 520,
         request_timeout_sec: int | str = 90,
-        max_rpm: int | str = DEFAULT_MAX_RPM,
-        max_tpm: int | str = DEFAULT_MAX_TPM,
+        max_rpm: int | str | None = None,
+        max_tpm: int | str | None = None,
         soft_prompt_token_limit: int | str = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
         allow_fallback: bool | str = False,
         **kwargs: Any,
@@ -98,8 +99,17 @@ class BaselineAgent(BaseAgent):
         self._max_tokens = _as_optional_int(max_tokens)
         self._time_budget_sec = max(30, _as_int(time_budget_sec, 520))
         self._request_timeout_sec = max(10, _as_int(request_timeout_sec, 90))
-        self._max_rpm = max(0, _as_int(max_rpm, DEFAULT_MAX_RPM))
-        self._max_tpm = max(0, _as_int(max_tpm, DEFAULT_MAX_TPM))
+        explicit_rpm = _as_optional_int(max_rpm)
+        explicit_tpm = _as_optional_int(max_tpm)
+        resolved_rpm, resolved_tpm, shared_bucket = resolve_rate_limit_config(
+            explicit_max_rpm=explicit_rpm,
+            explicit_max_tpm=explicit_tpm,
+            default_max_rpm=DEFAULT_MAX_RPM,
+            default_max_tpm=DEFAULT_MAX_TPM,
+        )
+        self._max_rpm = resolved_rpm
+        self._max_tpm = resolved_tpm
+        self._shared_bucket = shared_bucket
         self._soft_prompt_token_limit = max(
             4_000,
             _as_int(soft_prompt_token_limit, DEFAULT_SOFT_PROMPT_TOKEN_LIMIT),
@@ -161,6 +171,7 @@ class BaselineAgent(BaseAgent):
                 api_key=api_key,
                 max_rpm=self._max_rpm,
                 max_tpm=self._max_tpm,
+                shared_bucket=self._shared_bucket,
             )
             if (self._max_rpm > 0 or self._max_tpm > 0)
             else None
@@ -188,6 +199,7 @@ class BaselineAgent(BaseAgent):
                 "time_budget_sec": self._time_budget_sec,
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
+                "rate_limit_mode": "shared" if self._shared_bucket else "tiered",
                 "soft_prompt_token_limit": self._soft_prompt_token_limit,
                 "allow_fallback": self._allow_fallback,
             },
@@ -273,8 +285,8 @@ class VnptAgent(BaselineAgent):
         max_tokens: int | str | None = 8192,
         time_budget_sec: int | str = 560,
         request_timeout_sec: int | str = 100,
-        max_rpm: int | str = SAFE_MAX_RPM,
-        max_tpm: int | str = SAFE_MAX_TPM,
+        max_rpm: int | str | None = None,
+        max_tpm: int | str | None = None,
         soft_prompt_token_limit: int | str = DEFAULT_SOFT_PROMPT_TOKEN_LIMIT,
         allow_fallback: bool | str = True,
         escalate_after_steps: int | str | None = None,
@@ -295,6 +307,12 @@ class VnptAgent(BaselineAgent):
         else:
             parsed_esc_sec = float(escalate_after_sec)
             self._escalate_after_sec = parsed_esc_sec if parsed_esc_sec > 0 else None
+        resolved_rpm, resolved_tpm, _shared = resolve_rate_limit_config(
+            explicit_max_rpm=_as_optional_int(max_rpm),
+            explicit_max_tpm=_as_optional_int(max_tpm),
+            default_max_rpm=SAFE_MAX_RPM,
+            default_max_tpm=SAFE_MAX_TPM,
+        )
         super().__init__(
             logs_dir=logs_dir,
             model_name=model_name,
@@ -305,8 +323,8 @@ class VnptAgent(BaselineAgent):
             max_tokens=max_tokens,
             time_budget_sec=time_budget_sec,
             request_timeout_sec=request_timeout_sec,
-            max_rpm=max_rpm,
-            max_tpm=max_tpm,
+            max_rpm=resolved_rpm,
+            max_tpm=resolved_tpm,
             soft_prompt_token_limit=soft_prompt_token_limit,
             allow_fallback=allow_fallback,
             **kwargs,
@@ -390,6 +408,7 @@ class VnptAgent(BaselineAgent):
                 window_sec=SAFE_WINDOW_SEC,
                 min_interval_sec=SAFE_MIN_INTERVAL_SEC,
                 tier_tpm_limits=self._tier_tpm_limits,
+                shared_bucket=self._shared_bucket,
             )
             if (self._max_rpm > 0 or self._max_tpm > 0)
             else None
@@ -425,10 +444,15 @@ class VnptAgent(BaselineAgent):
                 "time_budget_sec": self._time_budget_sec,
                 "max_rpm": self._max_rpm,
                 "max_tpm": self._max_tpm,
+                "rate_limit_mode": "shared" if self._shared_bucket else "tiered",
                 "tier_tpm_limits": (
-                    dict(rate_limiter.tier_tpm_limits)
-                    if rate_limiter is not None
-                    else dict(DEFAULT_TIER_TPM_LIMITS)
+                    None
+                    if self._shared_bucket
+                    else (
+                        dict(rate_limiter.tier_tpm_limits)
+                        if rate_limiter is not None
+                        else dict(DEFAULT_TIER_TPM_LIMITS)
+                    )
                 ),
                 "window_sec": SAFE_WINDOW_SEC,
                 "min_interval_sec": SAFE_MIN_INTERVAL_SEC,

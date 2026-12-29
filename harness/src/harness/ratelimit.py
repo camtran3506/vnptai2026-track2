@@ -14,6 +14,59 @@ DEFAULT_MAX_RPM = 20
 DEFAULT_MAX_TPM = 200_000
 DEFAULT_WINDOW_SEC = 60.0
 
+# Round 2 shared-bucket defaults (30 RPM / 300K TPM per task, kept under ceiling for safety).
+SHARED_DEFAULT_MAX_RPM = 27
+SHARED_DEFAULT_MAX_TPM = 275_000
+
+
+def is_shared_rate_limit_mode() -> bool:
+    """Return True only when VNPT_RATE_LIMIT_MODE=shared is explicitly enabled."""
+    return os.environ.get("VNPT_RATE_LIMIT_MODE", "").strip().lower() == "shared"
+
+
+def _parse_positive_env_int(name: str) -> int | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def resolve_rate_limit_config(
+    *,
+    explicit_max_rpm: int | None = None,
+    explicit_max_tpm: int | None = None,
+    default_max_rpm: int = DEFAULT_MAX_RPM,
+    default_max_tpm: int = DEFAULT_MAX_TPM,
+) -> tuple[int, int, bool]:
+    """Resolve (max_rpm, max_tpm, shared_bucket) with precedence: --ak > env > default.
+
+    When VNPT_RATE_LIMIT_MODE is NOT 'shared', VNPT_MAX_RPM and VNPT_MAX_TPM are ignored
+    so Round 1 defaults remain completely unchanged.
+    """
+    shared = is_shared_rate_limit_mode()
+    if shared:
+        env_rpm = _parse_positive_env_int("VNPT_MAX_RPM")
+        env_tpm = _parse_positive_env_int("VNPT_MAX_TPM")
+        max_rpm = (
+            max(0, int(explicit_max_rpm))
+            if explicit_max_rpm is not None
+            else (env_rpm if env_rpm is not None else SHARED_DEFAULT_MAX_RPM)
+        )
+        max_tpm = (
+            max(0, int(explicit_max_tpm))
+            if explicit_max_tpm is not None
+            else (env_tpm if env_tpm is not None else SHARED_DEFAULT_MAX_TPM)
+        )
+        return max_rpm, max_tpm, True
+
+    max_rpm = max(0, int(explicit_max_rpm)) if explicit_max_rpm is not None else max(0, int(default_max_rpm))
+    max_tpm = max(0, int(explicit_max_tpm)) if explicit_max_tpm is not None else max(0, int(default_max_tpm))
+    return max_rpm, max_tpm, False
+
 # Safe global & per-tier ceilings matching BTC's 20 RPM + 200K TPM split 6:5:4
 # with empirical headroom so single GUI tasks on v-pro never starve at 4 steps/min.
 SAFE_MAX_RPM = 18
@@ -139,12 +192,14 @@ class RateLimiter:
         *,
         tier_tpm_limits: dict[str, int] | None = None,
         tier_rpm_limits: dict[str, int] | None = None,
+        shared_bucket: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.max_rpm = max(0, int(max_rpm))
         self.max_tpm = max(0, int(max_tpm))
         self.window_sec = max(0.05, float(window_sec))
         self.min_interval_sec = max(0.0, float(min_interval_sec))
+        self.shared_bucket = bool(shared_bucket)
         self.tier_tpm_limits: dict[ModelTier, int] = _resolve_tier_tpm_limits(tier_tpm_limits)
         self.tier_rpm_limits: dict[ModelTier, int] = _resolve_tier_rpm_limits(tier_rpm_limits)
 
@@ -152,14 +207,15 @@ class RateLimiter:
         self._locks: dict[int, asyncio.Lock] = {}
         self._next_slot_id = 1
         self._next_waiter_id = 1
-        self._tier_waiters: dict[tuple[int, ModelTier], deque[int]] = {}
+        self._tier_waiters: dict[tuple[int, str], deque[int]] = {}
         # slot_id -> [request_start_timestamp, reserved_or_actual_tokens, tier_or_empty, reconciled_bool]
         self._records: dict[int, list[object]] = {}
 
-        # Global legacy pacing/cooldown state (used ONLY by legacy untyped calls)
+        # Global pacing/cooldown state (used by shared_bucket mode and legacy untyped calls)
         self._adaptive_interval: float = self.min_interval_sec
         self._next_allowed_at: float = 0.0
         self._cooldown_until: float = 0.0
+        self._global_consecutive_429: int = 0
 
         # Per-tier isolated cooldown & AIMD pacing state
         self._tier_cooldown_until: dict[ModelTier, float] = {}
@@ -210,7 +266,7 @@ class RateLimiter:
         wait = 0.0
         if self._cooldown_until > now:
             wait = max(wait, self._cooldown_until - now)
-        if tier is None:
+        if tier is None or self.shared_bucket:
             if self._next_allowed_at > now:
                 wait = max(wait, self._next_allowed_at - now)
         else:
@@ -245,8 +301,8 @@ class RateLimiter:
                         break
                 wait = max(wait, release_at - now)
 
-        # 3. Per-tier RPM and TPM limits (allow a single oversized TPM request when tier window is empty)
-        if tier is not None:
+        # 3. Per-tier RPM and TPM limits (skipped when shared_bucket=True for Round 2).
+        if tier is not None and not self.shared_bucket:
             tier_ordered = [r for r in ordered if r[2] == tier]
             tier_rpm = self._tier_rpm_limit_for(tier)
             if tier_rpm > 0 and len(tier_ordered) >= tier_rpm:
@@ -282,25 +338,29 @@ class RateLimiter:
         self._prune(now)
         tier = model_tier(model_id)
 
-        if self._cooldown_until > now or self._tier_cooldown_until.get(tier, 0.0) > now:
+        if self._cooldown_until > now or (
+            not self.shared_bucket and self._tier_cooldown_until.get(tier, 0.0) > now
+        ):
             return 0
         if self.max_rpm > 0 and len(self._records) >= self.max_rpm:
             return 0
-        tier_rpm = self._tier_rpm_limit_for(tier)
-        if tier_rpm > 0:
-            tier_count = sum(1 for r in self._records.values() if r[2] == tier)
-            if tier_count >= tier_rpm:
-                return 0
+        if not self.shared_bucket:
+            tier_rpm = self._tier_rpm_limit_for(tier)
+            if tier_rpm > 0:
+                tier_count = sum(1 for r in self._records.values() if r[2] == tier)
+                if tier_count >= tier_rpm:
+                    return 0
 
         caps: list[int] = []
         if self.max_tpm > 0:
             global_used = sum(int(r[1]) for r in self._records.values())
             caps.append(max(0, self.max_tpm - global_used))
 
-        tier_limit = self._tier_limit_for(tier)
-        if tier_limit > 0:
-            tier_used = sum(int(r[1]) for r in self._records.values() if r[2] == tier)
-            caps.append(max(0, tier_limit - tier_used))
+        if not self.shared_bucket:
+            tier_limit = self._tier_limit_for(tier)
+            if tier_limit > 0:
+                tier_used = sum(int(r[1]) for r in self._records.values() if r[2] == tier)
+                caps.append(max(0, tier_limit - tier_used))
 
         return min(caps) if caps else 0
 
@@ -425,7 +485,7 @@ class RateLimiter:
             loop_id = id(asyncio.get_running_loop())
         except RuntimeError:
             loop_id = 0
-        q_key = (loop_id, tier)
+        q_key: tuple[int, str] = (loop_id, "shared" if self.shared_bucket else tier)
         waiter_id: int | None = None
         try:
             while True:
@@ -455,11 +515,17 @@ class RateLimiter:
                         slot_id = self._next_slot_id
                         self._next_slot_id += 1
                         self._records[slot_id] = [now, tokens, tier, False]
-                        interval = self._tier_adaptive_interval.get(tier, self._base_interval_for(tier))
-                        self._tier_next_allowed_at[tier] = max(
-                            self._tier_next_allowed_at.get(tier, 0.0),
-                            now + interval,
-                        )
+                        if self.shared_bucket:
+                            self._next_allowed_at = max(
+                                self._next_allowed_at,
+                                now + self._adaptive_interval,
+                            )
+                        else:
+                            interval = self._tier_adaptive_interval.get(tier, self._base_interval_for(tier))
+                            self._tier_next_allowed_at[tier] = max(
+                                self._tier_next_allowed_at.get(tier, 0.0),
+                                now + interval,
+                            )
                         return slept
 
                     if wait <= 0.0 and q:
@@ -481,6 +547,8 @@ class RateLimiter:
                                 except ValueError:
                                     pass
                                 waiter_id = None
+                                if not q:
+                                    self._tier_waiters.pop(q_key, None)
                             slot_id = self._next_slot_id
                             self._next_slot_id += 1
                             self._records[slot_id] = [now, tokens, tier, False]
@@ -680,6 +748,18 @@ class RateLimiter:
                     self._records[sid][1] = 0
                     self._records[sid][3] = True
 
+                if self.shared_bucket:
+                    consec = self._global_consecutive_429 + 1
+                    self._global_consecutive_429 = consec
+                    if retry_after is not None:
+                        cooldown = max(0.0, min(float(retry_after), 30.0))
+                    else:
+                        cooldown = min(16.0, round(2.0 * (1.6 ** (consec - 1)), 2))
+                    if cooldown > 0.0:
+                        self._cooldown_until = max(self._cooldown_until, now + cooldown)
+                    self._adaptive_interval = min(6.0, max(self._adaptive_interval * 1.35, 1.0))
+                    return cooldown
+
                 consec = self._tier_consecutive_429.get(tier, 0) + 1
                 self._tier_consecutive_429[tier] = consec
 
@@ -716,13 +796,14 @@ class RateLimiter:
         """Reset 429 streak and smoothly decay adaptive spacing after a successful call."""
         lock = self._get_lock()
         async with lock:
-            if model_id is not None:
+            if model_id is not None and not self.shared_bucket:
                 tier = model_tier(model_id)
                 self._tier_consecutive_429[tier] = 0
                 base_int = self._base_interval_for(tier)
                 cur = self._tier_adaptive_interval.get(tier, base_int)
                 self._tier_adaptive_interval[tier] = max(base_int, cur * 0.85)
             else:
+                self._global_consecutive_429 = 0
                 self._adaptive_interval = max(self.min_interval_sec, self._adaptive_interval * 0.90)
 
     async def record_rate_limit(self, cooldown_sec: float) -> None:
@@ -730,7 +811,7 @@ class RateLimiter:
         await self.on_rate_limit(cooldown_sec)
 
 
-_LIMITERS: dict[tuple[str, str, int, int, float, float, tuple[tuple[str, int], ...]], RateLimiter] = {}
+_LIMITERS: dict[tuple[str, str, int, int, float, float, bool, tuple[tuple[str, int], ...]], RateLimiter] = {}
 
 
 def get_rate_limiter(
@@ -742,6 +823,7 @@ def get_rate_limiter(
     window_sec: float = DEFAULT_WINDOW_SEC,
     min_interval_sec: float = 0.0,
     tier_tpm_limits: dict[str, int] | None = None,
+    shared_bucket: bool = False,
 ) -> RateLimiter:
     """Get or create a process-wide RateLimiter keyed by (base_url, sha256(api_key)[:16]).
 
@@ -752,7 +834,8 @@ def get_rate_limiter(
     norm_window = max(0.05, float(window_sec))
     norm_min_interval = max(0.0, float(min_interval_sec))
     resolved_tiers = _resolve_tier_tpm_limits(tier_tpm_limits)
-    tier_key = tuple(sorted(resolved_tiers.items()))
+    is_shared = bool(shared_bucket)
+    tier_key = () if is_shared else tuple(sorted(resolved_tiers.items()))
     cache_key = (
         norm_url,
         key_hash,
@@ -760,6 +843,7 @@ def get_rate_limiter(
         max(0, int(max_tpm)),
         norm_window,
         norm_min_interval,
+        is_shared,
         tier_key,
     )
     limiter = _LIMITERS.get(cache_key)
@@ -770,6 +854,7 @@ def get_rate_limiter(
             window_sec=norm_window,
             min_interval_sec=norm_min_interval,
             tier_tpm_limits=dict(resolved_tiers),
+            shared_bucket=is_shared,
         )
         _LIMITERS[cache_key] = limiter
     return limiter
