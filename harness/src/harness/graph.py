@@ -68,10 +68,10 @@ Tools:
 
 Rules:
 1. Only final container state (/app/output/*, DB/web/GUI state) is graded—never chat text.
-2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout.
+2. Be fast and token-efficient: batch inspections, use parallel tool calls, keep prose minimal. Trust the `[Environment]` summary—do NOT waste steps probing tools already listed. Persist extracted facts/numbers to `/tmp/facts.md` so compaction never loses them. When `ocr_files`/`inspect_pdf` writes `/tmp/ocr_batch_*.json`, parse it with Python in `run_shell` instead of printing the whole file to stdout. If multiple `/tmp/ocr_batch_*.json` exist, load ALL of them via glob before filtering, deleting, or computing outputs.
 3. Full inventory: inspect ALL relevant files before computing—rotated logs (`.log.1`), hidden dotfiles, ALL sheets of `.xlsx`, ALL PNGs/PDFs (every file in any numbered series like `*_01..26.pdf`), ALL emails AND their downloadable attachments (e.g. `http://mail.local:8080/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`)/addenda/exclusion lists. For bulk scanned PDFs or image folders (invoices, contracts, forms), call `ocr_files(paths=[...])` FIRST (up to 60 files per call, 0 vision tokens) or `inspect_pdf(paths=[...])` (up to 16 PDFs, with `page_filter="1,last"` for 16-tile contact-sheet triage) instead of viewing images page-by-page. Never `cat` binary files or dump huge HTML to stdout.
-4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits, handwritten IDs/dates/prefixes, and key amounts. ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images. When a field is visually blurred/redacted/obstructed and the task specifies an unreadable placeholder, record that placeholder verbatim—NEVER guess or back-calculate it from totals or other fields.
-5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `kit_helpers.read_xlsx` / `write_xlsx_cells` FIRST (do NOT `import openpyxl` unless `py:openpyxl` appears in `[Environment]`; fallback to `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` for DD/MM/YYYY + ISO timestamps.
+4. Vision/handwriting discipline: rely on `ocr_files` / auto-OCR `inspect_pdf` (Hybrid `VietOCR INT8` printed + `HTR-ConvText` handwritten CTC) for printed scans and `☑`/`☒` checkboxes, and call `view_image` (`max_side=1600`, `auto_bands=true`, or tight `crop=[x1,y1,x2,y2]`) on dense receipts or forms flagged `HANDWRITTEN` and to visually verify narrow `SL` quantity digits, handwritten IDs/dates/prefixes, and key amounts. Treat `view_image(paths=[...])` montages as triage ONLY—NEVER transcribe final digits, names, or amounts from a downscaled montage of handwritten receipts/forms; inspect each handwritten file individually (`auto_bands=true` or tight `crop`). ALWAYS cross-check numeric figures against Vietnamese written-out words ("Bằng chữ") and arithmetic totals (`qty × unit_price == line_total` — if OCR reads `qty=0` or a mismatched digit while `line_total > 0`, visually verify via `view_image` before sending any rejection/mutation; do NOT alter an amount that already matches "Bằng chữ" + subtotal!). Double-check Vietnamese diacritics before writing/typing. Do NOT repeatedly re-crop already-legible images. When a field is visually blurred/redacted/obstructed and the task specifies an unreadable placeholder, record that placeholder verbatim—NEVER guess or back-calculate it from totals or other fields.
+5. Spreadsheet & encoding discipline: use Python for ALL filtering/math (never mental math). For `.xlsx`, use `kit_helpers.read_xlsx` / `write_xlsx_cells` FIRST (do NOT `import openpyxl` unless `py:openpyxl` appears in `[Environment]`; fallback to `zipfile`+`xml.etree.ElementTree` reading exact column letters like `r="C5"` dynamically up to `ws.max_column` from each sheet's own header row—never hardcoded column offsets). Assert aggregate invariants (row counts, column totals) in code. Preserve existing sheets, styles, and untouched cells. Use `kit_helpers.detect_vietnamese_encoding`/`decode_vietnamese_bytes` for legacy CP1258/TCVN3/VNI files and `kit_helpers.parse_date` and Python `datetime.date.weekday()` for ALL working-day / weekend / deadline cutoff counts (never count days mentally).
 6. HTML/web apps (`/app/.session`): inspect HTML `<form>`/`<table>`/pagination early with `/tmp/work/kit_helpers.py` (`kh.parse_html(html, base_url=...)`, `kh.extract_pagination_links(html, base_url=...)`, `kh.build_form_mutation`, `kh.http_get(url) -> dict['status','body',...]`, `kh.http_post(url, data) -> dict['status','body',...]` — both return a `dict`, NOT a tuple, and auto-attach `/app/.session` or accept `cookie=kh.read_session()`)—never dump raw HTML with bare `curl`. Never combine `curl -L` with `-X POST` (it turns 302/303 redirects into re-POSTs causing false 404s; use `kh.http_post(..., cookie=kh.read_session())`/Python `urllib`/`requests` or `curl -i` without `-L` for POST).
 7. Pre-mutation & side-effect hygiene:
    - Read ALL referenced PDFs, email attachments (`/files/*.pdf`, `lich_ban_dot_xuat_*.pdf`), and policy addenda FIRST before any write—post-hoc checks cannot undo committed POSTs/GUI clicks (zero-side-effect gate).
@@ -95,10 +95,10 @@ GUI Rules:
   - Native `<select>` / Tkinter `ttk.Combobox`: ALWAYS use `click` on the dropdown box + `key("Down")` / `key("Up")` + `key("Return")` (never blindly click floating menu coordinates without verifying).
   - Webmail `Soạn thư` Compose form: click `Soạn thư`, fill Recipient (`Người nhận`), Subject (`Tiêu đề`), and Body (`Nội dung`) by clicking inside each white field, verify with `grid=false` crop BEFORE clicking Send (`Gửi`), and NEVER send duplicate emails.
 - Chromium URL navigation: on `gui_desktop`, use `{"type": "navigate", "url": "http://..."}` (or alias `goto`) to jump directly to known URLs instead of wasting clicks. NEVER spam `ctrl+w` (closing tabs breaks the browser); use `{"type": "key", "key": "Alt+Left"}` to go back!
-- **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, NEVER click Chromium's PDF viewer rotate/zoom toolbar buttons — read it in <=3 steps using `pagedown` + `gui_screenshot(crop=...)`, then immediately return (`Alt+Left` or `navigate`) to the app to execute the UI actions.
+- **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, check the PDF viewer page counter (`1 / 1` means ONLY 1 page — do NOT scroll/pagedown looking for page 2), and NEVER click Chromium's dark PDF viewer toolbar (`y ~ 80–135`, rotate/zoom/print icons). To scroll a multi-page PDF, click once inside the white document body (`x~640, y~400`) to focus it before `pagedown`/scroll; read it in <=3 steps using `pagedown` + `gui_screenshot(crop=..., grid=false)`. If a PDF/attachment opened in a new browser tab, `Alt+Left` has no effect — click the original app tab in the top tab bar (`y ~ 18–24`) or use `navigate(url=...)` to return immediately.
 - Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
-- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits), confirm active status filters (e.g., pending-only), and confirm the exact selected dropdown/reason value before clicking irreversible Approve/Reject/Save actions—NEVER blindly approve/reject unverified items even when time is running low (start live UI actions well before `remaining ~240s`).
+- Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. After clicking Save/Submit/Approve/Reject (`Lưu`, `Lưu đáp án`, `Xác nhận`, `Gửi`), if `screen_changed=False` and no explicit saved/submitted confirmation appears, you MUST re-target (crop the button with `grid=true` or use `Tab`+`Space`/`Enter`) until confirmed — filled input fields alone do NOT prove saving. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits), confirm active status filters (e.g., pending-only), and confirm the exact selected dropdown/reason value before clicking irreversible Approve/Reject/Save actions—NEVER blindly approve/reject unverified items even when time is running low (start live UI actions well before `remaining ~240s`).
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
 - For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER navigate Chromium to `http://gui.local:8000` or `http://localhost:8000`, NEVER click window close/minimize at top-right (`y<35, x>1180`), and NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
@@ -109,15 +109,15 @@ _CRITIC_SYSTEM_PROMPT = """You are an independent, strict, adversarial pre-finis
 Your job is to catch real defects — NEVER invent hypothetical issues not grounded in the instruction, policy extracts, or evidence below.
 
 Audit these 4 mandatory checklists:
-1. Policy & Calculation Completeness: check EVERY numbered policy/instruction clause — date parsing & boundary intervals (inclusive vs exclusive), priority/exclusion rules, rounding/units, dynamic Excel column coverage (verify aggregate invariants/totals in `/tmp/solve.py`, not just single-row spot checks).
+1. Policy & Calculation Completeness: check EVERY numbered policy/instruction clause — date parsing & boundary intervals (inclusive vs exclusive), priority/exclusion rules, rounding/units, arithmetic sanity checks (`qty × unit_price == line_total`, subtotal sums), calendar/weekday deadline checks, and dynamic Excel column coverage (verify aggregate invariants/totals in `/tmp/solve.py`, not just single-row spot checks).
 2. Output Schema & Value Semantics: check exact output filenames, JSON/CSV/XLSX schema keys & types, `<mã>` entity codes vs raw filenames, `.pdf` extensions, relative vs absolute paths, Vietnamese diacritics, and non-null reason codes on refused/rejected rows.
-3. Live Post-State vs Output Reconciliation: reconcile DB/ERP/email/GUI mutations against `/app/output/*` (e.g. `answer.json`) and `/tmp/pre_state.json`. On GUI tasks, check the attached screenshot AND `gui_state_changing_count` — if the task requires GUI edits/submissions and `gui_state_changing_count == 0` or the screenshot shows an unsubmitted/empty form, FAIL immediately!
+3. Live Post-State vs Output Reconciliation: reconcile DB/ERP/email/GUI mutations against `/app/output/*` (e.g. `answer.json`) and `/tmp/pre_state.json`. On GUI tasks, check the attached screenshot AND `gui_state_changing_count` — if the task requires GUI edits/submissions and `gui_state_changing_count == 0` or the screenshot shows an unsubmitted/empty form, FAIL immediately! If `last_gui_state_changing_screen_changed=False` and the screenshot shows no explicit saved/submitted confirmation (merely filled input boxes does NOT prove saving), FAIL immediately!
 4. Source Coverage Completeness: check `uninspected_series` and multi-page scanned PDFs/attachments — if a required numbered file series or referenced attachment was partially skipped, FAIL and list the missing files.
 
 Response format (STRICT):
 - Line 1 MUST be exactly `VERDICT: PASS` or `VERDICT: FAIL`.
 - If `VERDICT: PASS`, add at most 1 concise confirmation line.
-- If `VERDICT: FAIL`, list concrete numbered defects (`1. ...`, `2. ...`) naming the exact file/field/clause and exact surgical fix required. Do NOT suggest re-sending already-sent emails or re-submitting already-persisted writes."""
+- If `VERDICT: FAIL`, list concrete numbered defects (`1. ...`, `2. ...`) naming the exact file/field/clause and exact surgical fix required. Do NOT suggest re-sending already-sent emails or re-submitting already-persisted writes. NEVER FAIL solely to demand undoing or re-creating an already-committed, irreversible ERP/DB/email mutation that has no edit/cancel endpoint; if FAILing for other fixable defects, explicitly mark already-committed items `DO NOT RE-CREATE / DO NOT DOUBLE-POST`."""
 
 
 def build_system_prompt(
@@ -208,6 +208,7 @@ _MAX_FINISH_REJECTIONS = 2
 _MAX_CRITIC_CYCLES = 2
 _MAX_AUDIT_VISION_CROPS = 4
 _CRITIC_MIN_REMAINING_SEC = 50.0
+_CRITIC_SECOND_CYCLE_MIN_REMAINING_SEC = 95.0
 _UNVERIFIED_MUTATION_MIN_REMAINING_SEC = 25.0
 _BULK_INGEST_TOOL_CHARS_THRESHOLD = 6_000
 _STICKY_FAILOVER_MIN_STEPS = 3
@@ -786,6 +787,7 @@ def _format_critic_user_message(
     gui_act_count: int,
     gui_state_changing_count: int,
     latest_gui_screenshot: str | None,
+    last_gui_state_changing_screen_changed: bool | None = None,
 ) -> Any:
     sections: list[str] = []
     if instruction.strip():
@@ -801,9 +803,20 @@ def _format_critic_user_message(
             f"gui_act_calls={gui_act_count}",
             f"gui_state_changing_count={gui_state_changing_count}",
         ]
+        if last_gui_state_changing_screen_changed is not None:
+            gui_lines.append(
+                f"last_gui_state_changing_screen_changed={last_gui_state_changing_screen_changed}"
+            )
         if gui_state_changing_count == 0:
             gui_lines.append(
                 "WARNING: 0 state-changing GUI actions succeeded! Verify whether the task required GUI mutations."
+            )
+        if last_gui_state_changing_screen_changed is False:
+            gui_lines.append(
+                "WARNING: The last state-changing GUI action reported screen_changed=False! "
+                "Filled input fields alone do NOT prove the form was saved/submitted — unless the "
+                "screenshot clearly shows an explicit saved/submitted confirmation or updated status, "
+                "VERDICT MUST BE FAIL."
             )
         sections.append("## GUI State Summary\n" + "\n".join(gui_lines))
 
@@ -1031,6 +1044,7 @@ def build_agent_graph(
     gui_state_changing_count = 0
     latest_gui_screenshot: str | None = None
     last_tool_was_pure_screenshot = False
+    last_gui_state_changing_screen_changed: bool | None = None
 
     # Sticky 429 failover state (prevents 1-step v-swift <-> v-pro ping-pong)
     sticky_failover_model: tuple[str, str] | None = None
@@ -1518,6 +1532,7 @@ def build_agent_graph(
             gui_act_count=gui_act_total_count,
             gui_state_changing_count=gui_state_changing_count,
             latest_gui_screenshot=gui_shot_for_critic,
+            last_gui_state_changing_screen_changed=last_gui_state_changing_screen_changed,
         )
         critic_messages: list[dict[str, Any]] = [
             {"role": "system", "content": _CRITIC_SYSTEM_PROMPT},
@@ -1566,7 +1581,7 @@ def build_agent_graph(
                     return True, "", None
 
             try:
-                call_timeout = min(float(request_timeout_sec), max(15.0, rem_c - 10.0))
+                call_timeout = min(float(request_timeout_sec), 70.0, max(15.0, rem_c - 10.0))
                 critic_response = await client.chat.completions.create(
                     model=critic_model_id,
                     messages=critic_messages,  # type: ignore[arg-type]
@@ -1731,7 +1746,7 @@ def build_agent_graph(
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
         nonlocal gui_pinned_pro, next_turn_role_hint, last_llm_model_id
-        nonlocal image_error_recoveries
+        nonlocal image_error_recoveries, last_turn_was_readonly_ingest, last_turn_tool_chars
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
             trajectory.set_stop_reason("time_budget")
@@ -2095,10 +2110,14 @@ def build_agent_graph(
                     }
 
             reasoning_enabled_now = active_reasoning not in {"", "off", "false", "0", "none"}
-            if model_tier(active_model_id) in {"swift", "flash"} and not reasoning_enabled_now:
-                base_call_timeout = min(float(request_timeout_sec), 80.0)
+            is_fast_tier = model_tier(active_model_id) in {"swift", "flash"} and not reasoning_enabled_now
+            if remaining <= 180.0:
+                tier_cap = 45.0 if is_fast_tier else 60.0
+            elif remaining <= 240.0:
+                tier_cap = 60.0 if is_fast_tier else 75.0
             else:
-                base_call_timeout = float(request_timeout_sec)
+                tier_cap = 80.0 if is_fast_tier else float(request_timeout_sec)
+            base_call_timeout = min(float(request_timeout_sec), tier_cap)
             call_timeout = min(base_call_timeout, max(10.0, remaining - 5.0))
             if model_tier(active_model_id) == "flash" and active_tool_schemas and not tool_choice_relaxed:
                 active_tool_choice = "required"
@@ -2557,7 +2576,7 @@ def build_agent_graph(
                     min_retry_rem = 12.0 if is_timeout else 20.0
                     forbid_swift_now = (not role_allow_failover_to_swift) and (model_tier(active_model_id) == "pro")
 
-                    # If v-pro times out (on 2nd timeout, already reasoning=off, or <=65s left),
+                    # If v-pro times out (on 2nd timeout, already reasoning=off, or <=150s left),
                     # fall back to fast v-swift (off) when permitted by role policy.
                     if (
                         is_timeout
@@ -2567,7 +2586,7 @@ def build_agent_graph(
                     ):
                         swift_alt = _next_fallback_model(tried_models, forbid_swift=forbid_swift_now)
                         if swift_alt is not None and (
-                            transient_attempts >= 1 or lowered_r is None or remaining <= 65.0
+                            transient_attempts >= 1 or lowered_r is None or remaining <= 150.0
                         ):
                             next_fid, next_short = swift_alt
                             trajectory.record_error(
@@ -2745,6 +2764,7 @@ def build_agent_graph(
             tool_calls=tool_calls,
         )
 
+        truncated_tool_args_dropped = False
         if finish_reason == "length" and tool_calls and _has_invalid_tool_call_json(tool_calls):
             trajectory.record_error(
                 step=state["step"],
@@ -2754,6 +2774,7 @@ def build_agent_graph(
                 response_id=getattr(response, "id", None),
             )
             tool_calls = []
+            truncated_tool_args_dropped = True
 
         updates: dict[str, Any] = {
             "messages": messages,
@@ -2783,6 +2804,51 @@ def build_agent_graph(
         # No tool_calls returned: handle finish_reason == "length" (PDF §3.3 p. 7).
         if finish_reason == "length":
             if state["length_retries"] < _MAX_LENGTH_RETRIES and (max_steps is None or state["step"] < max_steps - 1):
+                if model_tier(active_model_id) == "flash":
+                    swift_target = (
+                        (base_model_id, base_short_name)
+                        if base_tier == "swift"
+                        else _next_fallback_model({active_model_id}, forbid_swift=False)
+                    )
+                    if swift_target is not None:
+                        next_fid, next_short = swift_target
+                        next_r = base_reasoning if next_fid == base_model_id else "off"
+                        last_turn_was_readonly_ingest = False
+                        last_turn_tool_chars = 0
+                        _set_sticky_failover(
+                            next_fid,
+                            next_short,
+                            state["step"],
+                            r_override=next_r,
+                            mt_override=max_tokens,
+                        )
+                        updates["active_model_id"] = next_fid
+                        updates["active_short_name"] = next_short
+                        updates["reasoning_override"] = next_r
+                        updates["max_tokens_override"] = max_tokens
+                        updates["active_tool_choice"] = _next_tool_choice_for(
+                            next_short, active_tool_choice
+                        )
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=active_model_id,
+                            error_type="length_flash_fallback_swift",
+                            message=(
+                                f"v-flash hit finish_reason=length (truncated_tool_args={truncated_tool_args_dropped}) "
+                                f"-> switching to {next_fid}"
+                            ),
+                            response_id=getattr(response, "id", None),
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "Output hit max_tokens before a valid tool call. Call one concise tool now.",
+                            }
+                        )
+                        updates["step"] = state["step"] + 1
+                        updates["length_retries"] = state["length_retries"] + 1
+                        return updates
+
                 current_mt = int(active_max_tokens) if active_max_tokens else (
                     8192 if active_reasoning not in {"", "off", "false", "0", "none"} else 4096
                 )
@@ -2810,6 +2876,41 @@ def build_agent_graph(
                         error_type="length_empty_step_down",
                         message=f"Empty length response -> reasoning {active_reasoning} -> {lowered}, max_tokens={bumped_mt}",
                         response_id=getattr(response, "id", None),
+                    )
+                elif (
+                    truncated_tool_args_dropped
+                    and model_tier(active_model_id) == "pro"
+                    and (
+                        swift_alt_trunc := _next_fallback_model(
+                            {active_model_id},
+                            forbid_swift=audit_patching_active,
+                        )
+                    )
+                    is not None
+                ):
+                    next_fid, next_short = swift_alt_trunc
+                    updates["active_model_id"] = next_fid
+                    updates["active_short_name"] = next_short
+                    updates["reasoning_override"] = "off"
+                    updates["max_tokens_override"] = max_tokens
+                    updates["active_tool_choice"] = _next_tool_choice_for(
+                        next_short, active_tool_choice
+                    )
+                    escalated = False
+                    deescalate_after_progress = False
+                    pro_progress_steps = 0
+                    trajectory.record_error(
+                        step=state["step"],
+                        model=active_model_id,
+                        error_type="length_truncated_fallback_swift",
+                        message=f"v-pro(off) truncated tool args -> switching {active_model_id} -> {next_fid}",
+                        response_id=getattr(response, "id", None),
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Output hit max_tokens before a valid tool call. Call one concise tool now.",
+                        }
                     )
                 elif current_mt < 16384:
                     updates["active_model_id"] = active_model_id
@@ -2900,6 +3001,7 @@ def build_agent_graph(
         nonlocal consecutive_dup_steps, consecutive_tool_errors
         nonlocal pro_progress_steps, gui_interactive_progress_steps
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot, last_tool_was_pure_screenshot
+        nonlocal last_gui_state_changing_screen_changed
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
         nonlocal next_turn_role_hint, last_inline_calc_script
@@ -2932,6 +3034,8 @@ def build_agent_graph(
         any_gui_interactive_progress = False
         all_gui_screen_unchanged = True
         step_gui_click_pt: tuple[int, int] | None = None
+        gui_stuck_alt_left_hint = False
+        gui_stuck_scroll_hint = False
 
         turn_tool_chars = 0
         turn_readonly_ingest = True
@@ -3055,17 +3159,30 @@ def build_agent_graph(
                     ):
                         post_write_nudged = True
                         result_is_error = True
-                        result_text = (
-                            "Post-write verification required: you performed a state-changing action "
-                            f"({unverified_mutation_kind or 'GUI/HTTP write/DB write/email send'}) without checking live state afterward. "
-                            "Re-read the live DB/API/email/GUI state to verify persistence and confirm zero "
-                            "unintended side effects, then call finish again."
-                        )
+                        if unverified_mutation_kind == "gui_no_change":
+                            result_text = (
+                                "Post-write verification required: your last state-changing GUI action had "
+                                "screen_changed=False (click/submit likely missed target or failed to save). "
+                                "Crop the target button with grid=true (or focus and press Tab+Space/Enter), "
+                                "re-submit until screen_changed=True or an explicit saved/submitted confirmation "
+                                "is visible, then call finish again."
+                            )
+                        else:
+                            result_text = (
+                                "Post-write verification required: you performed a state-changing action "
+                                f"({unverified_mutation_kind or 'GUI/HTTP write/DB write/email send'}) without checking live state afterward. "
+                                "Re-read the live DB/API/email/GUI state to verify persistence and confirm zero "
+                                "unintended side effects, then call finish again."
+                            )
                     elif (
                         critic_enabled
                         and not (finish_rejections >= _MAX_FINISH_REJECTIONS and not layer1_ran)
                         and critic_cycles < _MAX_CRITIC_CYCLES
-                        and remaining_for_tool >= _CRITIC_MIN_REMAINING_SEC
+                        and remaining_for_tool >= (
+                            _CRITIC_MIN_REMAINING_SEC
+                            if critic_cycles == 0
+                            else _CRITIC_SECOND_CYCLE_MIN_REMAINING_SEC
+                        )
                     ):
                         # Layer 2: Compact Fresh-Context v-pro(low) Independent Critic
                         finish_summary = _extract_finish_summary(raw_args)
@@ -3096,8 +3213,11 @@ def build_agent_graph(
                                 f"{c_feedback}\n\n"
                                 "Surgical patching rules: fix ONLY the concrete defect(s) listed above, re-verify live state/outputs, "
                                 "and call finish again. Do NOT re-send already-sent emails or re-submit already-persisted writes. "
-                                "If re-inspecting an image (max 4 vision re-crops), verify digit-vs-words ('Bằng chữ') consistency "
-                                "before changing any already-matching amount."
+                                "NEVER create a 2nd/duplicate voucher, refund, order, or approval for an item/product/ID that "
+                                "ALREADY has a committed record in live ERP/DB — inspect live state first; if an already-committed "
+                                "record has no edit/cancel endpoint, do NOT duplicate it (reconcile /app/output/* or fix only "
+                                "unacted/editable items). If re-inspecting an image (max 4 vision re-crops), verify digit-vs-words "
+                                "('Bằng chữ') consistency before changing any already-matching amount."
                             )
                             esc = _try_escalate(
                                 state,
@@ -3167,10 +3287,43 @@ def build_agent_graph(
                     if name == "gui_act":
                         gui_act_total_count += 1
                         is_sc = bool(getattr(result, "state_changing", True))
+                        sc_now = getattr(result, "screen_changed", None)
                         if is_sc:
-                            unverified_mutation = True
-                            unverified_mutation_kind = "gui"
                             turn_readonly_ingest = False
+                            if sc_now is not None:
+                                last_gui_state_changing_screen_changed = bool(sc_now)
+                            if sc_now is True and result.image_data_uri:
+                                # gui_act already captured and returned a fresh screenshot confirming visual change!
+                                if unverified_mutation_kind in ("gui", "gui_no_change"):
+                                    unverified_mutation = False
+                                    unverified_mutation_kind = None
+                            elif sc_now is False:
+                                unverified_mutation = True
+                                unverified_mutation_kind = "gui_no_change"
+                            else:
+                                # sc_now is None or no screenshot returned -> still require verification
+                                unverified_mutation = True
+                                unverified_mutation_kind = "gui"
+                        elif is_gui_desktop and sc_now is False:
+                            try:
+                                parsed_ga = json.loads(raw_args)
+                                ga_acts = parsed_ga.get("actions") if isinstance(parsed_ga, dict) else None
+                                if isinstance(ga_acts, list):
+                                    for _a in ga_acts:
+                                        if not isinstance(_a, dict):
+                                            continue
+                                        _at = str(_a.get("type") or _a.get("action") or "").strip().lower()
+                                        if _at == "key":
+                                            _rk = str(_a.get("key") or _a.get("combo") or _a.get("keys") or "").lower().replace(" ", "")
+                                            if "alt+left" in _rk or ("alt" in _rk and "left" in _rk):
+                                                gui_stuck_alt_left_hint = True
+                                                break
+                                            if any(k in _rk for k in ("pagedown", "page_down", "pageup", "page_up", "next", "prior")):
+                                                gui_stuck_scroll_hint = True
+                                        elif _at == "scroll":
+                                            gui_stuck_scroll_hint = True
+                            except Exception:
+                                pass
                         if result.image_data_uri:
                             latest_gui_screenshot = result.image_data_uri
                     elif name == "gui_screenshot":
@@ -3278,6 +3431,7 @@ def build_agent_graph(
                 if name == "view_image":
                     arg_path = ""
                     has_paths_arg = False
+                    paths_arg: Any = None
                     try:
                         parsed_args = json.loads(raw_args)
                         if isinstance(parsed_args, dict):
@@ -3289,6 +3443,12 @@ def build_agent_graph(
                         pass
                     res_img_path = (result.image_path or "").strip()
                     is_montage = has_paths_arg or res_img_path.startswith("grid:")
+                    all_non_tmp_source = (
+                        has_paths_arg
+                        and isinstance(paths_arg, list)
+                        and 0 < len(paths_arg) <= 4
+                        and all(not str(p).strip().startswith("/tmp/") for p in paths_arg)
+                    )
                     img_path = res_img_path or arg_path
                     if img_path and not is_montage:
                         view_image_counts[img_path] = view_image_counts.get(img_path, 0) + 1
@@ -3299,14 +3459,17 @@ def build_agent_graph(
                             if len(tmp_distinct_images) > 6 and not warned_tmp_many_images:
                                 warned_tmp_many_images = True
                                 tmp_many_images_warning = True
-                        elif (
-                            not result_is_error
-                            and not img_path.startswith("grid:")
-                            and effective_escalation_model is not None
-                            and (state.get("active_model_id") or full_model_id) != effective_escalation_model[0]
-                        ):
-                            vision_boost_next_step = True
-                            vision_boost_notice = True
+                    if (
+                        not result_is_error
+                        and (
+                            (not is_montage and img_path and not img_path.startswith("/tmp/"))
+                            or all_non_tmp_source
+                        )
+                        and effective_escalation_model is not None
+                        and (state.get("active_model_id") or full_model_id) != effective_escalation_model[0]
+                    ):
+                        vision_boost_next_step = True
+                        vision_boost_notice = True
 
             if result.image_data_uri:
                 if not tool_image_fallback:
@@ -3550,6 +3713,18 @@ def build_agent_graph(
                         esc_updates.update(esc)
 
         if not finished and not repeat_stop and last_tool_msg is not None:
+            if gui_stuck_alt_left_hint:
+                _inject_notice(
+                    "\n[GUI hint: Alt+Left had no effect — this page/PDF likely opened in a new browser tab. "
+                    "Click the original app tab in the top tab bar (y~18-24) or use navigate(url=...) instead.]",
+                )
+            elif gui_stuck_scroll_hint:
+                _inject_notice(
+                    "\n[GUI hint: Scroll/PageDown had no effect — either the PDF/page has only 1 page "
+                    "(check '1 / 1' in toolbar) or the document pane is unfocused. Click once inside the "
+                    "white document body (e.g. x=640, y=400) before scrolling, or read via "
+                    "gui_screenshot(crop=..., grid=false) and return to the app.]",
+                )
             if vision_boost_notice or any_needs_transcribe:
                 _inject_notice(
                     "\n[System notice: Image loaded — transcribe ALL text, dates, numbers, and checkmarks/crosses "

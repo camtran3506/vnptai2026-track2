@@ -77,6 +77,68 @@ MAX_AUTO_OCR_BATCH_PDF_PAGES = 15
 _OCR_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 )
+_OCR_SUPPORTED_EXTENSIONS: frozenset[str] = _OCR_IMAGE_EXTENSIONS | {".pdf"}
+_OCR_NON_VISUAL_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".xml",
+        ".html",
+        ".htm",
+        ".log",
+        ".yaml",
+        ".yml",
+        ".py",
+        ".sh",
+        ".docx",
+        ".xlsx",
+        ".xlsm",
+    }
+)
+_GUI_DESKTOP_API_SHELL_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b|\burllib\b|\brequests\b|\bhttp_get\b|\bhttp_post\b|\bhttpx\b)"
+    r"[^\n]*(?:gui\.local\s*:\s*8000|(?:localhost|127\.0\.0\.1)\s*:\s*8000/v1/)",
+    re.IGNORECASE,
+)
+_GUI_DESKTOP_LOCAL_URL_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b|\burllib\b|\brequests\b|\bhttp_get\b|\bhttp_post\b|\bhttpx\b)"
+    r"[^\n]*https?://[A-Za-z0-9_.-]+\.local\b",
+    re.IGNORECASE,
+)
+_GUI_DESKTOP_NET_ERR_HINTS: tuple[str, ...] = (
+    "could not resolve host",
+    "connection refused",
+    "name or service not known",
+    "failed to connect",
+    "cannot open",
+    "temporary failure in name resolution",
+    "no such file or directory",
+)
+
+
+def _is_gui_desktop_api_shell_call(command: str) -> bool:
+    """Return True if a shell command calls the gui.local:8000 desktop wrapper API directly."""
+    return bool(command and _GUI_DESKTOP_API_SHELL_RE.search(command))
+
+
+def _gui_desktop_local_curl_hint(command: str, return_code: int, stdout: str, stderr: str) -> str:
+    """Return a concise hint when gui_desktop run_shell tries to curl/fetch a *.local browser app."""
+    if not command or not _GUI_DESKTOP_LOCAL_URL_RE.search(command):
+        return ""
+    combined_l = f"{stdout}\n{stderr}".lower()
+    is_curl_or_wget = bool(re.search(r"\b(?:curl|wget)\b", command, re.IGNORECASE))
+    has_net_err = any(h in combined_l for h in _GUI_DESKTOP_NET_ERR_HINTS)
+    if return_code != 0 or has_net_err or (is_curl_or_wget and not (stdout or "").strip()):
+        return (
+            "[gui_desktop hint: Browser web apps (*.local) run in the isolated desktop container and are "
+            "NOT reachable from run_shell. Read and interact with them exclusively inside Chromium using "
+            "gui_screenshot / gui_act — do NOT retry curl/wget against *.local.]"
+        )
+    return ""
 
 IMAGE_TRANSCRIBE_REMINDER = (
     "\n[Transcribe reminder: Transcribe ALL key text, dates, numbers, and ☑/☒ marks "
@@ -762,6 +824,7 @@ def _build_compact_ocr_index(
     txt_path: str,
     *,
     max_chars: int = OCR_COMPACT_INDEX_MAX_CHARS,
+    all_batch_paths: list[str] | None = None,
 ) -> str:
     """Build a compact <= max_chars OCR index pointing to full /tmp/ocr_batch_<N>.json/.txt."""
     top = list(header_lines)
@@ -770,6 +833,12 @@ def _build_compact_ocr_index(
         "(JSON list of {path, pages: [{page, text, checkboxes, red_stamp, handwritten}]}) "
         f"& {txt_path}. Parse with Python in run_shell instead of re-sending text in chat."
     )
+    if all_batch_paths and len(all_batch_paths) > 1:
+        top.append(
+            f"WARNING: {len(all_batch_paths)} OCR batches exist in this session "
+            f"({', '.join(all_batch_paths)}) — load ALL /tmp/ocr_batch_*.json via glob in Python "
+            "before filtering, deleting, or writing outputs!"
+        )
     prefix = "\n".join(top)
     if len(prefix) >= max_chars - 40:
         return prefix[: max_chars - 3] + "..."
@@ -851,6 +920,12 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
     allowed_keys = _ALLOWED_TOOL_PARAMS.get(tool_name)
     if allowed_keys is None:
         return None, f"Error: unknown tool '{tool_name}'."
+    if tool_name == "view_image" and "force_render" in args:
+        fr_val = args["force_render"]
+        if isinstance(fr_val, bool) or (
+            isinstance(fr_val, str) and fr_val.strip().lower() in ("true", "false")
+        ):
+            args.pop("force_render")
     unknown_keys = sorted(set(args.keys()) - allowed_keys)
     if unknown_keys:
         return (
@@ -2663,6 +2738,7 @@ class ToolExecutor:
         self._gui_mode = gui_mode
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
         self._ocr_batch_seq = 0
+        self._ocr_batch_json_paths: list[str] = []
         self.inspected_files: set[str] = set()
         self.inspected_patterns: set[str] = set()
         self.sent_email_targets: set[tuple[str, str]] = set()
@@ -2725,6 +2801,7 @@ class ToolExecutor:
                 local_txt.write_text(txt_content, encoding="utf-8")
                 await self._env.upload_file(source_path=local_json, target_path=json_target)
                 await self._env.upload_file(source_path=local_txt, target_path=txt_target)
+            self._ocr_batch_json_paths.append(json_target)
             return json_target, txt_target
         except Exception:
             return None
@@ -2866,6 +2943,14 @@ class ToolExecutor:
             )
 
     async def _run_shell(self, command: str, timeout_sec: int = 60) -> ToolResult:
+        if self._gui_mode == "gui_desktop" and _is_gui_desktop_api_shell_call(command):
+            return ToolResult(
+                text=(
+                    "BLOCKED (gui_desktop): http://gui.local:8000 is the desktop screenshot/action API "
+                    "already wrapped by gui_screenshot and gui_act. Use gui_screenshot/gui_act instead of run_shell."
+                ),
+                is_error=True,
+            )
         probe_block = _check_dummy_probe_mutation(command)
         if probe_block is not None:
             return ToolResult(text=probe_block, is_error=True)
@@ -2945,6 +3030,10 @@ class ToolExecutor:
             page_warn = _html_pagination_warning(stdout)
             if page_warn:
                 parts.append(page_warn)
+        if self._gui_mode == "gui_desktop":
+            local_hint = _gui_desktop_local_curl_hint(command, res.return_code, stdout, stderr)
+            if local_hint:
+                parts.append(local_hint)
         return ToolResult(text=truncate_middle("\n".join(parts)), is_error=(res.return_code != 0))
 
     async def _read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> ToolResult:
@@ -3251,8 +3340,13 @@ class ToolExecutor:
                 f"view_image(grid {cols}x{rows}, {len(tiles)} images: {names}): "
                 f"sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"
             )
+            montage_note = (
+                "\n[Note: Contact-sheet grid downscales each image. For handwritten receipts/forms or fine print "
+                "(IDs, digits, diacritics), inspect each image individually via view_image(path=..., max_side=1600, "
+                "auto_bands=true) or tight crop before finalizing values.]"
+            )
             return ToolResult(
-                text=f"{desc}{IMAGE_TRANSCRIBE_REMINDER}",
+                text=f"{desc}{montage_note}{IMAGE_TRANSCRIBE_REMINDER}",
                 image_data_uri=data_uri,
                 image_path=f"grid:{','.join(posixpath.basename(p) for p in norm_paths[:MAX_CONTACT_SHEET_ITEMS])}",
                 needs_transcribe=True,
@@ -3596,7 +3690,13 @@ class ToolExecutor:
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(text=compact, image_data_uri=None)
 
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_page else MAX_PDF_TEXT_OUTPUT_CHARS
@@ -4143,7 +4243,13 @@ class ToolExecutor:
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(text=compact, image_data_uri=None)
 
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_doc_page else MAX_PDF_TEXT_OUTPUT_CHARS
@@ -4438,6 +4544,22 @@ class ToolExecutor:
 
             async def _download_one(idx: int, cpath: str) -> tuple[int, str, Path | None, str | None]:
                 ext = posixpath.splitext(cpath)[1].lower()
+                if ext and ext not in _OCR_SUPPORTED_EXTENSIONS:
+                    if ext in _OCR_NON_VISUAL_TEXT_EXTENSIONS:
+                        return (
+                            idx,
+                            cpath,
+                            None,
+                            f"Unsupported file type '{ext}' for ocr_files (not an image or PDF). "
+                            f"Use read_file(path={cpath!r}) or Python in run_shell instead.",
+                        )
+                    return (
+                        idx,
+                        cpath,
+                        None,
+                        f"Unsupported file type '{ext}' for ocr_files (supported: PDF and images "
+                        f"{sorted(_OCR_IMAGE_EXTENSIONS)}). Use read_file or run_shell instead.",
+                    )
                 safe_ext = ext if ext and len(ext) <= 8 else ".bin"
                 local_path = tmp_dir / f"item_{idx:03d}{safe_ext}"
                 async with dl_sem:
@@ -4696,7 +4818,13 @@ class ToolExecutor:
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(
                     text=compact,
                     image_data_uri=None,

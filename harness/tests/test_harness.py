@@ -1567,6 +1567,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 _make_response(tool_calls=[c2], finish_reason="tool_calls"),
                 _make_response(tool_calls=[shot_tc], finish_reason="tool_calls"),
                 _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
+                _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
             ]
         )
         fc2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm2)))
@@ -1723,7 +1724,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=520,
-                started_at=time.monotonic() - 400,  # ~120s left (>100s timeout check)
+                started_at=time.monotonic() - 200,  # ~320s left (early-budget full 100s timeout check)
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1739,15 +1740,19 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(create_mock.call_args_list[1].kwargs["reasoning_effort"], "low")
             self.assertEqual(create_mock.call_args_list[1].kwargs["max_tokens"], 12288)
             self.assertGreater(create_mock.call_args_list[1].kwargs["timeout"], 80.0)
-            # Call 2, 3, 4: back on v-swift off, max_tokens=8192
-            for idx in (2, 3, 4):
+            # Call 2, 3: back on v-swift off, max_tokens=8192
+            for idx in (2, 3):
                 self.assertEqual(create_mock.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-swift")
                 self.assertNotIn("reasoning_effort", create_mock.call_args_list[idx].kwargs)
                 self.assertEqual(create_mock.call_args_list[idx].kwargs["max_tokens"], 8192)
-            # Logged exactly one vision_boost event AND injected transcribe-all notice
+            # Call 4: source montage (/app/a.png, /app/b.png) now boosts to v-pro(low) per D14a
+            self.assertEqual(create_mock.call_args_list[4].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+            self.assertEqual(create_mock.call_args_list[4].kwargs["reasoning_effort"], "low")
+            self.assertEqual(create_mock.call_args_list[4].kwargs["max_tokens"], 12288)
+            # Logged two vision_boost events (single /app image + /app source montage)
             traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
             boost_events = [s for s in traj_data["steps"] if s.get("error_type") == "vision_boost"]
-            self.assertEqual(len(boost_events), 1)
+            self.assertEqual(len(boost_events), 2)
             step0_out = traj_data["steps"][0]["tool_results"][0]["output"]
             self.assertIn("Image loaded — transcribe ALL", step0_out)
 

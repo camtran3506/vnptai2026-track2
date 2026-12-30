@@ -647,8 +647,14 @@ def _parse_key_tokens(action: dict[str, Any]) -> list[str]:
             if low_raw.startswith(prefix) and len(raw_str) > len(prefix):
                 raw_str = raw_str[len(prefix) :].strip()
                 break
-        if "+" in raw_str:
-            parts = [p.strip() for p in raw_str.split("+") if p.strip()]
+        if raw_str == "+":
+            parts = ["+"]
+        elif "+" in raw_str:
+            trailing_plus = raw_str.endswith("+")
+            trimmed = raw_str[:-1].rstrip().rstrip("+") if trailing_plus else raw_str
+            parts = [p.strip() for p in trimmed.split("+") if p.strip()]
+            if trailing_plus:
+                parts.append("+")
         elif " " in raw_str:
             parts = [p.strip() for p in raw_str.split() if p.strip()]
         elif raw_str:
@@ -1179,6 +1185,9 @@ X11_KEYSYM = {
     'pageup': 'Page_Up',
     'pagedown': 'Page_Down',
     'insert': 'Insert',
+    '+': 'plus',
+    '=': 'equal',
+    '-': 'minus',
 }
 for _i in range(1, 13):
     X11_KEYSYM[f'f{_i}'] = f'F{_i}'
@@ -1208,13 +1217,14 @@ def send_key(keys_list):
     if not lower_keys:
         return False, 'ERR invalid empty keys'
     x11_keys = [X11_KEYSYM.get(k, k) for k in lower_keys]
+    safe_lower_joined = ['plus' if k == '+' else k for k in lower_keys]
     candidates = [
         ('keys_list', {'type': 'key', 'keys': lower_keys}),
-        ('key_str_lower', {'type': 'key', 'key': '+'.join(lower_keys)}),
+        ('key_str_lower', {'type': 'key', 'key': '+'.join(safe_lower_joined)}),
         ('key_str_x11', {'type': 'key', 'key': '+'.join(x11_keys)}),
         ('keys_list_x11', {'type': 'key', 'keys': x11_keys}),
-        ('keys_str', {'type': 'key', 'keys': '+'.join(lower_keys)}),
-        ('combo', {'type': 'key', 'combo': '+'.join(lower_keys)}),
+        ('keys_str', {'type': 'key', 'keys': '+'.join(safe_lower_joined)}),
+        ('combo', {'type': 'key', 'combo': '+'.join(safe_lower_joined)}),
     ]
     if active_key_mode:
         candidates.sort(key=lambda pair: 0 if pair[0] == active_key_mode else 1)
@@ -1248,7 +1258,17 @@ for idx, act in enumerate(actions):
     if atype == 'key':
         keys_list = act.get('keys') or []
         if isinstance(keys_list, str):
-            keys_list = [p.strip() for p in keys_list.split('+') if p.strip()]
+            raw_k = keys_list.strip()
+            if raw_k == '+':
+                keys_list = ['+']
+            elif '+' in raw_k:
+                tp = raw_k.endswith('+')
+                tr = raw_k[:-1].rstrip().rstrip('+') if tp else raw_k
+                keys_list = [p.strip() for p in tr.split('+') if p.strip()]
+                if tp:
+                    keys_list.append('+')
+            else:
+                keys_list = [raw_k] if raw_k else []
         ok, info = send_key(keys_list)
         results.append(f'#{idx}:key->' + info)
         if not ok:
@@ -1445,8 +1465,17 @@ def norm_key(act):
     if isinstance(raw_keys, list):
         parts = [str(p).strip() for p in raw_keys if str(p).strip()]
     else:
-        k = str(act.get('key', '') or raw_keys or '')
-        parts = [p.strip() for p in k.split('+') if p.strip()]
+        k = str(act.get('key', '') or raw_keys or '').strip()
+        if k == '+':
+            parts = ['+']
+        elif '+' in k:
+            tp = k.endswith('+')
+            tr = k[:-1].rstrip().rstrip('+') if tp else k
+            parts = [p.strip() for p in tr.split('+') if p.strip()]
+            if tp:
+                parts.append('+')
+        else:
+            parts = [k] if k else []
     out = []
     for p in parts:
         out.append(KEY_MAP.get(p.lower(), p))

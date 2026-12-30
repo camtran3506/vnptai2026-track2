@@ -3261,7 +3261,7 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
                 reasoning="low",
                 max_tokens=12288,
                 tool_choice="auto",
-                max_steps=10,
+                max_steps=12,
                 time_budget_sec=300,
                 started_at=time.monotonic(),
                 request_timeout_sec=30,
@@ -3299,6 +3299,7 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
             _make_response(tool_calls=[_make_tc("g4", "gui_act", click_args)]),
             _make_response(tool_calls=[_make_tc("gs", "gui_screenshot", {"grid": False})]),
             _make_response(tool_calls=[_make_finish_tc("gf")]),
+            _make_response(tool_calls=[_make_finish_tc("gf2")]),
             _make_response(content="VERDICT: PASS"),
         ]
         create_mock_2 = AsyncMock(side_effect=gui_responses)
@@ -3329,7 +3330,7 @@ class TestPhase2BRoleRoutingCriticAndHygiene(unittest.IsolatedAsyncioTestCase):
                 reasoning="off",
                 max_tokens=8192,
                 tool_choice="auto",
-                max_steps=10,
+                max_steps=12,
                 time_budget_sec=300,
                 started_at=time.monotonic(),
                 request_timeout_sec=30,
