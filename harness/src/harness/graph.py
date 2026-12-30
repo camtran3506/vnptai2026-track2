@@ -205,6 +205,8 @@ _MAX_TRANSIENT_RETRIES_PER_MODEL = 2
 _MAX_TEXT_ONLY_RETRIES = 2
 _MAX_LENGTH_RETRIES = 4
 _MAX_FINISH_REJECTIONS = 2
+_MAX_FALLBACK_FINISH_REJECTIONS = 2
+_FALLBACK_FINISH_MIN_REMAINING_SEC = 25.0
 _MAX_CRITIC_CYCLES = 2
 _MAX_AUDIT_VISION_CROPS = 4
 _CRITIC_MIN_REMAINING_SEC = 50.0
@@ -1117,6 +1119,9 @@ def build_agent_graph(
     last_turn_was_local_non_gui = False
     next_turn_role_hint: StepRole | None = None
     last_llm_model_id: str = full_model_id
+    last_llm_was_rate_limit_fallback = False
+    fallback_finish_rejections = 0
+    pro_finish_verify_next_step = False
     image_error_recoveries = 0
     worker_action_log: list[str] = []
     last_inline_calc_script: str = ""
@@ -1808,6 +1813,7 @@ def build_agent_graph(
         nonlocal tool_choice_relaxed_global, vision_boost_next_step
         nonlocal escalated, deescalate_after_progress, pro_progress_steps
         nonlocal gui_pinned_pro, next_turn_role_hint, last_llm_model_id
+        nonlocal last_llm_was_rate_limit_fallback, pro_finish_verify_next_step
         nonlocal image_error_recoveries, last_turn_was_readonly_ingest, last_turn_tool_chars
         remaining = time_budget_sec - (time.monotonic() - started_at)
         if remaining <= 5:
@@ -2027,6 +2033,9 @@ def build_agent_graph(
         multimodal_fallback_once = False
         last_exc: Exception | None = None
         response = None
+        verify_pro_finish_now = pro_finish_verify_next_step
+        pro_finish_verify_next_step = False
+        switched_from_pro_rate_limit = False
 
         for _ in range(_MAX_RECOVERY_ACTIONS):
             remaining = time_budget_sec - (time.monotonic() - started_at)
@@ -2076,7 +2085,11 @@ def build_agent_graph(
                         and not escalated
                         and not audit_patching_active
                     )
-                    wait_cap = 12.0 if (is_gui or is_routine_switch) else 18.0
+                    wait_cap = (
+                        25.0
+                        if (verify_pro_finish_now and model_tier(active_model_id) == "pro")
+                        else (12.0 if (is_gui or is_routine_switch) else 18.0)
+                    )
                     alt_preview = _pick_rate_limit_switch_candidate(
                         current_fid=active_model_id,
                         tried_models=tried_models,
@@ -2119,6 +2132,8 @@ def build_agent_graph(
                     if switched is not None:
                         next_fid, next_short, next_r, next_mt = switched
                         prev_fid = active_model_id
+                        if model_tier(prev_fid) == "pro" and model_tier(next_fid) != "pro":
+                            switched_from_pro_rate_limit = True
                         active_model_id = next_fid
                         active_short_name = next_short
                         active_reasoning = next_r
@@ -2226,6 +2241,7 @@ def build_agent_graph(
                 if not getattr(response, "choices", None):
                     raise _make_empty_choices_error(client, "Gateway returned response with empty choices.")
                 last_llm_model_id = active_model_id
+                last_llm_was_rate_limit_fallback = switched_from_pro_rate_limit
                 if rate_limiter is not None:
                     u = getattr(response, "usage", None)
                     used = int(getattr(u, "total_tokens", 0) or 0)
@@ -3090,6 +3106,7 @@ def build_agent_graph(
         nonlocal last_gui_state_changing_screen_changed
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars, has_entered_mutation_phase
         nonlocal service_mutation_count
+        nonlocal fallback_finish_rejections, pro_finish_verify_next_step
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
         nonlocal next_turn_role_hint, last_inline_calc_script
 
@@ -3206,17 +3223,79 @@ def build_agent_graph(
             result_text = result.text
             result_is_error = result.is_error
             if result.is_finish:
-                active_fid_now = state.get("active_model_id") or full_model_id
-                # Guard: NEVER let a fallback v-swift call finish() during an active audit!
-                if audit_patching_active and model_tier(active_fid_now) == "swift" and effective_escalation_model is not None:
+                state_fid_now = state.get("active_model_id") or full_model_id
+                actual_fid_now = last_llm_model_id or state_fid_now
+                is_weak_tier = model_tier(actual_fid_now) != "pro"
+                can_bounce_to_pro = (
+                    effective_escalation_model is not None
+                    and model_tier(effective_escalation_model[0]) == "pro"
+                    and fallback_finish_rejections < _MAX_FALLBACK_FINISH_REJECTIONS
+                )
+                is_pro_owner_rate_limit_fallback = (
+                    last_llm_was_rate_limit_fallback
+                    and (
+                        escalated
+                        or gui_pinned_pro
+                        or is_gui_desktop
+                        or model_tier(state_fid_now) == "pro"
+                    )
+                    and remaining_for_tool >= _FALLBACK_FINISH_MIN_REMAINING_SEC
+                )
+                # Guard: NEVER let a fallback weak tier call finish() during an active audit
+                # or during a temporary local rate-limit wait switch while v-pro owns the task!
+                if audit_patching_active and is_weak_tier and can_bounce_to_pro:
+                    fallback_finish_rejections += 1
+                    pro_finish_verify_next_step = True
+                    _clear_sticky_failover()
                     result_is_error = True
                     result_text = (
-                        "Audit guard: finish() cannot be approved from fallback v-swift during an active audit. "
+                        f"Audit guard: finish() cannot be approved from fallback {model_short_name(actual_fid_now)} during an active audit. "
                         "Switching to v-pro(low) to verify audit fixes before calling finish."
                     )
                     esc = _try_escalate(state, "audit_guard_pro", state["step"], target_override="low")
                     if esc:
                         esc_updates.update(esc)
+                    else:
+                        esc_fid, esc_short = effective_escalation_model
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=actual_fid_now,
+                            error_type="audit_guard_pro",
+                            message=f"Blocked fallback {model_short_name(actual_fid_now)} finish() during active audit -> returning to {esc_fid}",
+                        )
+                        esc_updates["active_model_id"] = esc_fid
+                        esc_updates["active_short_name"] = esc_short
+                        esc_updates["reasoning_override"] = _adapt_reasoning_for_model(esc_short, "low")
+                        esc_updates["active_tool_choice"] = _next_tool_choice_for(
+                            esc_short, state.get("active_tool_choice") or tool_choice
+                        )
+                elif is_pro_owner_rate_limit_fallback and is_weak_tier and can_bounce_to_pro:
+                    fallback_finish_rejections += 1
+                    pro_finish_verify_next_step = True
+                    _clear_sticky_failover()
+                    result_is_error = True
+                    esc_fid, esc_short = effective_escalation_model
+                    result_text = (
+                        f"Fallback model guard: finish() cannot be finalized by temporary rate-limit fallback "
+                        f"{model_short_name(actual_fid_now)} while {esc_short} owns this task. "
+                        f"Returning to {esc_short}(low) to verify live GUI/ERP/output state before calling finish."
+                    )
+                    esc = _try_escalate(state, "fallback_finish_guard_pro", state["step"], target_override="low")
+                    if esc:
+                        esc_updates.update(esc)
+                    else:
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=actual_fid_now,
+                            error_type="fallback_finish_guard_pro",
+                            message=f"Blocked rate-limit fallback {model_short_name(actual_fid_now)} finish() -> returning to {esc_fid}",
+                        )
+                        esc_updates["active_model_id"] = esc_fid
+                        esc_updates["active_short_name"] = esc_short
+                        esc_updates["reasoning_override"] = _adapt_reasoning_for_model(esc_short, "low")
+                        esc_updates["active_tool_choice"] = _next_tool_choice_for(
+                            esc_short, state.get("active_tool_choice") or tool_choice
+                        )
                 else:
                     # Layer 1 (0 LLM tokens): deterministic verifier
                     layer1_ok = True
