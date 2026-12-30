@@ -93,7 +93,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             for content, host_n, expected in v2_cases:
                 with self.subTest(v2_content=content, host_n=host_n):
                     v2.write_text(content, encoding="utf-8")
-                    with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(host_n))):
+                    with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(host_n)), create=True):
                         self.assertEqual(
                             _detect_effective_cpus(
                                 cgroup_v2_path=v2,
@@ -115,7 +115,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
                 with self.subTest(v1_q=q_txt, v1_p=p_txt):
                     v1_q.write_text(q_txt, encoding="utf-8")
                     v1_p.write_text(p_txt, encoding="utf-8")
-                    with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(host_n))):
+                    with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(host_n)), create=True):
                         self.assertEqual(
                             _detect_effective_cpus(
                                 cgroup_v2_path=v2,
@@ -128,7 +128,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             # PermissionError on restricted uid 65534 read -> host fallback
             v2.write_text("200000 100000\n", encoding="utf-8")
             with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
-                with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(6))):
+                with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(6)), create=True):
                     self.assertEqual(
                         _detect_effective_cpus(
                             cgroup_v2_path=v2,
@@ -144,7 +144,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             v1_p.unlink()
             for exc in (OSError("unsupported"), AttributeError("missing")):
                 with self.subTest(exc=type(exc).__name__, cpu_count=8):
-                    with patch("harness.ocr.os.sched_getaffinity", side_effect=exc):
+                    with patch("harness.ocr.os.sched_getaffinity", side_effect=exc, create=True):
                         with patch("harness.ocr.os.cpu_count", return_value=8):
                             self.assertEqual(
                                 _detect_effective_cpus(
@@ -155,7 +155,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
                                 8,
                             )
                 with self.subTest(exc=type(exc).__name__, cpu_count=None):
-                    with patch("harness.ocr.os.sched_getaffinity", side_effect=exc):
+                    with patch("harness.ocr.os.sched_getaffinity", side_effect=exc, create=True):
                         with patch("harness.ocr.os.cpu_count", return_value=None):
                             self.assertEqual(
                                 _detect_effective_cpus(
@@ -179,7 +179,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             (v2_root / "cpu.max").write_text("max 100000\n", encoding="utf-8")
             (leaf / "cpu.max").write_text("200000 100000\n", encoding="utf-8")
             proc_cg.write_text("0::/kubepods/pod123\n", encoding="utf-8")
-            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32))):
+            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32)), create=True):
                 self.assertEqual(
                     _detect_effective_cpus(
                         proc_cgroup_path=proc_cg,
@@ -192,7 +192,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             # Case 2: v2 hierarchical parent limit with leaf "max"
             (v2_root / "kubepods" / "cpu.max").write_text("300000 100000\n", encoding="utf-8")
             (leaf / "cpu.max").write_text("max 100000\n", encoding="utf-8")
-            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32))):
+            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32)), create=True):
                 self.assertEqual(
                     _detect_effective_cpus(
                         proc_cgroup_path=proc_cg,
@@ -204,7 +204,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
 
             # Case 3: v2 tighter leaf overrides looser parent
             (leaf / "cpu.max").write_text("100000 100000\n", encoding="utf-8")
-            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32))):
+            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32)), create=True):
                 self.assertEqual(
                     _detect_effective_cpus(
                         proc_cgroup_path=proc_cg,
@@ -222,7 +222,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             (v1_leaf / "cpu.cfs_quota_us").write_text("200000\n", encoding="utf-8")
             (v1_leaf / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
             proc_cg.write_text("4:cpu,cpuacct:/kubepods/pod123\n", encoding="utf-8")
-            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32))):
+            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(32)), create=True):
                 self.assertEqual(
                     _detect_effective_cpus(
                         proc_cgroup_path=proc_cg,
@@ -237,7 +237,7 @@ class TestRound2OcrCgroupAndDockerIgnore(unittest.TestCase):
             outside.mkdir()
             (outside / "cpu.max").write_text("100000 100000\n", encoding="utf-8")
             proc_cg.write_text("0::/../../etc\n", encoding="utf-8")
-            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(16))):
+            with patch("harness.ocr.os.sched_getaffinity", return_value=set(range(16)), create=True):
                 self.assertEqual(
                     _detect_effective_cpus(
                         proc_cgroup_path=proc_cg,

@@ -7,16 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Harbor 0.27.0 and harness runtime dependencies (no torch needed for INT8 ONNX OCR)
-RUN pip install --no-cache-dir \
-    "harbor==0.27.0" \
-    "openai>=1.50" \
-    "pillow>=10.0" \
-    "onnxruntime>=1.18" \
-    "rapidocr-onnxruntime>=1.4" \
-    "opencv-python-headless>=4.9" \
-    "numpy>=1.26" \
-    "pypdfium2>=4.30" \
-    "pyyaml>=6.0" \
+COPY requirements.txt /tmp/requirements.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.txt \
     && pip uninstall -y opencv-python \
     && pip install --no-cache-dir --force-reinstall --no-deps "opencv-python-headless>=4.9"
 

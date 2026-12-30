@@ -1,0 +1,9 @@
+harbor==0.27.0
+openai>=1.50
+pillow>=10.0
+onnxruntime>=1.18
+rapidocr-onnxruntime>=1.4
+opencv-python-headless>=4.9
+numpy>=1.26
+pypdfium2>=4.30
+pyyaml>=6.0

@@ -5,6 +5,7 @@
 .env.*
 kit
 docs
+bao_cao_ky_thuat.pdf
 worktrees
 **/__pycache__
 **/*.pyc

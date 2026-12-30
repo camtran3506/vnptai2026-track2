@@ -7,14 +7,14 @@
 
 ## 1. Thông tin đội thi
 
-- **Email tài khoản đăng ký:** `danh.dtng@gmail.com`
+- **Email tài khoản đăng ký:** `camtran3506@gmail.com`
 - **Tên đội:** `Aureon`
 - **Danh sách thành viên:**
-  1. `Nguyễn Đại Trường Danh` — `Nhóm trưởng`
-  2. `Nguyễn Cẩm Trân` — `Thành viên` 
+  1. `Nguyễn Cẩm Trân` — `Nhóm trưởng` 
+  2. `Nguyễn Đại Trường Danh` — `Thành viên` 
   3. `Dương Phan Minh Trí` — `Thành viên`
-  4. `Trần Lưu Tuyết Trân` — `Thành viên`
-  5. `Phạm Hùng` — `Thành viên`
+  4. `Phạm Hùng` — `Thành viên`
+  5. `Trần Lưu Tuyết Trân` — `Thành viên` 
 
 ---
 
@@ -28,15 +28,17 @@
    - Mỗi bước được phân loại `StepRole` (`bulk_ingest`, `cli_routine`, `gui_grounding`, `logic_synthesis`, `pre_mutation_check`, `critic`) để chọn model phù hợp.
    - **Nén ngữ cảnh 2 tầng (`trajectory.py`):** *Tier 1* Observation Masking (giữ nguyên cấu trúc cặp `tool_calls`/`tool`, loại ảnh cũ khỏi lịch sử, cắt gọn output cũ) và *Tier 2* Soft Token Ceiling, giữ nguyên đề bài/policy và ghi atomic `trajectory.json` sau mỗi bước (che secret `[REDACTED]`).
    - **An toàn hình ảnh & khôi phục lỗi:** validate crop theo pixel ảnh gốc (`MIN_CROP_SIDE_PX=32`, pad nền trắng nếu quá nhỏ, từ chối tọa độ ngoài biên/chuẩn hóa `[0,1]`) và recovery HTTP `400`/`500` lỗi xử lý ảnh (trần 3 lần/task).
-3. **Điều phối hạn mức (`ratelimit.py`):**
+3. **Điều phối hạn mức (`ratelimit.py`) & chịu lỗi gateway (`graph.py`):**
    - **Vòng 1 (`tiered`):** sliding-window 6:5:4 khớp hạn mức `20 RPM / 200K TPM` chung toàn key.
-   - **Vòng 2 (`VNPT_RATE_LIMIT_MODE=shared`):** 1 bucket chung **`27 RPM / 275K TPM`** cho mỗi task (bỏ trần riêng theo tier, tắt congestion-switch để tránh hạ cấp model không cần thiết).
-4. **Kiểm chứng 2 tầng trước `finish`:**
-   - *Layer 1 (deterministic, 0 token):* kiểm tra sự tồn tại/schema file output, encoding tiếng Việt, series đánh số, và bất biến `readonly_hashes`.
-   - *Layer 2 (Independent Critic):* gọi `v-pro` kiểm tra độc lập bằng chứng/quy chế trước khi chấp nhận `finish`.
+   - **Vòng 2 (`VNPT_RATE_LIMIT_MODE=shared`):** 1 bucket chung **`27 RPM / 275K TPM`** cho mỗi task (trong trần **`30 RPM / 300K TPM / 5 request đồng thời`** của BTC), bỏ trần riêng theo tier và tắt congestion-switch để tránh hạ cấp model không cần thiết.
+   - **Chịu lỗi nội bộ khi BTC không retry Vòng 2:** mở rộng retry trong chế độ `shared` (`max_rate_limit_retries=12`, `max_transient_retries=3/model`, tối đa 2 chu kỳ phục hồi outage với backoff có trần), không ném lỗi thô làm crash trial ở bước 0 và luôn flush `trajectory.json` an toàn.
+4. **Kiểm chứng 2 tầng & các lớp bảo vệ an toàn:**
+   - *Layer 1 (deterministic, 0 token):* kiểm tra sự tồn tại/schema file output, encoding tiếng Việt, series đánh số, cảnh báo form HTML xác nhận 2 bước, và bất biến `readonly_hashes`.
+   - *Layer 2 (Independent Critic):* gọi `v-pro` kiểm tra độc lập bằng chứng/quy chế (gồm kiểm tra `service_mutation_count` khi `has_session_cookie=True`) trước khi chấp nhận `finish`.
+   - *An toàn GUI & fallback:* thực thi nghiêm ngặt quy tắc **100% screen-only** (chặn gọi `gui.local:8000` qua shell và chặn đọc/truy vấn trực tiếp SQLite/DB ngoài `/app/files/` và `/tmp/` khi `gui_mode != "none"`), auto-pause sau thao tác dropdown (`Down`/`Up` + `Return`) trước click nộp (`gui.py`), và chặn model yếu (`v-swift`/`v-flash`) tự gọi `finish()` khi `v-pro` đang sở hữu task (`graph.py`).
 
 ### 2.2. Cách sử dụng 3 mô hình BTC cung cấp
-Harness **parse động `VNPTAI_MODELS` theo tên/tier** (không hardcode model ID, luôn chọn `v-swift` làm `primary` kể cả khi `VNPTAI_MODELS` xếp `v-flash` đứng đầu ở Vòng 2):
+Harness **parse động `VNPTAI_MODELS` theo tên/tier** (không hardcode model ID; luôn chọn `v-swift` làm `primary` kể cả khi Vòng 2 đặt `VNPTAI_MODELS=v-flash,v-swift,v-pro` và `model_connection.model_id=v-flash`):
 
 | Mô hình | Vai trò chính trong `VnptAgent` |
 |---|---|
@@ -44,26 +46,28 @@ Harness **parse động `VNPTAI_MODELS` theo tên/tier** (không hardcode model 
 | **`v-swift`** (64K ctx) | Worker mặc định (`primary`) cho hầu hết thao tác CLI, xử lý web/API và script Python. |
 | **`v-pro`** (64K ctx) | `logic_synthesis`, `pre_mutation_check`, `gui_grounding` (định vị chính xác UI), leo thang gỡ kẹt, và Independent `critic`. |
 
-### 2.3. Cách tương tác với môi trường task
+### 2.3. Cách tương tác với môi trường task & tối ưu container Vòng 2
 - **CLI / File / Web app:** hoàn toàn qua `environment.exec`, `upload_file`, `download_file` với 10 tools gọn (`run_shell`, `read_file`, `write_file`, `edit_file`, `view_image`, `inspect_pdf`, `ocr_files`, `finish`, `gui_screenshot`, `gui_act`) kèm thư viện Python stdlib `kit_helpers` (`.xlsx`, HTTP session/pagination, giải mã TCVN3/VNI/CP1258, `parse_vnd`/`parse_date`).
-- **Offline Hybrid OCR (`ocr.py`, `htr_convtext.py`, 0 vision tokens):** chạy CPU ONNX cục bộ trong container harness (`PP-OCRv5_mobile_det` + `VietOCR INT8` cho chữ in + `HTR-ConvText INT8` cho chữ viết tay + phát hiện checkbox `☑`/`☒`, dấu đỏ).
+- **Offline Hybrid OCR (`ocr.py`, `htr_convtext.py`, 0 vision tokens):** chạy CPU ONNX cục bộ trong container harness (`PP-OCRv5_mobile_det` + `VietOCR INT8` cho chữ in + `HTR-ConvText INT8` cho chữ viết tay + phát hiện checkbox `☑`/`☒`, dấu đỏ). Tự động đọc giới hạn CPU qua **cgroup v1/v2** (`workers * intra_op_threads <= eff_cpus`, tức `(2, 1)` trên 2 vCPU / 4 GB RAM), khóa `OMP/OPENBLAS/OPENCV_FOR_THREADS_NUM=1`, và loại bỏ các model ONNX phụ trong `.dockerignore` để image gọn (~430 MiB gzipped).
 - **GUI (100% screen-only):** tương tác độc quyền qua `gui_screenshot` (vẽ lưới tọa độ pixel gốc + crosshair điểm click cuối) và `gui_act` (batch hành động, `clear_field`, đo `pixel_diff_ratio`/`roi_diff_ratio`).
 
 ---
 
 ## 3. Thành phần bên ngoài & giấy phép
 
-| Thành phần | Phiên bản | Giấy phép | Vai trò / Phần đội tự phát triển |
-|---|---|---|---|
-| **Harbor** | `0.27.0` | Apache-2.0 | Framework đánh giá & `BaseAgent` / `BaseEnvironment` (BTC cung cấp trong starter kit). |
-| **openai** (Python SDK) | `>= 1.50` | Apache-2.0 | Client `AsyncOpenAI` gọi gateway OpenAI-compatible của BTC. |
-| **Pillow** | `>= 10.0` | HPND / MIT-CMU | Xử lý crop/resize/pad ảnh, vẽ lưới tọa độ & tính pixel diff. |
-| **ONNX Runtime** | `>= 1.18` | MIT | Chạy inference CPU offline cho pipeline OCR/HTR. |
-| **rapidocr-onnxruntime** | `>= 1.4` | Apache-2.0 | Hỗ trợ detection `PP-OCRv5_mobile_det`. |
-| **opencv-python-headless**, **numpy**, **pypdfium2**, **pyyaml** | xem `Dockerfile` | Apache-2.0 / BSD / MIT | Tiền xử lý ảnh không GUI, render PDF sang ảnh, parse YAML. |
-| **Weights OCR cục bộ** (`PP-OCRv5_mobile_det`, `VietOCR INT8`, `HTR-ConvText INT8`) | INT8 quantized | Apache-2.0 / MIT | Đóng gói offline trong `/harness/ocr_models` (loại bỏ bản FP32 264 MB để gọn image). |
+Toàn bộ thư viện runtime được ghim tại `requirements.txt` ở gốc gói nộp (không cài `torch` trong image):
 
-*Phần đội tự phát triển 100%:* kiến trúc định tuyến `VnptAgent`, `ratelimit.py` (tiered V1 + shared V2), `trajectory.py` (2-tier compaction & secret redaction), `gui.py` (screen-only controller & crop guard), `helpers_bundle.py`, tầng Critic 2 lớp, và tích hợp Hybrid OCR.
+| Thành phần | Phiên bản (`requirements.txt`) | Giấy phép | Vai trò / Phần đội tự phát triển |
+|---|---|---|---|
+| **Harbor** | `harbor==0.27.0` | Apache-2.0 | Framework đánh giá & `BaseAgent` / `BaseEnvironment` (BTC cung cấp trong starter kit). |
+| **openai** (Python SDK) | `>=1.50` | Apache-2.0 | Client `AsyncOpenAI` gọi gateway OpenAI-compatible của BTC. |
+| **Pillow** | `>=10.0` | HPND / MIT-CMU | Xử lý crop/resize/pad ảnh, vẽ lưới tọa độ & tính pixel diff. |
+| **ONNX Runtime** | `>=1.18` | MIT | Chạy inference CPU offline cho pipeline OCR/HTR. |
+| **rapidocr-onnxruntime** | `>=1.4` | Apache-2.0 | Hỗ trợ detection `PP-OCRv5_mobile_det`. |
+| **opencv-python-headless**, **numpy**, **pypdfium2**, **pyyaml** | `>=4.9`, `>=1.26`, `>=4.30`, `>=6.0` | Apache-2.0 / BSD / MIT | Tiền xử lý ảnh không GUI, render PDF sang ảnh, parse YAML. |
+| **Weights OCR cục bộ** (7 file core: `PP-OCRv5_mobile_det`, `VietOCR INT8`, `HTR-ConvText INT8` + vocab) | INT8 quantized | Apache-2.0 / MIT | Đóng gói offline trong `/harness/ocr_models` (loại bỏ bản FP32 264 MB và model phụ). |
+
+*Phần đội tự phát triển 100%:* kiến trúc định tuyến `VnptAgent`, `ratelimit.py` (tiered V1 + shared V2), `trajectory.py` (2-tier compaction & secret redaction), `gui.py` (screen-only controller, crop guard & dropdown auto-pause), `helpers_bundle.py`, tầng Critic 2 lớp, guard an toàn GUI/fallback, và tích hợp Hybrid OCR nhận diện cgroup.
 
 ---
 

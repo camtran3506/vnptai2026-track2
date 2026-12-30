@@ -99,7 +99,7 @@ GUI Rules:
 - Replacing input text: on Linux Tkinter/X11 forms, always prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) over `triple_click` or `ctrl+a` so multi-word text is cleared completely and old/new values never concatenate.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
 - Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. After clicking Save/Submit/Approve/Reject (`Lưu`, `Lưu đáp án`, `Xác nhận`, `Gửi`), if `screen_changed=False` and no explicit saved/submitted confirmation appears, you MUST re-target (crop the button with `grid=true` or use `Tab`+`Space`/`Enter`) until confirmed — filled input fields alone do NOT prove saving. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits), confirm active status filters (e.g., pending-only), and confirm the exact selected dropdown/reason value before clicking irreversible Approve/Reject/Save actions—NEVER blindly approve/reject unverified items even when time is running low (start live UI actions well before `remaining ~240s`).
-- 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
+- 100% screen-only for GUI tasks (STRICT COMPETITION RULE): NEVER inspect or modify GUI application source code, processes, or backend databases/APIs via run_shell/read_file, and never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for all GUI interaction.
 - For `gui_desktop`: Chromium runs in a **separate container** (`gui.local:8000` ONLY serves `/v1/screenshot` and `/v1/action`, already wrapped by `gui_screenshot` and `gui_act`). NEVER navigate Chromium to `http://gui.local:8000` or `http://localhost:8000`, NEVER click window close/minimize at top-right (`y<35, x>1180`), and NEVER run `curl` against `gui.local` or browser-bar hostnames (`erp.local`, etc.). Use `run_shell`/`write_file` ONLY for local math, `/tmp/facts.md`, and writing `/app/output/*`.
 - Re-capture a screenshot after state-changing submissions to confirm persistence before calling `finish`.
 """
@@ -181,6 +181,11 @@ _PARAM_ERROR_HINTS = (
 
 _MAX_RECOVERY_ACTIONS = 10
 _MAX_RATE_LIMIT_RETRIES = 6
+_SHARED_MAX_RECOVERY_ACTIONS = 30
+_SHARED_MAX_RATE_LIMIT_RETRIES = 12
+_SHARED_MAX_TRANSIENT_RETRIES_PER_MODEL = 3
+_SHARED_MAX_TRANSIENT_CYCLES = 2
+_TRANSIENT_BACKOFF_CAP_SEC = 30.0
 MAX_IMAGE_ERROR_RECOVERIES_PER_TASK = 3
 _IMAGE_PROCESSING_ERROR_HINTS = (
     "qwen3vlprocessor",
@@ -1682,10 +1687,20 @@ def build_agent_graph(
                             critic_model_id,
                             reserved_tokens=critic_est_tokens,
                         )
-                # Critic NEVER fails over to v-swift; retry v-pro once on 429 if budget allows, else fail-open.
-                if is_429 and attempt == 0:
+                # Critic NEVER fails over to v-swift; retry v-pro once on 429 or transient 5xx/connection error if budget allows, else fail-open.
+                is_transient_critic = (
+                    (
+                        isinstance(exc, (InternalServerError, APIConnectionError))
+                        or (status_code is not None and status_code >= 500)
+                    )
+                    and not isinstance(exc, APITimeoutError)
+                )
+                if (is_429 or is_transient_critic) and attempt == 0:
                     rem_after = time_budget_sec - (time.monotonic() - started_at)
-                    wait_s = _compute_rate_limit_wait(exc, 0, backoff_base_sec, rem_after)
+                    if is_429:
+                        wait_s = _compute_rate_limit_wait(exc, 0, backoff_base_sec, rem_after)
+                    else:
+                        wait_s = min(3.0, max(0.0, rem_after - 20.0)) if backoff_base_sec > 0.0 else 0.0
                     if rem_after > wait_s + 20.0:
                         if wait_s > 0:
                             await asyncio.sleep(wait_s)
@@ -2037,7 +2052,15 @@ def build_agent_graph(
         pro_finish_verify_next_step = False
         switched_from_pro_rate_limit = False
 
-        for _ in range(_MAX_RECOVERY_ACTIONS):
+        is_shared_mode = bool(getattr(rate_limiter, "shared_bucket", False))
+        max_recovery_actions = _SHARED_MAX_RECOVERY_ACTIONS if is_shared_mode else _MAX_RECOVERY_ACTIONS
+        max_rate_limit_retries = _SHARED_MAX_RATE_LIMIT_RETRIES if is_shared_mode else _MAX_RATE_LIMIT_RETRIES
+        max_transient_retries = (
+            _SHARED_MAX_TRANSIENT_RETRIES_PER_MODEL if is_shared_mode else _MAX_TRANSIENT_RETRIES_PER_MODEL
+        )
+        transient_cycles = 0
+
+        for _ in range(max_recovery_actions):
             remaining = time_budget_sec - (time.monotonic() - started_at)
             if remaining <= 5:
                 trajectory.set_stop_reason("time_budget")
@@ -2537,7 +2560,7 @@ def build_agent_graph(
                         }
 
                     remaining = time_budget_sec - (time.monotonic() - started_at)
-                    if rate_limit_attempts < _MAX_RATE_LIMIT_RETRIES and remaining > 20:
+                    if rate_limit_attempts < max_rate_limit_retries and remaining > 20:
                         rate_limit_attempts += 1
                         if rate_limit_attempts >= 2:
                             switched = _pick_rate_limit_switch_candidate(
@@ -2631,7 +2654,7 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    if state["step"] == 0:
+                    if state["step"] == 0 and not is_shared_mode:
                         trajectory.set_stop_reason("infra_error")
                         raise exc
                     stop = "time_budget" if remaining <= 20 else "api_error"
@@ -2713,11 +2736,14 @@ def build_agent_graph(
                             transient_step_override = False
                             continue
 
-                    if transient_attempts < _MAX_TRANSIENT_RETRIES_PER_MODEL and remaining > min_retry_rem:
+                    if transient_attempts < max_transient_retries and remaining > min_retry_rem:
                         wait_s = _retry_after_seconds(exc)
                         if wait_s is None:
                             jitter = random.uniform(0.0, 1.0) if backoff_base_sec > 0 else 0.0
-                            wait_s = backoff_base_sec * (2**transient_attempts) + jitter
+                            wait_s = min(
+                                _TRANSIENT_BACKOFF_CAP_SEC,
+                                backoff_base_sec * (2**transient_attempts) + jitter,
+                            )
                         wait_s = min(wait_s, max(0.0, remaining - min_retry_rem))
                         trajectory.record_error(
                             step=state["step"],
@@ -2764,6 +2790,36 @@ def build_agent_graph(
                         transient_step_override = False
                         continue
 
+                    if (
+                        is_shared_mode
+                        and not is_timeout
+                        and transient_cycles < _SHARED_MAX_TRANSIENT_CYCLES
+                        and remaining > 35.0
+                    ):
+                        transient_cycles += 1
+                        tried_models = {active_model_id}
+                        transient_attempts = 0
+                        cycle_wait = min(15.0, max(0.0, remaining - 25.0)) if backoff_base_sec > 0.0 else 0.0
+                        trajectory.record_error(
+                            step=state["step"],
+                            model=active_model_id,
+                            error_type=f"{error_type}:outage_cycle_{transient_cycles}",
+                            message=f"{error_message} (gateway outage cycle {transient_cycles}/{_SHARED_MAX_TRANSIENT_CYCLES}, sleep {cycle_wait:.1f}s)",
+                            status_code=status_code,
+                            error_code=error_code,
+                            response_id=err_resp_id,
+                        )
+                        if cycle_wait >= 1.0:
+                            trajectory.record_wait(
+                                step=state["step"],
+                                model=active_model_id,
+                                reason="gateway_outage_retry",
+                                wait_sec=cycle_wait,
+                            )
+                        if cycle_wait > 0.0:
+                            await asyncio.sleep(cycle_wait)
+                        continue
+
                     trajectory.record_error(
                         step=state["step"],
                         model=active_model_id,
@@ -2773,7 +2829,7 @@ def build_agent_graph(
                         error_code=error_code,
                         response_id=err_resp_id,
                     )
-                    if state["step"] == 0 and (_is_harbor_retryable_infra_error(exc) or is_upstream_401):
+                    if state["step"] == 0 and not is_shared_mode and (_is_harbor_retryable_infra_error(exc) or is_upstream_401):
                         trajectory.set_stop_reason("infra_error")
                         if is_upstream_401:
                             raise _make_empty_choices_error(
@@ -2820,7 +2876,7 @@ def build_agent_graph(
                 }
 
         if response is None:
-            if last_exc is not None and state["step"] == 0 and _is_harbor_retryable_infra_error(last_exc):
+            if last_exc is not None and state["step"] == 0 and not is_shared_mode and _is_harbor_retryable_infra_error(last_exc):
                 trajectory.set_stop_reason("infra_error")
                 raise last_exc
             remaining_end = time_budget_sec - (time.monotonic() - started_at)

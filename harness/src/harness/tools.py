@@ -125,6 +125,37 @@ def _is_gui_desktop_api_shell_call(command: str) -> bool:
     return bool(command and _GUI_DESKTOP_API_SHELL_RE.search(command))
 
 
+_SQLITE_USAGE_RE = re.compile(
+    r"(?:\bsqlite3\b|\bimport\s+sqlite3\b|\bfrom\s+sqlite3\b|\bsqlite3\.connect\b)",
+    re.IGNORECASE,
+)
+_DB_FILE_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(/[A-Za-z0-9_./-]+\.(?:sqlite3?|db)|[A-Za-z0-9_./-]+\.(?:sqlite3?|db))(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def _is_allowed_gui_db_path(raw_path: str) -> bool:
+    if not raw_path.startswith("/"):
+        return False
+    norm = posixpath.normpath(raw_path)
+    return norm.startswith("/app/files/") or norm.startswith("/tmp/")
+
+
+def _is_gui_db_bypass_command(command: str) -> bool:
+    """Return True if a GUI-task shell command accesses SQLite/DB files outside /app/files/ and /tmp/."""
+    if not command:
+        return False
+    uses_sqlite = bool(_SQLITE_USAGE_RE.search(command))
+    db_paths = _DB_FILE_PATH_RE.findall(command)
+    if not uses_sqlite and not db_paths:
+        return False
+    if db_paths:
+        return any(not _is_allowed_gui_db_path(p) for p in db_paths)
+    # Bare sqlite3 invocation without any explicitly allowed /app/files/ or /tmp/ DB path.
+    return True
+
+
 def _gui_desktop_local_curl_hint(command: str, return_code: int, stdout: str, stderr: str) -> str:
     """Return a concise hint when gui_desktop run_shell tries to curl/fetch a *.local browser app."""
     if not command or not _GUI_DESKTOP_LOCAL_URL_RE.search(command):
@@ -157,7 +188,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "Run a bash command in the container (Python, curl, PDF/Excel tools, GUI API).",
+            "description": "Run a bash command in the container (Python, curl, PDF/Excel tools).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2986,6 +3017,15 @@ class ToolExecutor:
                 ),
                 is_error=True,
             )
+        if self._gui_mode != "none" and _is_gui_db_bypass_command(command):
+            return ToolResult(
+                text=(
+                    "BLOCKED (GUI screen-only rule): Direct SQLite/database access outside "
+                    "/app/files/ and /tmp/ is forbidden on GUI tasks. Read and mutate GUI "
+                    "application state exclusively via gui_screenshot and gui_act."
+                ),
+                is_error=True,
+            )
         probe_block = _check_dummy_probe_mutation(command)
         if probe_block is not None:
             return ToolResult(text=probe_block, is_error=True)
@@ -3083,6 +3123,19 @@ class ToolExecutor:
         os.close(fd)
         tmp_path = Path(tmp_name)
         ext = posixpath.splitext(path)[1].lower()
+        if (
+            self._gui_mode != "none"
+            and ext in (".sqlite", ".sqlite3", ".db")
+            and not _is_allowed_gui_db_path(path)
+        ):
+            tmp_path.unlink(missing_ok=True)
+            return ToolResult(
+                text=(
+                    "BLOCKED (GUI screen-only rule): Direct database file inspection is forbidden on "
+                    "GUI tasks. Interact with the application exclusively via gui_screenshot and gui_act."
+                ),
+                is_error=True,
+            )
         if ext == ".pdf":
             tmp_path.unlink(missing_ok=True)
             return await self._inspect_pdf(path=path, pages="1-6")
