@@ -32,5 +32,9 @@ RUN chmod -R a+rX /harness
 # Enable Round 2 shared-bucket rate limiting (27 RPM / 275K TPM per task, no per-tier 52K pro cap)
 ENV VNPT_RATE_LIMIT_MODE=shared \
     VNPT_OCR_MODELS_DIR=/harness/ocr_models \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    OPENCV_FOR_THREADS_NUM=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
     LITELLM_LOCAL_MODEL_COST_MAP=True \
     PYTHONUNBUFFERED=1
