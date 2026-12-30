@@ -1011,6 +1011,52 @@ def _apply_ctrl_w_guard(
     return guarded, warnings, kept_ctrl_w, was_capped
 
 
+_DROPDOWN_PAUSE_NOTICE = (
+    "Paused after dropdown selection (Down/Up -> Return) before trailing click — "
+    "inspect the visible selected value before submitting."
+)
+_TRAILING_CLICK_TYPES: frozenset[str] = frozenset({"click", "double_click", "triple_click"})
+
+
+def _apply_dropdown_pause_guard(
+    actions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Pause a gui_act batch right after dropdown selection (Down/Up -> Return) if a click follows.
+
+    Prevents blind submit/reject clicks before the agent sees which combobox/select item was chosen.
+    Applies generally to normalized batches (Tkinter ttk.Combobox, GTK/Qt, Web <select>).
+
+    Returns `(guarded_actions, warnings, was_paused)`.
+    """
+    saw_dropdown_nav = False
+    for idx, act in enumerate(actions):
+        atype = str(act.get("type") or "").strip().lower()
+        if atype == "key":
+            keys = act.get("keys")
+            if isinstance(keys, list) and len(keys) == 1:
+                k = str(keys[0]).strip().lower()
+                if k in ("down", "up"):
+                    saw_dropdown_nav = True
+                    continue
+                if k in ("home", "end") and saw_dropdown_nav:
+                    continue
+                if k == "enter" and saw_dropdown_nav:
+                    has_trailing_click = any(
+                        str(later.get("type") or "").strip().lower() in _TRAILING_CLICK_TYPES
+                        for later in actions[idx + 1 :]
+                    )
+                    if has_trailing_click:
+                        return actions[: idx + 1], [_DROPDOWN_PAUSE_NOTICE], True
+                    saw_dropdown_nav = False
+                    continue
+            saw_dropdown_nav = False
+        elif atype == "wait":
+            continue
+        else:
+            saw_dropdown_nav = False
+    return actions, [], False
+
+
 _NON_STATE_CHANGING_ACTION_TYPES: frozenset[str] = frozenset(
     {
         "scroll",
@@ -1976,6 +2022,7 @@ class GuiController:
                 "ctrl_w_capped": False,
                 "ctrl_w_count": self._ctrl_w_count,
                 "trailing_wait_deduped": False,
+                "dropdown_paused": False,
             }
             self._last_action_metadata = dict(meta)
             out_shot = ToolResult(
@@ -2019,6 +2066,10 @@ class GuiController:
             prior_ctrl_w_count=self._ctrl_w_count,
         )
         self._ctrl_w_count += batch_ctrl_w
+
+        guarded_actions, dropdown_warnings, dropdown_paused = _apply_dropdown_pause_guard(guarded_actions)
+        if dropdown_warnings:
+            guard_warnings.extend(dropdown_warnings)
 
         state_changing = is_state_changing_action_batch(guarded_actions)
         has_interactive = any(a.get("type") in INTERACTIVE_ACTION_TYPES for a in guarded_actions)
@@ -2140,6 +2191,7 @@ class GuiController:
             "ctrl_w_capped": ctrl_w_capped,
             "ctrl_w_count": self._ctrl_w_count,
             "trailing_wait_deduped": trailing_wait_deduped,
+            "dropdown_paused": dropdown_paused,
         }
         self._last_action_metadata = dict(meta)
 
