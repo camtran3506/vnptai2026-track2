@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vnpt-track2-harness"
 version = "0.2.0"
-description = "Lightweight token- and rate-limit-efficient single-agent harness for VNPT AI Hackathon 2026 Track 2"
+description = "Lightweight token- and rate-limit-efficient single-agent harness with Hybrid OCR for VNPT AI Hackathon 2026 Track 2"
 requires-python = ">=3.12"
 dependencies = [
     "openai>=1.50",
@@ -15,7 +15,11 @@ dependencies = [
     "opencv-python-headless>=4.9",
     "numpy>=1.26",
     "pypdfium2>=4.30",
+    "pyyaml>=6.0",
 ]
+
+[project.optional-dependencies]
+htr-pth = ["torch>=2.2"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

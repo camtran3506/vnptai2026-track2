@@ -50,6 +50,6 @@ Thumbs.db
 *.zip
 kit/jobs/
 
-# Offline OCR ONNX weights (reproducible via st_osv/scripts/download_ocr_models.py & harness/scripts/download_ocr_models.py)
+# Offline OCR weights (reproducible via st_osv/scripts/download_ocr_models.py & harness/scripts/download_ocr_models.py)
 st_osv/ocr_models/*.onnx
-harness/ocr_models/*.onnx
+harness/ocr_models/

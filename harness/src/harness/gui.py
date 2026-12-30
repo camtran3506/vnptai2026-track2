@@ -4,11 +4,13 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import shlex
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 from harbor.environments.base import BaseEnvironment
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps, ImageStat
@@ -24,6 +26,112 @@ DEFAULT_GUI_MAX_SIDE = 1280
 MAX_ACTIONS_PER_CALL = 60
 RECOMMENDED_MAX_BATCH_ACTIONS = 5
 GUI_DESKTOP_MAX_SCROLL_DELTA = 10
+MIN_CROP_SIDE_PX = 32
+MAX_IMAGE_ASPECT_RATIO = 200.0
+
+
+class InvalidCropError(ValueError):
+    """Raised when a requested crop box falls completely outside or invalidates image bounds."""
+
+
+def _expand_span_in_bounds(lo: int, hi: int, min_span: int, bound: int) -> tuple[int, int]:
+    """Expand [lo, hi] around its center to at least min_span, clamped within [0, bound]."""
+    cur = hi - lo
+    if cur >= min_span or bound <= 0:
+        return lo, hi
+    target = min(bound, min_span)
+    center = (lo + hi) / 2.0
+    new_lo = int(round(center - target / 2.0))
+    new_hi = new_lo + target
+    if new_lo < 0:
+        new_lo = 0
+        new_hi = target
+    elif new_hi > bound:
+        new_hi = bound
+        new_lo = max(0, bound - target)
+    return new_lo, new_hi
+
+
+def apply_safe_crop(
+    img: Image.Image,
+    crop: list[int | float],
+    *,
+    min_side: int = MIN_CROP_SIDE_PX,
+    max_aspect: float = MAX_IMAGE_ASPECT_RATIO,
+) -> tuple[Image.Image, tuple[int, int], tuple[int, int], bool]:
+    """Validate and crop `img` in original pixel coords, expanding thin in-bounds boxes around center.
+
+    Returns (cropped_img, (x1, y1), (crop_w, crop_h), was_adjusted).
+    Raises InvalidCropError when `crop` is empty/inverted or lies completely outside [0, orig_w]x[0, orig_h].
+    """
+    orig_w, orig_h = img.size
+    if orig_w <= 0 or orig_h <= 0:
+        raise InvalidCropError(f"Invalid image dimensions orig={orig_w}x{orig_h}.")
+    if not isinstance(crop, (list, tuple)) or len(crop) != 4:
+        raise InvalidCropError(
+            f"Invalid crop {crop!r}: expected 4 numeric pixel coordinates [x1, y1, x2, y2] "
+            f"for orig={orig_w}x{orig_h}."
+        )
+    for v in crop:
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            raise InvalidCropError(
+                f"Invalid crop value {v!r} in {crop!r}: expected finite pixel coordinates "
+                f"for orig={orig_w}x{orig_h}."
+            )
+    if any(isinstance(v, float) and not v.is_integer() for v in crop) and all(
+        0.0 <= float(v) <= 1.0 for v in crop
+    ):
+        raise InvalidCropError(
+            f"Crop {crop!r} appears to use normalized [0,1] coordinates. "
+            f"Pass ORIGINAL pixel coordinates within 0..{orig_w} (x) and 0..{orig_h} (y)."
+        )
+    rx1, ry1, rx2, ry2 = (int(round(float(v))) for v in crop)
+    if rx2 <= rx1 or ry2 <= ry1 or rx1 >= orig_w or ry1 >= orig_h or rx2 <= 0 or ry2 <= 0:
+        raise InvalidCropError(
+            f"Invalid crop [{rx1},{ry1},{rx2},{ry2}] outside original image bounds "
+            f"orig={orig_w}x{orig_h}. Use pixel coordinates within 0..{orig_w} (x) and 0..{orig_h} (y)."
+        )
+    x1 = max(0, rx1)
+    y1 = max(0, ry1)
+    x2 = min(orig_w, rx2)
+    y2 = min(orig_h, ry2)
+    cw, ch = x2 - x1, y2 - y1
+
+    adj_x1, adj_y1, adj_x2, adj_y2 = x1, y1, x2, y2
+    for _ in range(2):
+        cw, ch = adj_x2 - adj_x1, adj_y2 - adj_y1
+        req_w = max(min_side, math.ceil(ch / max_aspect))
+        req_h = max(min_side, math.ceil(cw / max_aspect))
+        if cw < req_w:
+            adj_x1, adj_x2 = _expand_span_in_bounds(adj_x1, adj_x2, req_w, orig_w)
+        if ch < req_h:
+            adj_y1, adj_y2 = _expand_span_in_bounds(adj_y1, adj_y2, req_h, orig_h)
+
+    adjusted = (adj_x1, adj_y1, adj_x2, adj_y2) != (rx1, ry1, rx2, ry2)
+    return img.crop((adj_x1, adj_y1, adj_x2, adj_y2)), (adj_x1, adj_y1), (adj_x2 - adj_x1, adj_y2 - adj_y1), adjusted
+
+
+def ensure_safe_image_geometry(
+    img: Image.Image,
+    *,
+    min_side: int = MIN_CROP_SIDE_PX,
+    max_aspect: float = MAX_IMAGE_ASPECT_RATIO,
+) -> tuple[Image.Image, bool]:
+    """Pad `img` onto white RGB if either side < min_side or aspect ratio > max_aspect."""
+    w, h = img.size
+    target_w = max(w, min_side, math.ceil(h / max_aspect))
+    target_h = max(h, min_side, math.ceil(w / max_aspect))
+    if target_w == w and target_h == h:
+        return img, False
+    canvas = Image.new("RGB", (target_w, target_h), (255, 255, 255))
+    paste_x = (target_w - w) // 2
+    paste_y = (target_h - h) // 2
+    if img.mode in ("RGBA", "LA", "PA") or (img.mode == "P" and "transparency" in img.info):
+        rgba = img.convert("RGBA")
+        canvas.paste(rgba, (paste_x, paste_y), mask=rgba.split()[3])
+    else:
+        canvas.paste(img.convert("RGB"), (paste_x, paste_y))
+    return canvas, True
 
 VALID_ACTION_TYPES: frozenset[str] = frozenset(
     {
@@ -539,8 +647,14 @@ def _parse_key_tokens(action: dict[str, Any]) -> list[str]:
             if low_raw.startswith(prefix) and len(raw_str) > len(prefix):
                 raw_str = raw_str[len(prefix) :].strip()
                 break
-        if "+" in raw_str:
-            parts = [p.strip() for p in raw_str.split("+") if p.strip()]
+        if raw_str == "+":
+            parts = ["+"]
+        elif "+" in raw_str:
+            trailing_plus = raw_str.endswith("+")
+            trimmed = raw_str[:-1].rstrip().rstrip("+") if trailing_plus else raw_str
+            parts = [p.strip() for p in trimmed.split("+") if p.strip()]
+            if trailing_plus:
+                parts.append("+")
         elif " " in raw_str:
             parts = [p.strip() for p in raw_str.split() if p.strip()]
         elif raw_str:
@@ -897,6 +1011,52 @@ def _apply_ctrl_w_guard(
     return guarded, warnings, kept_ctrl_w, was_capped
 
 
+_DROPDOWN_PAUSE_NOTICE = (
+    "Paused after dropdown selection (Down/Up -> Return) before trailing click — "
+    "inspect the visible selected value before submitting."
+)
+_TRAILING_CLICK_TYPES: frozenset[str] = frozenset({"click", "double_click", "triple_click"})
+
+
+def _apply_dropdown_pause_guard(
+    actions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """Pause a gui_act batch right after dropdown selection (Down/Up -> Return) if a click follows.
+
+    Prevents blind submit/reject clicks before the agent sees which combobox/select item was chosen.
+    Applies generally to normalized batches (Tkinter ttk.Combobox, GTK/Qt, Web <select>).
+
+    Returns `(guarded_actions, warnings, was_paused)`.
+    """
+    saw_dropdown_nav = False
+    for idx, act in enumerate(actions):
+        atype = str(act.get("type") or "").strip().lower()
+        if atype == "key":
+            keys = act.get("keys")
+            if isinstance(keys, list) and len(keys) == 1:
+                k = str(keys[0]).strip().lower()
+                if k in ("down", "up"):
+                    saw_dropdown_nav = True
+                    continue
+                if k in ("home", "end") and saw_dropdown_nav:
+                    continue
+                if k == "enter" and saw_dropdown_nav:
+                    has_trailing_click = any(
+                        str(later.get("type") or "").strip().lower() in _TRAILING_CLICK_TYPES
+                        for later in actions[idx + 1 :]
+                    )
+                    if has_trailing_click:
+                        return actions[: idx + 1], [_DROPDOWN_PAUSE_NOTICE], True
+                    saw_dropdown_nav = False
+                    continue
+            saw_dropdown_nav = False
+        elif atype == "wait":
+            continue
+        else:
+            saw_dropdown_nav = False
+    return actions, [], False
+
+
 _NON_STATE_CHANGING_ACTION_TYPES: frozenset[str] = frozenset(
     {
         "scroll",
@@ -1071,6 +1231,9 @@ X11_KEYSYM = {
     'pageup': 'Page_Up',
     'pagedown': 'Page_Down',
     'insert': 'Insert',
+    '+': 'plus',
+    '=': 'equal',
+    '-': 'minus',
 }
 for _i in range(1, 13):
     X11_KEYSYM[f'f{_i}'] = f'F{_i}'
@@ -1100,22 +1263,33 @@ def send_key(keys_list):
     if not lower_keys:
         return False, 'ERR invalid empty keys'
     x11_keys = [X11_KEYSYM.get(k, k) for k in lower_keys]
+    safe_lower_joined = ['plus' if k == '+' else k for k in lower_keys]
     candidates = [
         ('keys_list', {'type': 'key', 'keys': lower_keys}),
-        ('key_str_lower', {'type': 'key', 'key': '+'.join(lower_keys)}),
+        ('key_str_lower', {'type': 'key', 'key': '+'.join(safe_lower_joined)}),
         ('key_str_x11', {'type': 'key', 'key': '+'.join(x11_keys)}),
         ('keys_list_x11', {'type': 'key', 'keys': x11_keys}),
-        ('keys_str', {'type': 'key', 'keys': '+'.join(lower_keys)}),
-        ('combo', {'type': 'key', 'combo': '+'.join(lower_keys)}),
+        ('keys_str', {'type': 'key', 'keys': '+'.join(safe_lower_joined)}),
+        ('combo', {'type': 'key', 'combo': '+'.join(safe_lower_joined)}),
     ]
     if active_key_mode:
         candidates.sort(key=lambda pair: 0 if pair[0] == active_key_mode else 1)
+    if any(k in ('+', 'plus') for k in lower_keys):
+        eq_keys = ['equal' if k in ('+', 'plus') else k for k in lower_keys]
+        eq_sym_keys = ['=' if k in ('+', 'plus') else k for k in lower_keys]
+        candidates.extend([
+            ('fallback_eq_list', {'type': 'key', 'keys': eq_keys}),
+            ('fallback_eq_str', {'type': 'key', 'key': '+'.join(eq_keys)}),
+            ('fallback_eq_sym_list', {'type': 'key', 'keys': eq_sym_keys}),
+            ('fallback_eq_sym_str', {'type': 'key', 'key': '+'.join(eq_sym_keys)}),
+        ])
 
     last_err = ''
     for mode, body in candidates:
         ok, status, is_4xx, err = post_action(body)
         if ok:
-            active_key_mode = mode
+            if not mode.startswith('fallback_'):
+                active_key_mode = mode
             return True, str(status)
         last_err = err
         if not is_4xx:
@@ -1140,7 +1314,17 @@ for idx, act in enumerate(actions):
     if atype == 'key':
         keys_list = act.get('keys') or []
         if isinstance(keys_list, str):
-            keys_list = [p.strip() for p in keys_list.split('+') if p.strip()]
+            raw_k = keys_list.strip()
+            if raw_k == '+':
+                keys_list = ['+']
+            elif '+' in raw_k:
+                tp = raw_k.endswith('+')
+                tr = raw_k[:-1].rstrip().rstrip('+') if tp else raw_k
+                keys_list = [p.strip() for p in tr.split('+') if p.strip()]
+                if tp:
+                    keys_list.append('+')
+            else:
+                keys_list = [raw_k] if raw_k else []
         ok, info = send_key(keys_list)
         results.append(f'#{idx}:key->' + info)
         if not ok:
@@ -1276,7 +1460,8 @@ for idx, act in enumerate(actions):
         failed = True
         break
 
-time.sleep(wait_after_ms / 1000.0)
+if wait_after_ms > 0:
+    time.sleep(wait_after_ms / 1000.0)
 print(json.dumps({'ok': not failed, 'results': results, 'key_mode': active_key_mode}))
 if failed:
     sys.exit(1)
@@ -1336,8 +1521,17 @@ def norm_key(act):
     if isinstance(raw_keys, list):
         parts = [str(p).strip() for p in raw_keys if str(p).strip()]
     else:
-        k = str(act.get('key', '') or raw_keys or '')
-        parts = [p.strip() for p in k.split('+') if p.strip()]
+        k = str(act.get('key', '') or raw_keys or '').strip()
+        if k == '+':
+            parts = ['+']
+        elif '+' in k:
+            tp = k.endswith('+')
+            tr = k[:-1].rstrip().rstrip('+') if tp else k
+            parts = [p.strip() for p in tr.split('+') if p.strip()]
+            if tp:
+                parts.append('+')
+        else:
+            parts = [k] if k else []
     out = []
     for p in parts:
         out.append(KEY_MAP.get(p.lower(), p))
@@ -1437,9 +1631,12 @@ for idx, act in enumerate(actions):
                 if r.returncode == 0:
                     time.sleep(0.03)
                     r = run(['xdotool', 'click', '1'])
-                    time.sleep(0.04)
+                    time.sleep(0.06)
             if r is None or r.returncode == 0:
-                for _ck in ('End', 'shift+Home', 'BackSpace', 'ctrl+slash', 'BackSpace'):
+                for _ck in (
+                    'Home', 'ctrl+k', 'End', 'ctrl+u', 'ctrl+slash', 'BackSpace', 'ctrl+a', 'BackSpace',
+                    'End', 'shift+Home', 'BackSpace', 'Home', 'shift+End', 'BackSpace',
+                ):
                     r = run(['xdotool', 'key', '--clearmodifiers', _ck])
                     if r.returncode != 0:
                         break
@@ -1508,7 +1705,8 @@ for idx, act in enumerate(actions):
         failed = True
         break
 
-time.sleep(wait_after_ms / 1000.0)
+if wait_after_ms > 0:
+    time.sleep(wait_after_ms / 1000.0)
 print(json.dumps({'ok': not failed, 'results': results, 'warnings': warnings}))
 if failed:
     sys.exit(1)
@@ -1687,15 +1885,11 @@ class GuiController:
                 crop_info = ""
 
                 if crop is not None:
-                    x1, y1, x2, y2 = (int(round(v)) for v in crop)
-                    x1 = max(0, min(x1, orig_w - 1))
-                    y1 = max(0, min(y1, orig_h - 1))
-                    x2 = max(x1 + 1, min(x2, orig_w))
-                    y2 = max(y1 + 1, min(y2, orig_h))
-                    img = img.crop((x1, y1, x2, y2))
-                    crop_origin = (x1, y1)
-                    crop_size = (x2 - x1, y2 - y1)
-                    crop_info = f", cropped=[{x1},{y1},{x2},{y2}]"
+                    img, crop_origin, crop_size, adjusted = apply_safe_crop(img, crop)
+                    x1, y1 = crop_origin
+                    x2, y2 = x1 + crop_size[0], y1 + crop_size[1]
+                    adj_tag = " (crop_adjusted)" if adjusted else ""
+                    crop_info = f", cropped=[{x1},{y1},{x2},{y2}]{adj_tag}"
 
                 cur_w, cur_h = img.size
                 if max(cur_w, cur_h) > max_side:
@@ -1712,6 +1906,10 @@ class GuiController:
                         crop_size=crop_size,
                         last_click_xy=self._last_click_xy,
                     )
+
+                img, was_padded = ensure_safe_image_geometry(img)
+                if was_padded:
+                    crop_info += f", padded_to={img.width}x{img.height}"
 
                 final_w, final_h = img.size
                 data_uri, mime, nbytes = _encode_pil_image(img)
@@ -1737,6 +1935,11 @@ class GuiController:
                 image_data_uri=data_uri,
                 image_path=GUI_SCREENSHOT_PATH,
             )
+        except InvalidCropError as exc:
+            return ToolResult(
+                text=f"InvalidCropError: {exc}",
+                is_error=True,
+            )
         except Exception as exc:
             return ToolResult(
                 text=f"Error loading {self._gui_mode} screenshot: {exc}",
@@ -1750,7 +1953,7 @@ class GuiController:
         *,
         actions: list[dict[str, Any]] | dict[str, Any] | None = None,
         action: dict[str, Any] | None = None,
-        wait_after_ms: int = 700,
+        wait_after_ms: int | None = None,
         crop: list[int | float] | None = None,
         grid: bool = True,
         max_side: int = DEFAULT_GUI_MAX_SIDE,
@@ -1794,7 +1997,9 @@ class GuiController:
                 is_error=True,
             )
 
-        wait_clamped = max(100, min(int(wait_after_ms), 5000))
+        explicit_wait_after_ms = wait_after_ms is not None
+        raw_wait_ms = 700 if wait_after_ms is None else int(wait_after_ms)
+        wait_clamped = max(100, min(raw_wait_ms, 5000))
 
         try:
             unpacked = [_unpack_xy_pairs(a) for a in raw_actions]
@@ -1816,6 +2021,8 @@ class GuiController:
                 "state_changing": False,
                 "ctrl_w_capped": False,
                 "ctrl_w_count": self._ctrl_w_count,
+                "trailing_wait_deduped": False,
+                "dropdown_paused": False,
             }
             self._last_action_metadata = dict(meta)
             out_shot = ToolResult(
@@ -1837,11 +2044,32 @@ class GuiController:
                 is_error=True,
             )
 
+        if self._gui_mode == "gui_desktop":
+            for a in norm_actions:
+                if a.get("type") == "navigate":
+                    nav_url = str(a.get("url") or "").strip()
+                    parsed_url = urlparse(nav_url if "://" in nav_url else f"http://{nav_url}")
+                    nav_host = (parsed_url.hostname or "").strip().lower()
+                    nav_port = parsed_url.port
+                    if nav_host == "gui.local" or (nav_host in ("localhost", "127.0.0.1") and nav_port == 8000):
+                        return ToolResult(
+                            text=(
+                                f"Error: refused navigate to {nav_url!r} — http://gui.local:8000 "
+                                "(port 8000) is the desktop screenshot/action API server, NOT the web app. "
+                                "Stay on the web app URL shown in Chromium's address bar."
+                            ),
+                            is_error=True,
+                        )
+
         guarded_actions, guard_warnings, batch_ctrl_w, ctrl_w_capped = _apply_ctrl_w_guard(
             norm_actions,
             prior_ctrl_w_count=self._ctrl_w_count,
         )
         self._ctrl_w_count += batch_ctrl_w
+
+        guarded_actions, dropdown_warnings, dropdown_paused = _apply_dropdown_pause_guard(guarded_actions)
+        if dropdown_warnings:
+            guard_warnings.extend(dropdown_warnings)
 
         state_changing = is_state_changing_action_batch(guarded_actions)
         has_interactive = any(a.get("type") in INTERACTIVE_ACTION_TYPES for a in guarded_actions)
@@ -1860,9 +2088,17 @@ class GuiController:
         if batch_click_xy is not None:
             self._last_click_xy = batch_click_xy
 
+        ends_with_explicit_wait = (
+            bool(guarded_actions)
+            and guarded_actions[-1].get("type") == "wait"
+            and float(guarded_actions[-1].get("seconds") or 0.0) > 0.0
+        )
+        trailing_wait_deduped = ends_with_explicit_wait and not explicit_wait_after_ms
+        effective_wait_after_ms = 0 if trailing_wait_deduped else wait_clamped
+
         payload_obj: dict[str, Any] = {
             "actions": guarded_actions,
-            "wait_after_ms": wait_clamped,
+            "wait_after_ms": effective_wait_after_ms,
         }
         if self._gui_mode == "gui_desktop" and self._desktop_key_mode:
             payload_obj["preferred_key_mode"] = self._desktop_key_mode
@@ -1873,7 +2109,20 @@ class GuiController:
 
         runner = _DESKTOP_ACTION_RUNNER if self._gui_mode == "gui_desktop" else _X11_ACTION_RUNNER
         cmd = f"ACTIONS_B64={shlex.quote(payload_b64)} python3 - <<'PY'\n{runner}\nPY"
-        exec_timeout = max(30, min(150, 15 + len(guarded_actions) * 3 + (wait_clamped // 1000)))
+        explicit_wait_s = math.ceil(
+            sum(
+                float(a.get("seconds") or 0.0)
+                for a in guarded_actions
+                if a.get("type") == "wait"
+            )
+        )
+        exec_timeout = max(
+            30,
+            min(
+                150,
+                15 + len(guarded_actions) * 3 + explicit_wait_s + (effective_wait_after_ms // 1000),
+            ),
+        )
         res = await self._env.exec(command=cmd, timeout_sec=exec_timeout)
 
         action_ok = res.return_code == 0
@@ -1941,6 +2190,8 @@ class GuiController:
             "state_changing": state_changing,
             "ctrl_w_capped": ctrl_w_capped,
             "ctrl_w_count": self._ctrl_w_count,
+            "trailing_wait_deduped": trailing_wait_deduped,
+            "dropdown_paused": dropdown_paused,
         }
         self._last_action_metadata = dict(meta)
 

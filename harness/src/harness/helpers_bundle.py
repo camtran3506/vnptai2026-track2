@@ -428,10 +428,20 @@ def write_xlsx_cells(
     """Update targeted cells in an OOXML .xlsx preserving untouched sheets/styles/rels verbatim."""
     src = Path(src_path)
     dst = Path(dst_path)
+    if not src.is_file() or not zipfile.is_zipfile(src):
+        raise ValueError(
+            f"{src} is not a valid .xlsx workbook (missing xl/workbook.xml). "
+            "Pass an existing template .xlsx as src_path."
+        )
     dst.parent.mkdir(parents=True, exist_ok=True)
     norm_updates = _normalize_updates(updates)
 
     with zipfile.ZipFile(src, "r") as zin:
+        if "xl/workbook.xml" not in zin.namelist():
+            raise ValueError(
+                f"{src} is not a valid .xlsx workbook (missing xl/workbook.xml). "
+                "Pass an existing template .xlsx as src_path."
+            )
         sheets = _read_workbook_sheets(zin)
         target_xml_path: str | None = None
         if isinstance(sheet, int):
@@ -601,6 +611,17 @@ def _resolve_default_cookie(cookie: str | None, headers: dict[str, str] | None) 
     return None
 
 
+def _normalize_url(url: str) -> str:
+    """Percent-encode non-ASCII/space characters in path, query, and fragment preserving ASCII case."""
+    parts = urllib.parse.urlsplit(str(url))
+    safe_path = "/%:@!$&'()*+,;=-._~"
+    safe_qf = "/%:@!$&'()*+,;=?-._~"
+    path = urllib.parse.quote(parts.path, safe=safe_path)
+    query = urllib.parse.quote(parts.query, safe=safe_qf)
+    fragment = urllib.parse.quote(parts.fragment, safe=safe_qf)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
+
+
 def http_get(
     url: str,
     cookie: str | None = None,
@@ -609,13 +630,14 @@ def http_get(
     raise_for_status: bool = True,
 ) -> dict[str, Any]:
     """Perform an HTTP GET request preserving exact URL case (auto-loads /app/.session when cookie=None)."""
+    norm_url = _normalize_url(url)
     req_headers: dict[str, str] = {"User-Agent": "track2-helpers/2.0"}
     eff_cookie = _resolve_default_cookie(cookie, headers)
     if eff_cookie:
         req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    req = urllib.request.Request(norm_url, headers=req_headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
@@ -635,48 +657,115 @@ def http_get(
             raise RuntimeError(f"HTTP GET {exc.code} for {url}: {body[:300]}") from exc
         return {
             "status": int(exc.code),
-            "url": exc.geturl() or url,
+            "url": exc.geturl() or norm_url,
             "headers": resp_headers,
             "body": body,
         }
 
 
+def _detect_2step_confirm_form(body: str) -> str | None:
+    """Return confirmation title if an HTTP 200 HTML response is a 2-step POST confirmation form."""
+    if not body:
+        return None
+    if not re.search(r"<form\b[^>]*method\s*=\s*['\"]?post['\"]?", body, re.IGNORECASE):
+        return None
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+    title_txt = re.sub(r"\s+", " ", html.unescape(m_title.group(1))).strip() if m_title else ""
+    title_l = title_txt.lower()
+    if any(tok in title_l for tok in ("xác nhận", "xac nhan", "confirm")):
+        return title_txt or "confirmation form"
+    body_l = body.lower()
+    has_confirm_word = any(
+        tok in body_l for tok in ("xác nhận thao tác", "xác nhận", "confirm")
+    )
+    has_hidden_confirm = bool(
+        re.search(
+            r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?[^>]*name\s*=\s*['\"]?(?:[^'\">]*(?:confirm|xac_nhan|xac-nhan|csrf|token|buoc|step))",
+            body,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    if has_confirm_word and has_hidden_confirm:
+        return title_txt or "confirmation form"
+    return None
+
+
 def http_post(
     url: str,
     data: Any = None,
-    content_type: str = "application/x-www-form-urlencoded",
+    content_type: str | None = None,
     cookie: str | None = None,
     timeout: int = 20,
     headers: dict[str, str] | None = None,
     raise_for_status: bool = True,
+    json_data: Any = None,
 ) -> dict[str, Any]:
     """Perform an HTTP POST request with UTF-8 form or JSON body encoding."""
+    norm_url = _normalize_url(url)
+    if json_data is not None and data is None:
+        data = json_data
+
+    header_ct: str | None = None
+    if headers:
+        for hk, hv in headers.items():
+            if hk.lower() == "content-type":
+                header_ct = str(hv)
+                break
+
+    if header_ct is not None:
+        eff_ct = header_ct
+    elif content_type is not None:
+        eff_ct = content_type
+    elif (
+        json_data is not None
+        or "/api/" in norm_url.lower()
+        or isinstance(data, list)
+        or (isinstance(data, dict) and any(isinstance(v, (dict, list)) for v in data.values()))
+    ):
+        eff_ct = "application/json; charset=utf-8"
+    else:
+        eff_ct = "application/x-www-form-urlencoded"
+
     if data is None:
         payload = b""
     elif isinstance(data, (bytes, bytearray)):
         payload = bytes(data)
-    elif "json" in content_type.lower() and not isinstance(data, str):
+    elif "json" in eff_ct.lower() and not isinstance(data, str):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
     elif isinstance(data, dict):
         payload = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
     else:
         payload = str(data).encode("utf-8")
 
-    req_headers: dict[str, str] = {
-        "User-Agent": "track2-helpers/2.0",
-        "Content-Type": content_type,
-    }
+    req_headers: dict[str, str] = {"User-Agent": "track2-helpers/2.0"}
+    if header_ct is None:
+        req_headers["Content-Type"] = eff_ct
     eff_cookie = _resolve_default_cookie(cookie, headers)
     if eff_cookie:
         req_headers["Cookie"] = eff_cookie
     if headers:
         req_headers.update(headers)
-    req = urllib.request.Request(url, data=payload, headers=req_headers, method="POST")
+    req = urllib.request.Request(norm_url, data=payload, headers=req_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
             resp_headers = dict(resp.headers.items())
             body = _decode_http_body(raw, resp_headers)
+            if int(resp.status) == 200 and body:
+                confirm_title = _detect_2step_confirm_form(body)
+                if confirm_title:
+                    import sys as _sys
+
+                    _sys.stderr.write(
+                        f"[kit_helpers WARNING] POST {norm_url} returned HTTP 200 with a 2-step confirmation form "
+                        f"({confirm_title!r}) — action is NOT committed yet! Parse resp['body'] with kh.parse_html(...) "
+                        "and submit the confirmation form.\n"
+                    )
             return {
                 "status": int(resp.status),
                 "url": resp.geturl(),
@@ -691,7 +780,7 @@ def http_post(
             raise RuntimeError(f"HTTP POST {exc.code} for {url}: {body[:300]}") from exc
         return {
             "status": int(exc.code),
-            "url": exc.geturl() or url,
+            "url": exc.geturl() or norm_url,
             "headers": resp_headers,
             "body": body,
         }
@@ -1132,8 +1221,12 @@ def _decode_vni(raw: bytes) -> str:
     return unicodedata.normalize("NFC", txt)
 
 
-def detect_vietnamese_encoding(raw: bytes) -> dict[str, Any]:
-    """Detect encoding of raw bytes: UTF-8, UTF-8-SIG, UTF-16, CP1258, TCVN3, VNI, or CP1252."""
+def detect_vietnamese_encoding(raw: bytes | str) -> dict[str, Any]:
+    """Detect encoding of raw bytes (or already-decoded str): UTF-8, UTF-8-SIG, UTF-16, CP1258, TCVN3, VNI, or CP1252."""
+    if isinstance(raw, str):
+        if not _VN_DIACRITIC_RE.search(raw) and len(_VNI_MARKER_RE.findall(raw)) >= 3:
+            return {"encoding": "vni", "confidence": 0.8}
+        return {"encoding": "utf-8", "confidence": 1.0}
     if raw.startswith(b"\xef\xbb\xbf"):
         return {"encoding": "utf-8-sig", "confidence": 1.0}
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):

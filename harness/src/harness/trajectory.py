@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -255,7 +256,35 @@ class TrajectoryLogger:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(payload)
-            os.replace(tmp_name, self._path)
+            last_err: OSError | None = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_name, self._path)
+                    return
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.02 * (attempt + 1))
+                except OSError as exc:
+                    # Windows sharing violation (WinError 32) / transient lock.
+                    if getattr(exc, "winerror", None) in (5, 32):
+                        last_err = exc
+                        time.sleep(0.02 * (attempt + 1))
+                    else:
+                        raise
+            # Fallback: remove temp file and write directly in case atomic replace is blocked.
+            Path(tmp_name).unlink(missing_ok=True)
+            for attempt in range(3):
+                try:
+                    self._path.write_text(payload, encoding="utf-8")
+                    return
+                except OSError as exc:
+                    if isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32):
+                        last_err = exc
+                        time.sleep(0.05 * (attempt + 1))
+                    else:
+                        raise
+            if last_err is not None:
+                raise last_err
         except Exception:
             Path(tmp_name).unlink(missing_ok=True)
             raise
@@ -504,7 +533,8 @@ def is_protected_policy_message(
         tool_name = str(fn.get("name") or "").strip().lower()
         raw_args = str(fn.get("arguments") or "")
         if tool_name and tool_name not in _POLICY_READ_TOOLS:
-            return False
+            if not (tool_name == "write_file" and "facts.md" in raw_args.lower()):
+                return False
 
     text = _extract_tool_text(msg)
     if not text.strip():
@@ -771,10 +801,23 @@ def compact_messages(
 
     # Tier 2: Aggressive compaction under soft/hard token ceiling.
     if gui_mode and not force:
-        target_tokens = int(soft_limit * 0.65)
+        target_tokens = int(soft_limit * 0.72)
         # In GUI mode, observed_cpt from last_prompt_tokens includes ~1K image tokens + tool schemas;
-        # cap observed_cpt at 2.5 so Tier 2 drops enough older GUI turns to bring real prompts <= ~8-9K tokens!
-        target_chars = int(target_tokens * min(observed_cpt, 2.5))
+        # cap observed_cpt at 2.5 and floor at header + kept screenshot + recent turn buffer so
+        # soft compaction NEVER wipes recent turns or strips the active screenshot.
+        base_target_chars = int(target_tokens * min(observed_cpt, 2.5))
+        kept_img_chars = (
+            8_000
+            if groups
+            and any(
+                isinstance(m.get("content"), list)
+                and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+                for m in groups[-1]
+            )
+            else 0
+        )
+        gui_floor_chars = _estimate_chars(header) + kept_img_chars + 4_500
+        target_chars = max(base_target_chars, gui_floor_chars)
     else:
         target_tokens = int(effective_limit * 0.45) if force else int(soft_limit * 0.65)
         target_chars = int(target_tokens * observed_cpt)
@@ -804,7 +847,11 @@ def compact_messages(
     rebuilt = _rebuild(with_note=False)
     dropped = 0
     pinned_first = False
-    min_keep = 1 if force else min(2, len(groups))
+    min_keep = (
+        min(4, len(groups))
+        if (gui_mode and not force)
+        else (1 if force else min(2, len(groups)))
+    )
     while len(groups) > min_keep and ((force and dropped == 0) or _estimate_chars(rebuilt) > target_chars):
         droppable_end = len(groups) - min_keep
         drop_idx: int | None = None
@@ -830,21 +877,24 @@ def compact_messages(
         rebuilt = _rebuild(with_note=True, pinned_first=pinned_first)
 
     # Pass 3: last resort when still over target or force=True made no change yet.
+    # On soft compaction (force=False), NEVER touch the latest turn group so the active
+    # screenshot and tool output are preserved intact.
+    pass3_groups = groups if force else groups[:-1]
     rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
-        for g in groups:
+        for g in pass3_groups:
             for msg in g:
                 if _truncate_tool_message(msg, limit=OLD_TOOL_RESULT_COMPACT_CHARS):
                     changed = True
         rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
-        for g in groups:
+        for g in pass3_groups:
             for msg in g:
                 if _strip_images_in_message(msg):
                     changed = True
         rebuilt = _rebuild(with_note=(dropped > 0), pinned_first=pinned_first)
     if _estimate_chars(rebuilt) > target_chars or (force and not changed):
-        for g in groups:
+        for g in pass3_groups:
             for msg in g:
                 if _truncate_tool_message(msg, limit=300):
                     changed = True

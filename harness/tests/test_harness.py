@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 from openai import (
@@ -327,6 +328,41 @@ class TestTrajectoryAndCompaction(unittest.TestCase):
             raw = (logs_dir / "trajectory.json").read_text(encoding="utf-8")
             self.assertNotIn(secret, raw)
             self.assertIn("[REDACTED]", raw)
+
+    def test_trajectory_flush_retries_and_falls_back_on_permission_error(self) -> None:
+        real_replace = os.replace
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp)
+            logger = TrajectoryLogger(logs_dir, {"model": "vnptai-hackathon-2026/v-swift"})
+
+            # Case 1: transient PermissionError resolves on retry.
+            attempts = 0
+
+            def _flaky_replace(src, dst):
+                nonlocal attempts
+                attempts += 1
+                if attempts <= 2:
+                    raise PermissionError("locked by AV")
+                return real_replace(src, dst)
+
+            with patch("harness.trajectory.os.replace", side_effect=_flaky_replace), patch(
+                "harness.trajectory.time.sleep"
+            ):
+                logger.set_stop_reason("retry_ok")
+            self.assertEqual(attempts, 3)
+            data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "retry_ok")
+
+            # Case 2: persistent PermissionError triggers direct-write fallback.
+            with patch(
+                "harness.trajectory.os.replace",
+                side_effect=PermissionError("always locked"),
+            ), patch("harness.trajectory.time.sleep"):
+                logger.set_stop_reason("fallback_ok")
+            data2 = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(data2["stop_reason"], "fallback_ok")
+            # No stray .traj_*.tmp files left behind.
+            self.assertEqual(list(logs_dir.glob(".traj_*.tmp")), [])
 
     def test_compaction_single_huge_group_force(self) -> None:
         msgs = [
@@ -1531,6 +1567,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 _make_response(tool_calls=[c2], finish_reason="tool_calls"),
                 _make_response(tool_calls=[shot_tc], finish_reason="tool_calls"),
                 _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
+                _make_response(tool_calls=[_make_finish_tc()], finish_reason="tool_calls"),
             ]
         )
         fc2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cm2)))
@@ -1687,7 +1724,7 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
                 tool_choice="auto",
                 max_steps=10,
                 time_budget_sec=520,
-                started_at=time.monotonic() - 400,  # ~120s left (>100s timeout check)
+                started_at=time.monotonic() - 200,  # ~320s left (early-budget full 100s timeout check)
                 request_timeout_sec=100,
                 backoff_base_sec=0.0,
                 escalation_model=("vnptai-hackathon-2026/v-pro", "v-pro"),
@@ -1703,15 +1740,19 @@ class TestCompetitionCeilingsAndUnlimitedSteps(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(create_mock.call_args_list[1].kwargs["reasoning_effort"], "low")
             self.assertEqual(create_mock.call_args_list[1].kwargs["max_tokens"], 12288)
             self.assertGreater(create_mock.call_args_list[1].kwargs["timeout"], 80.0)
-            # Call 2, 3, 4: back on v-swift off, max_tokens=8192
-            for idx in (2, 3, 4):
+            # Call 2, 3: back on v-swift off, max_tokens=8192
+            for idx in (2, 3):
                 self.assertEqual(create_mock.call_args_list[idx].kwargs["model"], "vnptai-hackathon-2026/v-swift")
                 self.assertNotIn("reasoning_effort", create_mock.call_args_list[idx].kwargs)
                 self.assertEqual(create_mock.call_args_list[idx].kwargs["max_tokens"], 8192)
-            # Logged exactly one vision_boost event AND injected transcribe-all notice
+            # Call 4: source montage (/app/a.png, /app/b.png) now boosts to v-pro(low) per D14a
+            self.assertEqual(create_mock.call_args_list[4].kwargs["model"], "vnptai-hackathon-2026/v-pro")
+            self.assertEqual(create_mock.call_args_list[4].kwargs["reasoning_effort"], "low")
+            self.assertEqual(create_mock.call_args_list[4].kwargs["max_tokens"], 12288)
+            # Logged two vision_boost events (single /app image + /app source montage)
             traj_data = json.loads((logs_dir / "trajectory.json").read_text(encoding="utf-8"))
             boost_events = [s for s in traj_data["steps"] if s.get("error_type") == "vision_boost"]
-            self.assertEqual(len(boost_events), 1)
+            self.assertEqual(len(boost_events), 2)
             step0_out = traj_data["steps"][0]["tool_results"][0]["output"]
             self.assertIn("Image loaded — transcribe ALL", step0_out)
 

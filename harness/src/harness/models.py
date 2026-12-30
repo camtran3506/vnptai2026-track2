@@ -25,7 +25,9 @@ VALID_STEP_ROLES: frozenset[str] = frozenset(
     }
 )
 BULK_PROMPT_TOKEN_THRESHOLD = 32_000
-ROUTINE_SWIFT_MAX_WAIT_SEC = 2.0
+ROUTINE_SWIFT_MAX_WAIT_SEC = 6.0
+GUI_PRO_MAX_WAIT_SEC = 10.0
+PRO_ROLE_MAX_WAIT_SEC = 15.0
 ROUTINE_SWIFT_MIN_HEADROOM_TOKENS = 6_000
 
 MODEL_CONTEXT_LIMITS: dict[str, int] = {
@@ -471,6 +473,7 @@ def select_model_for_role(
 
     tokens_est = max(1, int(est_tokens))
     prompt_tok = max(0, int(prompt_tokens))
+    is_shared_bucket = bool(getattr(rate_limiter, "shared_bucket", False))
 
     def _wait(pair: tuple[str, str] | None) -> float:
         if pair is None or rate_limiter is None or not hasattr(rate_limiter, "wait_needed"):
@@ -508,14 +511,48 @@ def select_model_for_role(
         allow_failover_to_swift = False
         prefer_wait_over_degrade = True
         routing_reason = f"critic:strict_pro_{critic_reasoning}"
-    elif role in ("gui_grounding", "logic_synthesis", "pre_mutation_check"):
-        allow_deescalate = False
-        allow_failover_to_swift = False
+    elif role == "gui_grounding":
+        allow_deescalate = True
+        allow_failover_to_swift = True
+        prefer_wait_over_degrade = False
+        if roster.pro is not None:
+            pro_wait = _wait(roster.pro)
+            if (
+                not is_shared_bucket
+                and pro_wait > GUI_PRO_MAX_WAIT_SEC
+                and roster.swift is not None
+                and _wait(roster.swift) + 2.0 < pro_wait
+            ):
+                chosen = roster.swift
+                reasoning = "off"
+                routing_reason = "gui_grounding:pro_congested_fallback_swift"
+            else:
+                chosen = roster.pro
+                reasoning = "low"
+                routing_reason = "gui_grounding:pro_low"
+        else:
+            chosen = roster.swift or _fallback_pair()
+            reasoning = "off"
+            routing_reason = "gui_grounding:no_pro_in_roster"
+    elif role in ("logic_synthesis", "pre_mutation_check"):
+        allow_deescalate = True
+        allow_failover_to_swift = True
         prefer_wait_over_degrade = True
         if roster.pro is not None:
-            chosen = roster.pro
-            reasoning = "low"
-            routing_reason = f"{role}:pro_low"
+            pro_wait = _wait(roster.pro)
+            if (
+                not is_shared_bucket
+                and pro_wait > PRO_ROLE_MAX_WAIT_SEC
+                and roster.swift is not None
+                and _wait(roster.swift) + 3.0 < pro_wait
+            ):
+                chosen = roster.swift
+                reasoning = "off"
+                routing_reason = f"{role}:pro_congested_fallback_swift"
+            else:
+                chosen = roster.pro
+                reasoning = "low"
+                routing_reason = f"{role}:pro_low"
         else:
             chosen = roster.swift or _fallback_pair()
             reasoning = "off"
@@ -524,7 +561,8 @@ def select_model_for_role(
         if roster.flash is not None:
             flash_wait = _wait(roster.flash)
             if (
-                prompt_tok <= BULK_PROMPT_TOKEN_THRESHOLD
+                not is_shared_bucket
+                and prompt_tok <= BULK_PROMPT_TOKEN_THRESHOLD
                 and flash_wait > 6.0
                 and roster.swift is not None
                 and _wait(roster.swift) <= swift_max_wait_sec
@@ -557,8 +595,11 @@ def select_model_for_role(
             swift_wait = _wait(roster.swift)
             swift_headroom = _headroom(roster.swift)
             swift_tight = (
-                swift_wait > swift_max_wait_sec
-                or swift_headroom < max(tokens_est, ROUTINE_SWIFT_MIN_HEADROOM_TOKENS)
+                not is_shared_bucket
+                and (
+                    swift_wait > swift_max_wait_sec
+                    or swift_headroom < max(tokens_est, ROUTINE_SWIFT_MIN_HEADROOM_TOKENS)
+                )
             )
             if swift_tight and roster.flash is not None:
                 flash_wait = _wait(roster.flash)

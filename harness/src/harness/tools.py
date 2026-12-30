@@ -5,8 +5,10 @@ import asyncio
 import base64
 import concurrent.futures
 import fnmatch
+import hashlib
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -29,12 +31,16 @@ from .gui import (
     MAX_ACTIONS_PER_CALL,
     VALID_ACTION_TYPES,
     GuiController,
+    InvalidCropError,
     _encode_pil_image,
     _load_label_font,
+    apply_safe_crop,
     draw_coordinate_grid,
+    ensure_safe_image_geometry,
 )
 from .ocr import (
     OCRResult,
+    _PDFIUM_LOCK,
     get_ocr_engine,
     is_ocr_available,
     ocr_pdf_async,
@@ -54,6 +60,7 @@ MAX_STDERR_CHARS = 2_000
 MAX_PNG_BYTES = 300_000
 DEFAULT_IMAGE_MAX_SIDE = 1024
 DEFAULT_GRID_MAX_SIDE = 1600
+MAX_OCR_PAGE_CACHE_ENTRIES = 500
 MAX_CONTACT_SHEET_ITEMS = 6
 MAX_PDF_RENDER_PAGES = 16
 MAX_PDF_BATCH_FILES = 16
@@ -70,6 +77,68 @@ MAX_AUTO_OCR_BATCH_PDF_PAGES = 15
 _OCR_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 )
+_OCR_SUPPORTED_EXTENSIONS: frozenset[str] = _OCR_IMAGE_EXTENSIONS | {".pdf"}
+_OCR_NON_VISUAL_TEXT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".txt",
+        ".md",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".jsonl",
+        ".xml",
+        ".html",
+        ".htm",
+        ".log",
+        ".yaml",
+        ".yml",
+        ".py",
+        ".sh",
+        ".docx",
+        ".xlsx",
+        ".xlsm",
+    }
+)
+_GUI_DESKTOP_API_SHELL_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b|\burllib\b|\brequests\b|\bhttp_get\b|\bhttp_post\b|\bhttpx\b)"
+    r"[^\n]*(?:gui\.local\s*:\s*8000|(?:localhost|127\.0\.0\.1)\s*:\s*8000/v1/)",
+    re.IGNORECASE,
+)
+_GUI_DESKTOP_LOCAL_URL_RE = re.compile(
+    r"(?:\b(?:curl|wget)\b|\burllib\b|\brequests\b|\bhttp_get\b|\bhttp_post\b|\bhttpx\b)"
+    r"[^\n]*https?://[A-Za-z0-9_.-]+\.local\b",
+    re.IGNORECASE,
+)
+_GUI_DESKTOP_NET_ERR_HINTS: tuple[str, ...] = (
+    "could not resolve host",
+    "connection refused",
+    "name or service not known",
+    "failed to connect",
+    "cannot open",
+    "temporary failure in name resolution",
+    "no such file or directory",
+)
+
+
+def _is_gui_desktop_api_shell_call(command: str) -> bool:
+    """Return True if a shell command calls the gui.local:8000 desktop wrapper API directly."""
+    return bool(command and _GUI_DESKTOP_API_SHELL_RE.search(command))
+
+
+def _gui_desktop_local_curl_hint(command: str, return_code: int, stdout: str, stderr: str) -> str:
+    """Return a concise hint when gui_desktop run_shell tries to curl/fetch a *.local browser app."""
+    if not command or not _GUI_DESKTOP_LOCAL_URL_RE.search(command):
+        return ""
+    combined_l = f"{stdout}\n{stderr}".lower()
+    is_curl_or_wget = bool(re.search(r"\b(?:curl|wget)\b", command, re.IGNORECASE))
+    has_net_err = any(h in combined_l for h in _GUI_DESKTOP_NET_ERR_HINTS)
+    if return_code != 0 or has_net_err or (is_curl_or_wget and not (stdout or "").strip()):
+        return (
+            "[gui_desktop hint: Browser web apps (*.local) run in the isolated desktop container and are "
+            "NOT reachable from run_shell. Read and interact with them exclusively inside Chromium using "
+            "gui_screenshot / gui_act — do NOT retry curl/wget against *.local.]"
+        )
+    return ""
 
 IMAGE_TRANSCRIBE_REMINDER = (
     "\n[Transcribe reminder: Transcribe ALL key text, dates, numbers, and ☑/☒ marks "
@@ -220,7 +289,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                         "items": {"type": "integer"},
                         "minItems": 4,
                         "maxItems": 4,
-                        "description": "Optional [x1, y1, x2, y2] crop box (single image only).",
+                        "description": (
+                            "Optional [x1, y1, x2, y2] crop box in ORIGINAL image pixel coordinates "
+                            "(0..orig_w, 0..orig_h; single image only)."
+                        ),
                     },
                     "grid": {
                         "type": "boolean",
@@ -242,7 +314,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 f"Inspect 1 PDF ('path') or batch-inspect 2-{MAX_PDF_BATCH_FILES} PDFs ('paths') in one call: report page counts, "
                 "extract per-page text, and for scanned/image-only pages (<40 non-whitespace chars) automatically "
-                "run offline CPU Vietnamese OCR (with inline ☑/☒ checkboxes and RED_STAMP/HANDWRITTEN flags) across "
+                "run offline CPU Hybrid OCR (PP-OCRv5_det + VietOCR INT8 printed + HTR-ConvText handwritten CTC, "
+                "with inline ☑/☒ checkboxes and RED_STAMP/HANDWRITTEN flags) across "
                 "all pages at 0 VLM tokens. When visual rendering is used (force_render=true or offline OCR unavailable), "
                 f"auto-trims blank margins and packs up to {MAX_PDF_BATCH_TILES} labeled pages per contact sheet. "
                 "Use page_filter ('1', '2', 'last', '1,last', 'all') for fast multi-PDF triage. Provide either 'path' or 'paths'."
@@ -288,7 +361,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "name": "ocr_files",
             "description": (
                 f"Batch-OCR 1-{MAX_OCR_FILES_BATCH} scanned PDFs and/or PNG/JPEG images in ONE tool call "
-                "using fast offline CPU Vietnamese OCR (0 VLM tokens). Returns per-file/per-page Vietnamese "
+                "using fast offline CPU Hybrid OCR (PP-OCRv5_det + VietOCR INT8 printed + HTR-ConvText handwritten CTC, "
+                "0 VLM tokens). Returns per-file/per-page Vietnamese "
                 "text with inline ☑/☒ checkboxes plus RED_STAMP and HANDWRITTEN flags. "
                 "Use view_image ONLY on handwritten forms or to double-check narrow SL quantity digits on target receipts."
             ),
@@ -417,7 +491,10 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "wait_after_ms": {
                         "type": "integer",
-                        "description": "Wait 100-5000ms after actions before screenshot (default 700).",
+                        "description": (
+                            "Wait 100-5000ms after actions before screenshot (default 700). "
+                            "Omit when your batch already ends with a 'wait' action to avoid double sleeping."
+                        ),
                     },
                     "crop": {
                         "type": "array",
@@ -633,6 +710,71 @@ def _extract_shell_inspected_paths(command: str) -> tuple[set[str], set[str]]:
     return files, patterns
 
 
+_HTML_TAG_RE = re.compile(r"<(?:html|table|a\s|nav|ul|div)\b", re.IGNORECASE)
+_HTML_PAGINATION_RE = re.compile(
+    r"(?:(?:[?&]|&amp;)(?:page|p|trang|pg)=(?:[2-9]|[1-9]\d+)\b"
+    r"|(?:[?&]|&amp;)offset=[1-9]\d*\b"
+    r"|/page/(?:[2-9]|[1-9]\d+)\b"
+    r"|rel=[\"']?next[\"']?)",
+    re.IGNORECASE,
+)
+_HTML_PAGE_FRAC_RE = re.compile(r"(?:Trang|Page)\s+(\d+)\s*/\s*(\d+)\b", re.IGNORECASE)
+
+
+def _html_pagination_warning(stdout: str) -> str | None:
+    """Warn when HTML shell output shows multi-page pagination signals."""
+    if not stdout or not _HTML_TAG_RE.search(stdout):
+        return None
+    has_more = bool(_HTML_PAGINATION_RE.search(stdout))
+    if not has_more:
+        for cur_s, tot_s in _HTML_PAGE_FRAC_RE.findall(stdout):
+            try:
+                if int(tot_s) >= 2 and int(cur_s) < int(tot_s):
+                    has_more = True
+                    break
+            except ValueError:
+                continue
+    if not has_more:
+        return None
+    return (
+        "[System notice: HTML pagination detected (multiple pages exist) — "
+        "fetch ALL pages (e.g. kh.extract_pagination_links(html, base_url=...)) "
+        "before concluding any record is missing.]"
+    )
+
+
+_SHELL_POST_CMD_RE = re.compile(
+    r"(?:-X\s*POST|--request\s+POST|\bhttp_post\b|\.post\s*\(|\bcurl\b[^\n]*(?:\s-d\s|\s--data))",
+    re.IGNORECASE,
+)
+_HTML_POST_FORM_RE = re.compile(r"<form\b[^>]*method\s*=\s*['\"]?post['\"]?", re.IGNORECASE)
+_HTML_CONFIRM_TITLE_RE = re.compile(
+    r"<title[^>]*>[^<]*(?:xác nhận|xac nhan|confirm)[^<]*</title>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_HIDDEN_INPUT_RE = re.compile(r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?", re.IGNORECASE)
+
+
+def _html_2step_confirm_warning(command: str, stdout: str) -> str | None:
+    """Warn when a POST command outputs an HTML 2-step confirmation form (not yet committed)."""
+    if not command or not stdout:
+        return None
+    if not _SHELL_POST_CMD_RE.search(command):
+        return None
+    if not _HTML_POST_FORM_RE.search(stdout):
+        return None
+    out_l = stdout.lower()
+    if _HTML_CONFIRM_TITLE_RE.search(stdout) or (
+        "xác nhận thao tác" in out_l
+        or (_HTML_HIDDEN_INPUT_RE.search(stdout) and ("xác nhận" in out_l or "confirm" in out_l))
+    ):
+        return (
+            "WARNING: POST response contains a 2-step confirmation HTML form — the action is NOT "
+            "committed yet! Parse the form with kh.parse_html(...) and submit the confirmation POST."
+        )
+    return None
+
+
 def _curl_redirect_post_warning(command: str) -> str | None:
     """Warn when a shell command combines curl -L with -X POST (breaks POST-Redirect-GET forms)."""
     if (
@@ -660,7 +802,43 @@ def _format_ocr_flags(res: OCRResult) -> list[str]:
         flags.append("RED_STAMP")
     if res.is_handwritten_hint:
         flags.append("HANDWRITTEN")
+    if getattr(res, "orientation_deg", 0):
+        flags.append(f"rot={res.orientation_deg}°")
+    if getattr(res, "tables", None):
+        flags.append(f"tables={len(res.tables)}")
     return flags
+
+
+def _ocr_dump_page_entry(page_num: int, text: str, ores: OCRResult | None) -> dict[str, Any]:
+    """Build one page entry for /tmp/ocr_batch_<N>.json, preserving legacy keys intact."""
+    if ores is None:
+        return {
+            "page": page_num,
+            "text": text,
+            "checkboxes": 0,
+            "red_stamp": False,
+            "handwritten": False,
+        }
+    entry: dict[str, Any] = {
+        "page": page_num,
+        "text": text,
+        "checkboxes": ores.checkbox_count,
+        "red_stamp": bool(ores.has_red_stamp_hint),
+        "handwritten": bool(ores.is_handwritten_hint),
+    }
+    if hasattr(ores, "to_structured_dict"):
+        sd = ores.to_structured_dict()
+        if sd.get("orientation_deg"):
+            entry["orientation_deg"] = sd["orientation_deg"]
+        if sd.get("recognizers_used"):
+            entry["recognizers"] = sd["recognizers_used"]
+        if sd.get("layout_blocks"):
+            entry["layout_blocks"] = sd["layout_blocks"]
+        if sd.get("tables"):
+            entry["tables"] = sd["tables"]
+        if sd.get("key_values"):
+            entry["key_values"] = sd["key_values"]
+    return entry
 
 
 def _first_snippet(text: str, max_len: int = 72) -> str:
@@ -681,6 +859,7 @@ def _build_compact_ocr_index(
     txt_path: str,
     *,
     max_chars: int = OCR_COMPACT_INDEX_MAX_CHARS,
+    all_batch_paths: list[str] | None = None,
 ) -> str:
     """Build a compact <= max_chars OCR index pointing to full /tmp/ocr_batch_<N>.json/.txt."""
     top = list(header_lines)
@@ -689,6 +868,12 @@ def _build_compact_ocr_index(
         "(JSON list of {path, pages: [{page, text, checkboxes, red_stamp, handwritten}]}) "
         f"& {txt_path}. Parse with Python in run_shell instead of re-sending text in chat."
     )
+    if all_batch_paths and len(all_batch_paths) > 1:
+        top.append(
+            f"WARNING: {len(all_batch_paths)} OCR batches exist in this session "
+            f"({', '.join(all_batch_paths)}) — load ALL /tmp/ocr_batch_*.json via glob in Python "
+            "before filtering, deleting, or writing outputs!"
+        )
     prefix = "\n".join(top)
     if len(prefix) >= max_chars - 40:
         return prefix[: max_chars - 3] + "..."
@@ -770,6 +955,12 @@ def _parse_and_validate_args(tool_name: str, arguments_json: str) -> tuple[dict[
     allowed_keys = _ALLOWED_TOOL_PARAMS.get(tool_name)
     if allowed_keys is None:
         return None, f"Error: unknown tool '{tool_name}'."
+    if tool_name == "view_image" and "force_render" in args:
+        fr_val = args["force_render"]
+        if isinstance(fr_val, bool) or (
+            isinstance(fr_val, str) and fr_val.strip().lower() in ("true", "false")
+        ):
+            args.pop("force_render")
     unknown_keys = sorted(set(args.keys()) - allowed_keys)
     if unknown_keys:
         return (
@@ -974,15 +1165,11 @@ def _encode_image(
         crop_size = (orig_w, orig_h)
         crop_info = ""
         if crop is not None:
-            x1, y1, x2, y2 = (int(round(v)) for v in crop)
-            x1 = max(0, min(x1, orig_w - 1))
-            y1 = max(0, min(y1, orig_h - 1))
-            x2 = max(x1 + 1, min(x2, orig_w))
-            y2 = max(y1 + 1, min(y2, orig_h))
-            img = img.crop((x1, y1, x2, y2))
-            crop_origin = (x1, y1)
-            crop_size = (x2 - x1, y2 - y1)
-            crop_info = f", cropped=[{x1},{y1},{x2},{y2}]"
+            img, crop_origin, crop_size, adjusted = apply_safe_crop(img, crop)
+            x1, y1 = crop_origin
+            x2, y2 = x1 + crop_size[0], y1 + crop_size[1]
+            adj_tag = " (crop_adjusted)" if adjusted else ""
+            crop_info = f", cropped=[{x1},{y1},{x2},{y2}]{adj_tag}"
 
         cur_w, cur_h = img.size
         if max(cur_w, cur_h) > max_side:
@@ -998,6 +1185,10 @@ def _encode_image(
                 crop_origin=crop_origin,
                 crop_size=crop_size,
             )
+
+        img, was_padded = ensure_safe_image_geometry(img)
+        if was_padded:
+            crop_info += f", padded_to={img.width}x{img.height}"
 
         final_w, final_h = img.size
         buf = io.BytesIO()
@@ -1855,6 +2046,31 @@ async def verify_expected_outputs(
         "            hits.extend(find_missing_reason_codes(v, f'{loc}[{i}]'))\n"
         "    return hits\n"
         "\n"
+        "REFUSAL_MAP_KEYS = ('tu_choi', 'bi_loai', 'rejected', 'refused')\n"
+        "SUSPICIOUS_CODE_RE = re.compile(r'^(?:\\d+|[A-Z]{1,3})$')\n"
+        "\n"
+        "def find_suspicious_reason_codes(obj, loc='$', in_refusal_map=False):\n"
+        "    hits = []\n"
+        "    if isinstance(obj, dict):\n"
+        "        for k, v in obj.items():\n"
+        "            child_loc = f'{loc}.{k}'\n"
+        "            if isinstance(v, str):\n"
+        "                s = v.strip()\n"
+        "                if s and (in_refusal_map or k in REASON_KEYS) and SUSPICIOUS_CODE_RE.match(s):\n"
+        "                    hits.append(f'{child_loc}={s!r}')\n"
+        "            else:\n"
+        "                hits.extend(\n"
+        "                    find_suspicious_reason_codes(\n"
+        "                        v,\n"
+        "                        child_loc,\n"
+        "                        in_refusal_map=(k in REFUSAL_MAP_KEYS and isinstance(v, dict)),\n"
+        "                    )\n"
+        "                )\n"
+        "    elif isinstance(obj, list):\n"
+        "        for i, v in enumerate(obj[:200]):\n"
+        "            hits.extend(find_suspicious_reason_codes(v, f'{loc}[{i}]', in_refusal_map=False))\n"
+        "    return hits\n"
+        "\n"
         "def inspect_xlsx_file(path):\n"
         "    x_errs = []\n"
         "    x_warns = []\n"
@@ -2012,6 +2228,8 @@ async def verify_expected_outputs(
         "            mrc_hits = find_missing_reason_codes(obj)\n"
         "            for loc, status_val, rk in mrc_hits:\n"
         "                errors.append(f'MISSING_REASON_CODE: {path} at {loc} has status={status_val!r} with empty/null {rk}')\n"
+        "            for s_hit in find_suspicious_reason_codes(obj)[:5]:\n"
+        "                warnings.append(f'SUSPICIOUS_REASON_CODE: {path} {s_hit} (verify exact verbatim policy code — not an abbreviation or bare digit)')\n"
         "            abs_hits = find_abs_app_paths(obj)\n"
         "            if abs_hits:\n"
         "                msg = f'ABSOLUTE_PATH_IN_JSON: {path} has absolute container path(s) ({\", \".join(abs_hits[:3])}); verify whether relative paths are required'\n"
@@ -2375,6 +2593,178 @@ def _check_dummy_probe_mutation(command: str) -> str | None:
     return None
 
 
+def _is_mail_send_timeout_outcome(
+    return_code: int,
+    stdout: str,
+    stderr: str,
+    *,
+    command: str = "",
+) -> bool:
+    """Return True when a mail-send shell call timed out or ended indeterminately."""
+    if return_code == 124:
+        return True
+    if return_code == 28 and re.search(r"\bcurl\b", command or ""):
+        return True
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    return bool(
+        re.search(
+            r"curl:\s*\(28\)|TimeoutExpired|ReadTimeout|ConnectTimeout|\btimed out\b"
+            r"|Gateway\s+Time-?out|\bHTTP/\d(?:\.\d)?\s+50[234]\b"
+            r"|HTTPError:\s*(?:HTTP Error\s+)?50[234]\b",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _is_clear_mail_send_error(
+    stdout: str,
+    stderr: str,
+    *,
+    command: str = "",
+    return_code: int = 0,
+) -> bool:
+    """Return True ONLY when a mail-send response unambiguously proves no email was sent."""
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    if _looks_binary_text(combined):
+        return False
+
+    # Fail-safe: any 2xx/3xx status, ok/success/sent=true, or non-empty message id means
+    # at least one send may have succeeded (e.g. PRG redirect or partial multi-email batch).
+    if re.search(r"(?m)^(?:<\s*)?HTTP/\d(?:\.\d)?\s+[23]\d{2}\b", combined):
+        return False
+    if re.search(r"""['"]status(?:_code)?['"]\s*:\s*[23]\d{2}\b""", combined):
+        return False
+    if re.search(r"""['"](?:ok|success|sent)['"]\s*:\s*(?:true|True)\b""", combined):
+        return False
+    if re.search(
+        r"""['"](?:id|message_id|mail_id)['"]\s*:\s*(?!null\b|None\b|""|'')(?:['"][^'"]+['"]|\d+)""",
+        combined,
+    ):
+        return False
+
+    # Fail-safe: curl -L combined with POST commonly sends on 302 then re-POSTs to 404/405.
+    if command and _curl_redirect_post_warning(command):
+        return False
+
+    # Exclude 502/503/504 from unambiguous errors: server may have queued/sent before dropping.
+    if re.search(r"(?m)^(?:<\s*)?HTTP/\d(?:\.\d)?\s+(?:4\d{2}|50[015-9]|5[1-9]\d)\b", combined):
+        return True
+
+    stripped = (stdout or "").strip()
+    candidates: list[str] = []
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for ln in reversed(stripped.splitlines()):
+        s = ln.strip()
+        if s.startswith("{") and s.endswith("}"):
+            if s not in candidates:
+                candidates.append(s)
+            break
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            if obj.get("error"):
+                return True
+            if obj.get("ok") is False or obj.get("success") is False:
+                return True
+            for key in ("status", "status_code"):
+                code = obj.get(key)
+                if isinstance(code, int) and not isinstance(code, bool):
+                    if 400 <= code < 600 and code not in (502, 503, 504):
+                        return True
+
+    if re.search(
+        r"(?:HTTPError:\s*HTTP Error\s+(?:4\d{2}|50[015-9]|5[1-9]\d)\b"
+        r"|HTTPError:\s*(?:4\d{2}|50[015-9]|5[1-9]\d)\s+(?:Client|Server)\s+Error"
+        r"|HTTPStatusError:.*\b(?:4\d{2}|50[015-9]|5[1-9]\d)\b)",
+        combined,
+    ):
+        return True
+    if re.search(r"""['"]status(?:_code)?['"]\s*:\s*(?:4\d{2}|50[015-9]|5[1-9]\d)\b""", combined):
+        return True
+    if re.search(r"curl:\s*\((?:6|7|22)\)", combined) and not re.search(r"\b50[234]\b", combined):
+        return True
+    if return_code != 0 and not (stdout or "").strip() and re.search(
+        r"\b(?:SyntaxError|IndentationError|ImportError|ModuleNotFoundError|ConnectionRefusedError|gaierror)\b"
+        r"|Name or service not known|command not found",
+        combined,
+    ):
+        return True
+    # Also treat pure Python/bash pre-send errors printed to merged stdout (when no HTTP response body).
+    if return_code != 0 and re.search(
+        r"(?m)^(?:(?:bash:.*command not found)|(?:.*(?:SyntaxError|IndentationError|ImportError|ModuleNotFoundError):))",
+        combined,
+    ):
+        err_prefix = re.split(r"SyntaxError|IndentationError|ImportError|ModuleNotFoundError", combined, maxsplit=1)[0]
+        if not re.search(r"HTTP/\d|\{[^}]+\}", err_prefix):
+            return True
+    return False
+
+
+def _hash_file_blake2b(path: Path) -> str | None:
+    """Compute a 16-byte blake2b hex digest streaming in 64KB chunks; return None on OSError."""
+    try:
+        h = hashlib.blake2b(digest_size=16)
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _ocr_engine_params_signature(engine: Any) -> tuple[Any, ...]:
+    """Build a deterministic signature of all OCR engine parameters that can affect output."""
+    return (
+        str(getattr(engine, "pipeline_summary", "") or ""),
+        str(getattr(engine, "rec_mode", "") or ""),
+        str(getattr(engine, "models_dir", "") or ""),
+        bool(getattr(engine, "has_vietocr_model", False)),
+        bool(getattr(engine, "has_htr_model", False)),
+        getattr(engine, "_latin_rec", None) is not None,
+        getattr(engine, "_doc_ori", None) is not None,
+        getattr(engine, "_textline_ori", None) is not None,
+        getattr(engine, "_doc_layout", None) is not None,
+        getattr(engine, "_slanet", None) is not None,
+    )
+
+
+def _is_cacheable_ocr_result(ores: OCRResult | None) -> bool:
+    """Return True only for successful, non-fallback OCR results safe to cache per trial."""
+    if ores is None or bool(getattr(ores, "is_fallback", False)):
+        return False
+    recs = list(getattr(ores, "recognizers_used", None) or [])
+    if not recs:
+        return False
+    for r in recs:
+        rl = str(r).lower()
+        if any(bad in rl for bad in ("fallback", "error", "timeout", "latin")):
+            return False
+    return True
+
+
+def _ocr_cache_put(
+    cache: dict[tuple[Any, ...], OCRResult],
+    key: tuple[Any, ...],
+    value: OCRResult,
+    *,
+    max_entries: int = MAX_OCR_PAGE_CACHE_ENTRIES,
+) -> None:
+    """Insert into bounded FIFO dict without evicting an unrelated entry on key overwrite."""
+    if max_entries <= 0:
+        return
+    if key not in cache and len(cache) >= max_entries:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+logger = logging.getLogger(__name__)
+
+
 class ToolExecutor:
     """Executes the harness tools (core + optional 2 GUI) inside a Harbor Docker container."""
 
@@ -2383,9 +2773,13 @@ class ToolExecutor:
         self._gui_mode = gui_mode
         self._gui = GuiController(environment, gui_mode) if gui_mode and gui_mode != "none" else None
         self._ocr_batch_seq = 0
+        self._ocr_batch_json_paths: list[str] = []
         self.inspected_files: set[str] = set()
         self.inspected_patterns: set[str] = set()
         self.sent_email_targets: set[tuple[str, str]] = set()
+        self._ocr_page_cache: dict[tuple[Any, ...], OCRResult] = {}
+        self.ocr_cache_hits: int = 0
+        self.ocr_cache_misses: int = 0
 
     def _check_duplicate_email(self, command: str) -> tuple[bool, list[tuple[str, str]], str | None]:
         """Return (is_mail_send, targets, block_message_or_none)."""
@@ -2442,6 +2836,7 @@ class ToolExecutor:
                 local_txt.write_text(txt_content, encoding="utf-8")
                 await self._env.upload_file(source_path=local_json, target_path=json_target)
                 await self._env.upload_file(source_path=local_txt, target_path=txt_target)
+            self._ocr_batch_json_paths.append(json_target)
             return json_target, txt_target
         except Exception:
             return None
@@ -2565,7 +2960,7 @@ class ToolExecutor:
                     )
                 return await self._gui.act(
                     actions=args["actions"],
-                    wait_after_ms=int(args.get("wait_after_ms") or 700),
+                    wait_after_ms=args.get("wait_after_ms"),
                     crop=args.get("crop"),
                     grid=bool(args.get("grid", True)),
                     max_side=int(args.get("max_side") or DEFAULT_GUI_MAX_SIDE),
@@ -2583,6 +2978,14 @@ class ToolExecutor:
             )
 
     async def _run_shell(self, command: str, timeout_sec: int = 60) -> ToolResult:
+        if self._gui_mode == "gui_desktop" and _is_gui_desktop_api_shell_call(command):
+            return ToolResult(
+                text=(
+                    "BLOCKED (gui_desktop): http://gui.local:8000 is the desktop screenshot/action API "
+                    "already wrapped by gui_screenshot and gui_act. Use gui_screenshot/gui_act instead of run_shell."
+                ),
+                is_error=True,
+            )
         probe_block = _check_dummy_probe_mutation(command)
         if probe_block is not None:
             return ToolResult(text=probe_block, is_error=True)
@@ -2591,7 +2994,24 @@ class ToolExecutor:
             return ToolResult(text=block_msg, is_error=True)
 
         clamped = max(1, min(timeout_sec, 180))
-        res = await self._env.exec(command=command, timeout_sec=clamped)
+        exec_command = command
+        if (
+            ("python" in command or "kit_helpers" in command)
+            and "PYTHONPATH=" not in command
+        ):
+            exec_command = f'export PYTHONPATH="/tmp/work${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
+        try:
+            res = await self._env.exec(command=exec_command, timeout_sec=clamped)
+        except Exception:
+            if is_mail_send and mail_targets:
+                # Fail-safe: Harbor raises RuntimeError on exec timeout; treat any
+                # exception after dispatch as indeterminate to prevent duplicate emails.
+                self.sent_email_targets.update(mail_targets)
+                logger.info(
+                    "duplicate_email_guard: recorded target on exec exception for %s",
+                    mail_targets,
+                )
+            raise
         stdout = res.stdout or ""
         stderr = res.stderr or ""
 
@@ -2599,11 +3019,28 @@ class ToolExecutor:
             sh_files, sh_pats = _extract_shell_inspected_paths(command)
             self.inspected_files.update(sh_files)
             self.inspected_patterns.update(sh_pats)
-            if is_mail_send and mail_targets:
-                # Only record sent target if HTTP status didn't obviously report 4xx/5xx error.
-                http_err = bool(re.search(r"HTTP/\d(?:\.\d)?\s+[45]\d{2}\b", stdout[:400]))
-                if not http_err:
-                    self.sent_email_targets.update(mail_targets)
+
+        if is_mail_send and mail_targets:
+            if _is_mail_send_timeout_outcome(res.return_code, stdout, stderr, command=command):
+                self.sent_email_targets.update(mail_targets)
+                logger.info(
+                    "duplicate_email_guard: recorded target on timeout outcome rc=%s for %s",
+                    res.return_code,
+                    mail_targets,
+                )
+            elif _is_clear_mail_send_error(
+                stdout,
+                stderr,
+                command=command,
+                return_code=res.return_code,
+            ):
+                logger.info(
+                    "duplicate_email_guard: skipped recording clear error rc=%s for %s",
+                    res.return_code,
+                    mail_targets,
+                )
+            else:
+                self.sent_email_targets.update(mail_targets)
 
         parts = [f"exit_code: {res.return_code}"]
         if stdout:
@@ -2624,6 +3061,17 @@ class ToolExecutor:
         http_warn = _curl_redirect_post_warning(command)
         if http_warn:
             parts.append(http_warn)
+        if stdout and not _looks_binary_text(stdout):
+            page_warn = _html_pagination_warning(stdout)
+            if page_warn:
+                parts.append(page_warn)
+            confirm_warn = _html_2step_confirm_warning(command, stdout)
+            if confirm_warn:
+                parts.append(confirm_warn)
+        if self._gui_mode == "gui_desktop":
+            local_hint = _gui_desktop_local_curl_hint(command, res.return_code, stdout, stderr)
+            if local_hint:
+                parts.append(local_hint)
         return ToolResult(text=truncate_middle("\n".join(parts)), is_error=(res.return_code != 0))
 
     async def _read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> ToolResult:
@@ -2635,6 +3083,9 @@ class ToolExecutor:
         os.close(fd)
         tmp_path = Path(tmp_name)
         ext = posixpath.splitext(path)[1].lower()
+        if ext == ".pdf":
+            tmp_path.unlink(missing_ok=True)
+            return await self._inspect_pdf(path=path, pages="1-6")
         header_tag = ""
         extracted_text: str | None = None
         raw: bytes = b""
@@ -2809,6 +3260,12 @@ class ToolExecutor:
                             f"view_image({path}#page={pnum}/{total}, auto_bands={len(boxes)}): "
                             f"sent={banded.width}x{banded.height}, format={mime}, bytes={nbytes}"
                         )
+                        if len(boxes) == 1 and max(pil_img.width, pil_img.height) >= 600:
+                            desc += (
+                                "\n[Note: auto_bands detected 1 full-page band (lines were not split). "
+                                "If any handwritten digit or written-out amount ('Bằng chữ') is ambiguous, "
+                                "call view_image with a tight crop=[x1,y1,x2,y2] on that specific line.]"
+                            )
                     else:
                         img_tmp = tmp_path.with_suffix(".png")
                         try:
@@ -2852,6 +3309,12 @@ class ToolExecutor:
                     f"orig={pil_img.width}x{pil_img.height}, sent={banded.width}x{banded.height}, "
                     f"format={mime}, bytes={nbytes}"
                 )
+                if len(boxes) == 1 and max(pil_img.width, pil_img.height) >= 600:
+                    desc += (
+                        "\n[Note: auto_bands detected 1 full-page band (lines were not split). "
+                        "If any handwritten digit or written-out amount ('Bằng chữ') is ambiguous, "
+                        "call view_image with a tight crop=[x1,y1,x2,y2] on that specific line.]"
+                    )
                 return ToolResult(
                     text=f"{desc}{IMAGE_TRANSCRIBE_REMINDER}",
                     image_data_uri=data_uri,
@@ -2867,6 +3330,8 @@ class ToolExecutor:
                 image_path=path,
                 needs_transcribe=True,
             )
+        except InvalidCropError as exc:
+            return ToolResult(text=f"InvalidCropError: {exc}", is_error=True)
         except Exception as exc:
             return ToolResult(text=f"Error loading image {path}: {exc}", is_error=True)
         finally:
@@ -2918,13 +3383,20 @@ class ToolExecutor:
             sheet = _build_contact_sheet(tiles, max_side=max_side)
             data_uri, mime, nbytes = _encode_pil_image(sheet)
             cols, rows = _grid_dims(len(tiles))
-            names = ", ".join(posixpath.basename(p) for p in norm_paths[:MAX_CONTACT_SHEET_ITEMS])
+            names = ", ".join(
+                f"{label}(orig={tile_img.width}x{tile_img.height})" for label, tile_img in tiles
+            )
             desc = (
                 f"view_image(grid {cols}x{rows}, {len(tiles)} images: {names}): "
                 f"sent={sheet.width}x{sheet.height}, format={mime}, bytes={nbytes}"
             )
+            montage_note = (
+                "\n[Note: Contact-sheet grid downscales each image. For handwritten receipts/forms or fine print "
+                "(IDs, digits, diacritics), inspect each image individually via view_image(path=..., max_side=1600, "
+                "auto_bands=true) or tight crop before finalizing values.]"
+            )
             return ToolResult(
-                text=f"{desc}{IMAGE_TRANSCRIBE_REMINDER}",
+                text=f"{desc}{montage_note}{IMAGE_TRANSCRIBE_REMINDER}",
                 image_data_uri=data_uri,
                 image_path=f"grid:{','.join(posixpath.basename(p) for p in norm_paths[:MAX_CONTACT_SHEET_ITEMS])}",
                 needs_transcribe=True,
@@ -3194,8 +3666,9 @@ class ToolExecutor:
         ]
         if ocr_by_page:
             ocr_pnums = sorted(ocr_by_page.keys())
+            ocr_eng_label = getattr(get_ocr_engine(), "pipeline_summary", None) or "PP-OCRv5_det + VietOCR INT8 + HTR-ConvText CTC"
             header_lines.append(
-                f"offline_cpu_ocr: pages={ocr_pnums} (0 VLM tokens; pypdfium2 + PP-OCRv5 + VietOCR)"
+                f"offline_cpu_ocr: pages={ocr_pnums} (0 VLM tokens; pypdfium2 + {ocr_eng_label})"
             )
             hw_pages = [p for p in ocr_pnums if ocr_by_page[p].is_handwritten_hint]
             red_pages = [p for p in ocr_pnums if ocr_by_page[p].has_red_stamp_hint]
@@ -3258,32 +3731,22 @@ class ToolExecutor:
                     ores = ocr_by_page[p]
                     flags = _format_ocr_flags(ores)
                     flag_note = f", {', '.join(flags)}" if flags else ""
-                    dump_pages.append(
-                        {
-                            "page": p,
-                            "text": txt,
-                            "checkboxes": ores.checkbox_count,
-                            "red_stamp": bool(ores.has_red_stamp_hint),
-                            "handwritten": bool(ores.is_handwritten_hint),
-                        }
-                    )
+                    dump_pages.append(_ocr_dump_page_entry(p, txt, ores))
                     txt_parts.append(f"--- Page {p} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{txt}")
                 else:
-                    dump_pages.append(
-                        {
-                            "page": p,
-                            "text": txt,
-                            "checkboxes": 0,
-                            "red_stamp": False,
-                            "handwritten": False,
-                        }
-                    )
+                    dump_pages.append(_ocr_dump_page_entry(p, txt, None))
                     txt_parts.append(f"--- Page {p} ---\n{txt}")
             dump_entries = [{"path": path, "pages": dump_pages}]
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(text=compact, image_data_uri=None)
 
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_page else MAX_PDF_TEXT_OUTPUT_CHARS
@@ -3820,33 +4283,23 @@ class ToolExecutor:
                         ptxt = (ores.full_text or "").strip()
                         flags = _format_ocr_flags(ores)
                         flag_note = f", {', '.join(flags)}" if flags else ""
-                        dpages.append(
-                            {
-                                "page": p_int,
-                                "text": ptxt,
-                                "checkboxes": ores.checkbox_count,
-                                "red_stamp": bool(ores.has_red_stamp_hint),
-                                "handwritten": bool(ores.is_handwritten_hint),
-                            }
-                        )
+                        dpages.append(_ocr_dump_page_entry(p_int, ptxt, ores))
                         txt_parts.append(f"--- {base}:P{p_int} [SCANNED -> OFFLINE OCR{flag_note}] ---\n{ptxt}")
                     else:
                         ptxt = (ptexts.get(str(p_int)) or "").strip()
-                        dpages.append(
-                            {
-                                "page": p_int,
-                                "text": ptxt,
-                                "checkboxes": 0,
-                                "red_stamp": False,
-                                "handwritten": False,
-                            }
-                        )
+                        dpages.append(_ocr_dump_page_entry(p_int, ptxt, None))
                         txt_parts.append(f"--- {base}:P{p_int} ---\n{ptxt}")
                 dump_entries.append({"path": dpath, "pages": dpages})
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(text=compact, image_data_uri=None)
 
         max_out_limit = MAX_OCR_OUTPUT_CHARS if ocr_by_doc_page else MAX_PDF_TEXT_OUTPUT_CHARS
@@ -4067,6 +4520,73 @@ class ToolExecutor:
         max_pages = max(1, min(int(max_pages_per_pdf), MAX_OCR_MAX_PAGES_PER_PDF))
         t0 = time.perf_counter()
 
+        def _extract_pdf_text_and_scan_pages(
+            local_path: Path,
+        ) -> tuple[int, list[tuple[int, OCRResult]], list[int]]:
+            """Return (total_pages, embedded_text_layer_pages, scanned_page_numbers_to_ocr)."""
+            import pypdfium2 as pdfium
+
+            text_pages: list[tuple[int, OCRResult]] = []
+            scan_nums: list[int] = []
+            with _PDFIUM_LOCK:
+                doc = pdfium.PdfDocument(str(local_path))
+                try:
+                    total = len(doc)
+                    limit = min(total, max_pages)
+                    for idx in range(limit):
+                        page = doc[idx]
+                        has_substantial_image = False
+                        try:
+                            tp = page.get_textpage()
+                            try:
+                                txt = (tp.get_text_range() or "").strip()
+                            finally:
+                                tp.close()
+                            non_ws = len("".join(txt.split()))
+                            if 40 <= non_ws < 400:
+                                try:
+                                    pw, ph = page.get_size()
+                                    page_area = max(1.0, float(pw) * float(ph))
+                                    img_type = getattr(pdfium.raw, "FPDF_PAGEOBJ_IMAGE", 3)
+                                    cum_ratio = 0.0
+                                    for obj in page.get_objects(filter=[img_type]):
+                                        l, b, r, t = obj.get_bounds()
+                                        w = abs(float(r) - float(l))
+                                        h = abs(float(t) - float(b))
+                                        ratio = (w * h) / page_area
+                                        cum_ratio += ratio
+                                        if (ratio >= 0.15 and min(w, h) >= 72.0) or cum_ratio >= 0.20:
+                                            has_substantial_image = True
+                                            break
+                                except Exception:
+                                    has_substantial_image = False
+                        finally:
+                            page.close()
+                        if non_ws >= 40 and not (non_ws < 400 and has_substantial_image):
+                            rows = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+                            text_pages.append(
+                                (
+                                    idx + 1,
+                                    OCRResult(
+                                        lines=[],
+                                        rows=rows,
+                                        full_text=txt,
+                                        box_count=len(rows),
+                                        det_s=0.0,
+                                        rec_s=0.0,
+                                        has_checkbox_hint=("☑" in txt or "☒" in txt or "☐" in txt),
+                                        is_handwritten_hint=False,
+                                        image_size=(0, 0),
+                                        recognizers_used=["pdf_text_layer"],
+                                    ),
+                                )
+                            )
+                        else:
+                            scan_nums.append(idx + 1)
+                finally:
+                    doc.close()
+            return total, text_pages, scan_nums
+
         with tempfile.TemporaryDirectory(prefix="vnpt_ocr_batch_") as tmp_dir_str:
             tmp_dir = Path(tmp_dir_str)
             dl_sem = asyncio.Semaphore(4)
@@ -4074,6 +4594,22 @@ class ToolExecutor:
 
             async def _download_one(idx: int, cpath: str) -> tuple[int, str, Path | None, str | None]:
                 ext = posixpath.splitext(cpath)[1].lower()
+                if ext and ext not in _OCR_SUPPORTED_EXTENSIONS:
+                    if ext in _OCR_NON_VISUAL_TEXT_EXTENSIONS:
+                        return (
+                            idx,
+                            cpath,
+                            None,
+                            f"Unsupported file type '{ext}' for ocr_files (not an image or PDF). "
+                            f"Use read_file(path={cpath!r}) or Python in run_shell instead.",
+                        )
+                    return (
+                        idx,
+                        cpath,
+                        None,
+                        f"Unsupported file type '{ext}' for ocr_files (supported: PDF and images "
+                        f"{sorted(_OCR_IMAGE_EXTENSIONS)}). Use read_file or run_shell instead.",
+                    )
                 safe_ext = ext if ext and len(ext) <= 8 else ".bin"
                 local_path = tmp_dir / f"item_{idx:03d}{safe_ext}"
                 async with dl_sem:
@@ -4087,7 +4623,7 @@ class ToolExecutor:
                 await asyncio.gather(*(_download_one(i, p) for i, p in enumerate(batch_paths)))
             )
 
-            def _run_batch_sync() -> list[dict[str, Any]]:
+            def _run_batch_sync() -> tuple[list[dict[str, Any]], int, int]:
                 records: list[dict[str, Any]] = [
                     {
                         "path": cpath,
@@ -4100,45 +4636,102 @@ class ToolExecutor:
                     for _, cpath, _, err in downloaded
                 ]
 
-                # Work units: (file_idx, container_path, page_num_or_none, kind, payload)
-                work_units: list[tuple[int, str, int | None, str, Any]] = []
+                ocr_sig = _ocr_engine_params_signature(engine)
+                call_cache_hits = 0
+                call_cache_misses = 0
+                inflight_targets: dict[tuple[Any, ...], list[tuple[int, int | None]]] = {}
+
+                # Work units: (file_idx, container_path, page_num_or_none, kind, payload, cache_key)
+                work_units: list[tuple[int, str, int | None, str, Any, tuple[Any, ...] | None]] = []
                 for idx, cpath, local_path, err in downloaded:
                     if err is not None or local_path is None:
                         continue
                     ext = posixpath.splitext(cpath)[1].lower()
+                    file_hash = _hash_file_blake2b(local_path)
                     if ext == ".pdf":
+                        uncached_keys: dict[int, tuple[Any, ...] | None] = {}
                         try:
-                            total_p, rendered = render_pdf_pages_bgr(
-                                local_path,
-                                dpi=DEFAULT_OCR_PDF_DPI,
-                                max_pages=max_pages,
+                            total_p, text_layer_pages, scan_page_nums = _extract_pdf_text_and_scan_pages(
+                                local_path
                             )
                             records[idx]["total_pages"] = total_p
-                            if not rendered:
-                                records[idx]["error"] = "PDF has 0 renderable pages"
-                            else:
+                            if text_layer_pages:
+                                records[idx]["pages"].extend(text_layer_pages)
+                            uncached_scan_nums: list[int] = []
+                            deduped_pdf_pages = 0
+                            for pnum in scan_page_nums:
+                                source_label = f"{cpath}#page={pnum}"
+                                cache_key: tuple[Any, ...] | None = (
+                                    (file_hash, source_label, "pdf_ocr", pnum, DEFAULT_OCR_PDF_DPI, None, ocr_sig)
+                                    if file_hash is not None
+                                    else None
+                                )
+                                if cache_key is not None and cache_key in self._ocr_page_cache:
+                                    records[idx]["pages"].append((pnum, self._ocr_page_cache[cache_key]))
+                                    call_cache_hits += 1
+                                elif cache_key is not None and cache_key in inflight_targets:
+                                    inflight_targets[cache_key].append((idx, pnum))
+                                    call_cache_hits += 1
+                                    deduped_pdf_pages += 1
+                                else:
+                                    uncached_scan_nums.append(pnum)
+                                    uncached_keys[pnum] = cache_key
+                                    call_cache_misses += 1
+                                    if cache_key is not None:
+                                        inflight_targets[cache_key] = [(idx, pnum)]
+                            if uncached_scan_nums:
+                                _, rendered = render_pdf_pages_bgr(
+                                    local_path,
+                                    dpi=DEFAULT_OCR_PDF_DPI,
+                                    pages=uncached_scan_nums,
+                                )
+                                rendered_nums = {p for p, _ in rendered}
                                 for pnum, img_bgr in rendered:
-                                    work_units.append((idx, cpath, pnum, "bgr", img_bgr))
+                                    work_units.append(
+                                        (idx, cpath, pnum, "bgr", img_bgr, uncached_keys.get(pnum))
+                                    )
+                                for pnum in uncached_scan_nums:
+                                    if pnum not in rendered_nums:
+                                        ck = uncached_keys.get(pnum)
+                                        if ck is not None:
+                                            inflight_targets.pop(ck, None)
+                            elif not text_layer_pages and not records[idx]["pages"] and deduped_pdf_pages == 0:
+                                records[idx]["error"] = "PDF has 0 renderable pages"
                         except Exception as exc:
+                            for ck in uncached_keys.values():
+                                if ck is not None:
+                                    inflight_targets.pop(ck, None)
                             records[idx]["error"] = f"PDF render error: {type(exc).__name__}: {exc}"
-                    elif ext in _OCR_IMAGE_EXTENSIONS or not ext:
-                        work_units.append((idx, cpath, None, "image", local_path))
                     else:
-                        # Attempt image decode for unusual extensions; record clean error if unsupported.
-                        work_units.append((idx, cpath, None, "image", local_path))
+                        cache_key = (
+                            (file_hash, cpath, "image_ocr", None, 0, None, ocr_sig)
+                            if file_hash is not None
+                            else None
+                        )
+                        if cache_key is not None and cache_key in self._ocr_page_cache:
+                            records[idx]["pages"].append((None, self._ocr_page_cache[cache_key]))
+                            call_cache_hits += 1
+                        elif cache_key is not None and cache_key in inflight_targets:
+                            inflight_targets[cache_key].append((idx, None))
+                            call_cache_hits += 1
+                        else:
+                            call_cache_misses += 1
+                            if cache_key is not None:
+                                inflight_targets[cache_key] = [(idx, None)]
+                            work_units.append((idx, cpath, None, "image", local_path, cache_key))
 
                 def _exec_unit(
-                    unit: tuple[int, str, int | None, str, Any],
-                ) -> tuple[int, int | None, OCRResult | None, str | None]:
-                    f_idx, cpath, pnum, kind, payload = unit
+                    unit: tuple[int, str, int | None, str, Any, tuple[Any, ...] | None],
+                ) -> tuple[int, int | None, OCRResult | None, str | None, tuple[Any, ...] | None]:
+                    f_idx, cpath, pnum, kind, payload, cache_key = unit
                     try:
                         if kind == "bgr":
                             res = engine.ocr_bgr(payload, source_label=f"{cpath}#page={pnum}")
                         else:
                             res = engine.ocr_image(payload, source_label=cpath)
-                        return f_idx, pnum, res, None
+                        return f_idx, pnum, res, None, cache_key
                     except Exception as exc:
-                        return f_idx, pnum, None, f"{type(exc).__name__}: {exc}"
+                        return f_idx, pnum, None, f"{type(exc).__name__}: {exc}", cache_key
 
                 if work_units:
                     workers = min(resolve_ocr_workers(), len(work_units))
@@ -4148,21 +4741,40 @@ class ToolExecutor:
                         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                             unit_results = list(pool.map(_exec_unit, work_units))
 
-                    for f_idx, pnum, ores, uerr in unit_results:
-                        rec = records[f_idx]
+                    for f_idx, pnum, ores, uerr, cache_key in unit_results:
+                        targets = (
+                            inflight_targets.get(cache_key)
+                            if cache_key is not None and cache_key in inflight_targets
+                            else [(f_idx, pnum)]
+                        )
                         if uerr is not None or ores is None:
-                            if not rec["error"]:
-                                rec["error"] = uerr or "OCR failed"
+                            err_msg = uerr or "OCR failed"
+                            for t_idx, _ in targets:
+                                if not records[t_idx]["error"]:
+                                    records[t_idx]["error"] = err_msg
                         else:
-                            rec["pages"].append((pnum, ores))
+                            for t_idx, t_pnum in targets:
+                                records[t_idx]["pages"].append((t_pnum, ores))
+                            # Order-independent per-unit caching: never cache errors, timeouts, or fallbacks.
+                            if cache_key is not None and _is_cacheable_ocr_result(ores):
+                                _ocr_cache_put(self._ocr_page_cache, cache_key, ores)
 
                 for rec in records:
                     if rec["pages"]:
                         rec["pages"].sort(key=lambda t: (t[0] or 0))
                         rec["ok"] = True
-                return records
+                return records, call_cache_hits, call_cache_misses
 
-            records = await asyncio.to_thread(_run_batch_sync)
+            records, call_cache_hits, call_cache_misses = await asyncio.to_thread(_run_batch_sync)
+
+        self.ocr_cache_hits += call_cache_hits
+        self.ocr_cache_misses += call_cache_misses
+        logger.info(
+            "ocr_files cache_hits=%d misses=%d trial_hits=%d",
+            call_cache_hits,
+            call_cache_misses,
+            self.ocr_cache_hits,
+        )
 
         for rec in records:
             if rec.get("ok") and rec.get("path"):
@@ -4191,9 +4803,10 @@ class ToolExecutor:
                 if ores.checkbox_count > 0 or ores.has_checkbox_hint:
                     cb_refs.append(ref)
 
+        cache_note = f", cache_hits={call_cache_hits}" if call_cache_hits > 0 else ""
         header_lines = [
             f"ocr_files({ok_files}/{len(batch_paths)} files OK, {total_units} pages/images OCR'd offline, "
-            f"0 VLM tokens, {elapsed:.2f}s):"
+            f"0 VLM tokens, {elapsed:.2f}s{cache_note}):"
         ]
         if cb_refs:
             shown = ", ".join(cb_refs[:20]) + (f" (+{len(cb_refs) - 20} more)" if len(cb_refs) > 20 else "")
@@ -4246,15 +4859,7 @@ class ToolExecutor:
                     p_idx = pnum if pnum is not None else 1
                     flags = _format_ocr_flags(ores)
                     flag_note = f" [{', '.join(flags)}]" if flags else ""
-                    dpages.append(
-                        {
-                            "page": p_idx,
-                            "text": ptxt,
-                            "checkboxes": ores.checkbox_count,
-                            "red_stamp": bool(ores.has_red_stamp_hint),
-                            "handwritten": bool(ores.is_handwritten_hint),
-                        }
-                    )
+                    dpages.append(_ocr_dump_page_entry(p_idx, ptxt, ores))
                     if pnum is not None:
                         txt_parts.append(f"--- {base}:P{pnum}{flag_note} ---\n{ptxt}")
                     else:
@@ -4263,7 +4868,13 @@ class ToolExecutor:
             uploaded = await self._upload_ocr_dump(dump_entries, "\n".join(txt_parts))
             if uploaded is not None:
                 json_path, txt_path = uploaded
-                compact = _build_compact_ocr_index(header_lines, dump_entries, json_path, txt_path)
+                compact = _build_compact_ocr_index(
+                    header_lines,
+                    dump_entries,
+                    json_path,
+                    txt_path,
+                    all_batch_paths=self._ocr_batch_json_paths,
+                )
                 return ToolResult(
                     text=compact,
                     image_data_uri=None,

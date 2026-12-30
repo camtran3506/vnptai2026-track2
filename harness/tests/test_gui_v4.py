@@ -627,14 +627,17 @@ class TestDesktopAndX11Runners(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out["ok"])
         cmds = [c[0] for c in calls]
-        # Reliable separate xdotool calls: mousemove -> click 1 -> End -> shift+Home -> BackSpace -> ctrl+slash -> BackSpace -> xsel + ctrl+v
+        # Reliable separate xdotool calls (Tkinter Entry + Text + GTK/Qt/Chromium safe):
         expected_clear_seq = [
             ["xdotool", "mousemove", "420", "280"],
             ["xdotool", "click", "1"],
+            ["xdotool", "key", "--clearmodifiers", "Home"],
+            ["xdotool", "key", "--clearmodifiers", "ctrl+k"],
             ["xdotool", "key", "--clearmodifiers", "End"],
-            ["xdotool", "key", "--clearmodifiers", "shift+Home"],
-            ["xdotool", "key", "--clearmodifiers", "BackSpace"],
+            ["xdotool", "key", "--clearmodifiers", "ctrl+u"],
             ["xdotool", "key", "--clearmodifiers", "ctrl+slash"],
+            ["xdotool", "key", "--clearmodifiers", "BackSpace"],
+            ["xdotool", "key", "--clearmodifiers", "ctrl+a"],
             ["xdotool", "key", "--clearmodifiers", "BackSpace"],
         ]
         self.assertEqual(cmds[: len(expected_clear_seq)], expected_clear_seq)
@@ -762,6 +765,26 @@ class TestGuiControllerAsync(unittest.IsolatedAsyncioTestCase):
         res_nav = await ctrl.act(actions=[{"type": "navigate", "url": "http://erp.local:8080"}])
         self.assertTrue(res_nav.is_error)
         self.assertIn("gui_desktop", res_nav.text)
+
+    async def test_gui_desktop_refuses_navigate_to_gui_api_server(self) -> None:
+        png_a = _make_png(1280, 720, (240, 240, 240))
+        env = _FakeEnv(
+            png_bytes=png_a,
+            stdout=json.dumps({"ok": True, "results": ["#0:navigate->200"], "key_mode": "keys_list"}),
+        )
+        ctrl = GuiController(env, "gui_desktop")  # type: ignore[arg-type]
+        await ctrl.screenshot()
+        env.commands.clear()
+
+        for bad_url in ("http://gui.local:8000", "http://localhost:8000/"):
+            res = await ctrl.act(actions=[{"type": "navigate", "url": bad_url}], wait_after_ms=100)
+            self.assertTrue(res.is_error, bad_url)
+            self.assertIn("desktop screenshot/action API server", res.text)
+            self.assertEqual(env.commands, [], f"env.exec must not run for {bad_url}")
+
+        res_ok = await ctrl.act(actions=[{"type": "navigate", "url": "http://erp.local:8080/erp?m=chi"}], wait_after_ms=100)
+        self.assertFalse(res_ok.is_error, res_ok.text)
+        self.assertEqual(len(env.commands), 2)
 
     async def test_desktop_navigate_and_ctrl_w_guard_metadata(self) -> None:
         png_a = _make_png(1280, 720, (240, 240, 240))
