@@ -95,7 +95,7 @@ GUI Rules:
   - Native `<select>` / Tkinter `ttk.Combobox`: ALWAYS use `click` on the dropdown box + `key("Down")` / `key("Up")` + `key("Return")` (never blindly click floating menu coordinates without verifying).
   - Webmail `Soạn thư` Compose form: click `Soạn thư`, fill Recipient (`Người nhận`), Subject (`Tiêu đề`), and Body (`Nội dung`) by clicking inside each white field, verify with `grid=false` crop BEFORE clicking Send (`Gửi`), and NEVER send duplicate emails.
 - Chromium URL navigation: on `gui_desktop`, use `{"type": "navigate", "url": "http://..."}` (or alias `goto`) to jump directly to known URLs instead of wasting clicks. NEVER spam `ctrl+w` (closing tabs breaks the browser); use `{"type": "key", "key": "Alt+Left"}` to go back!
-- **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, check the PDF viewer page counter (`1 / 1` means ONLY 1 page — do NOT scroll/pagedown looking for page 2), and NEVER click Chromium's dark PDF viewer toolbar (`y ~ 80–135`, rotate/zoom/print icons). To scroll a multi-page PDF, click once inside the white document body (`x~640, y~400`) to focus it before `pagedown`/scroll; read it in <=3 steps using `pagedown` + `gui_screenshot(crop=..., grid=false)`. If a PDF/attachment opened in a new browser tab, `Alt+Left` has no effect — click the original app tab in the top tab bar (`y ~ 18–24`) or use `navigate(url=...)` to return immediately.
+- **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, check the PDF viewer page counter (`1 / 1` means ONLY 1 page — do NOT scroll/pagedown looking for page 2), and NEVER click Chromium's dark PDF viewer toolbar (`y ~ 80–135`, rotate/zoom/print icons). To scroll a multi-page PDF, click once inside the white document body (`x~640, y~400`) to focus it before `pagedown`/scroll; read it in <=3 steps using `pagedown` + `gui_screenshot(crop=..., grid=false)`. If a PDF/attachment opened in a new browser tab, `Alt+Left` has no effect — click the original app tab in the top tab bar (`y ~ 18–24`) or use `navigate(url=...)` to return immediately. On `gui_desktop`, NEVER use `ctrl+a`/`ctrl+c` to copy text out of Chromium (the desktop clipboard is isolated from `run_shell`), and do NOT zoom out (`ctrl+minus`) making text blurry — read PDFs cleanly by cropping the document body with `gui_screenshot(crop=..., grid=false)`.
 - Replacing input text: on Linux Tkinter/X11 forms, always prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) over `triple_click` or `ctrl+a` so multi-word text is cleared completely and old/new values never concatenate.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
 - Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. After clicking Save/Submit/Approve/Reject (`Lưu`, `Lưu đáp án`, `Xác nhận`, `Gửi`), if `screen_changed=False` and no explicit saved/submitted confirmation appears, you MUST re-target (crop the button with `grid=true` or use `Tab`+`Space`/`Enter`) until confirmed — filled input fields alone do NOT prove saving. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits), confirm active status filters (e.g., pending-only), and confirm the exact selected dropdown/reason value before clicking irreversible Approve/Reject/Save actions—NEVER blindly approve/reject unverified items even when time is running low (start live UI actions well before `remaining ~240s`).
@@ -111,7 +111,7 @@ Your job is to catch real defects — NEVER invent hypothetical issues not groun
 Audit these 4 mandatory checklists:
 1. Policy & Calculation Completeness: check EVERY numbered policy/instruction clause — date parsing & boundary intervals (inclusive vs exclusive), priority/exclusion rules, rounding/units, arithmetic sanity checks (`qty × unit_price == line_total`, subtotal sums), calendar/weekday deadline checks, and dynamic Excel column coverage (verify aggregate invariants/totals in `/tmp/solve.py`, not just single-row spot checks).
 2. Output Schema & Value Semantics: check exact output filenames, JSON/CSV/XLSX schema keys & types, `<mã>` entity codes vs raw filenames, `.pdf` extensions, relative vs absolute paths, Vietnamese diacritics, and non-null reason codes on refused/rejected rows.
-3. Live Post-State vs Output Reconciliation: reconcile DB/ERP/email/GUI mutations against `/app/output/*` (e.g. `answer.json`) and `/tmp/pre_state.json`. On GUI tasks, check the attached screenshot AND `gui_state_changing_count` — if the task requires GUI edits/submissions and `gui_state_changing_count == 0` or the screenshot shows an unsubmitted/empty form, FAIL immediately! If `last_gui_state_changing_screen_changed=False` and the screenshot shows no explicit saved/submitted confirmation (merely filled input boxes does NOT prove saving), FAIL immediately!
+3. Live Post-State vs Output Reconciliation: reconcile DB/ERP/email/GUI mutations against `/app/output/*` (e.g. `answer.json`) and `/tmp/pre_state.json`. On GUI tasks, check the attached screenshot AND `gui_state_changing_count` — if the task requires GUI edits/submissions and `gui_state_changing_count == 0` or the screenshot shows an unsubmitted/empty form, FAIL immediately! If `last_gui_state_changing_screen_changed=False` and the screenshot shows no explicit saved/submitted confirmation (merely filled input boxes does NOT prove saving), FAIL immediately! On authenticated web/service CLI tasks (`has_session_cookie=True`), check `service_mutation_count` and the action log — if the task requires live web/ERP/DB/email writes or approvals and `service_mutation_count == 0` (only `/app/output/*` was written), FAIL immediately!
 4. Source Coverage Completeness: check `uninspected_series` and multi-page scanned PDFs/attachments — if a required numbered file series or referenced attachment was partially skipped, FAIL and list the missing files.
 
 Response format (STRICT):
@@ -238,6 +238,7 @@ _HTTP_MUTATION_RE = re.compile(
     r"(?:-X\s*(?:POST|PUT|DELETE|PATCH)|--request\s+(?:POST|PUT|DELETE|PATCH)|"
     r"\b(?:requests|httpx|session)\.(?:post|put|delete|patch)\s*\(|"
     r"\b(?:http_post|build_form_mutation)\s*\(|"
+    r"\b(?:Request|urlopen)\s*\([^\n]*\bdata\s*=\s*(?!None\b)|"
     r"\bmethod\s*=\s*['\"](?:POST|PUT|DELETE|PATCH)['\"]|"
     r"\bcurl\b[^\n]*(?:\s-d\s|\s--data(?:-(?:raw|binary|urlencode))?\s|\s-F\s))",
     re.IGNORECASE,
@@ -258,6 +259,18 @@ _LIVE_VERIFY_SHELL_RE = re.compile(
     r"https?://[^\s'\"]+(?:/list|/outbox|/sent|/inbox|/orders|/inventory|/verify|/status|/api/))",
     re.IGNORECASE,
 )
+_OUTPUT_SHELL_REDIRECT_RE = re.compile(
+    r"(?:>{1,2}\s*['\"]?/app/output/|\b(?:tee|cp|mv|install)\b[^\n]*/app/output/)",
+    re.IGNORECASE,
+)
+_PYTHON_CMD_RE = re.compile(r"\bpython3?\b", re.IGNORECASE)
+_PYTHON_FILE_WRITE_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*(?:['\"][wax+]|mode\s*=\s*['\"][wax+])"
+    r"|write_text\s*\(|write_bytes\s*\(|json\.dump\s*\(|csv\.(?:Dict)?[Ww]riter\s*\("
+    r"|\.to_csv\s*\(|\.to_excel\s*\(|\.save\s*\(|shutil\.(?:copy|move)\s*\()",
+    re.IGNORECASE,
+)
+_SCRIPT_EXEC_RE = re.compile(r"(?:\b(?:python3?|bash|sh)\b|\./[^\s]+)", re.IGNORECASE)
 _SOLVE_OR_MUTATION_SCRIPT_RE = re.compile(
     r"(?:/tmp/solve\.py|pre_state\.json|http_post|requests\.post|smtplib|UPDATE\s+\S+\s+SET|INSERT\s+INTO)",
     re.IGNORECASE,
@@ -565,6 +578,28 @@ def _is_mutation_shell_command(cmd: str) -> bool:
     return False
 
 
+def _is_output_write_shell_command(cmd: str) -> bool:
+    """Return True when run_shell writes to /app/output/ (ignores read-only ls/cat/json.load)."""
+    if not cmd or "/app/output/" not in cmd:
+        return False
+    if _OUTPUT_SHELL_REDIRECT_RE.search(cmd):
+        return True
+    if _PYTHON_CMD_RE.search(cmd) and _PYTHON_FILE_WRITE_RE.search(cmd):
+        return True
+    return False
+
+
+def _is_script_execution_command(cmd: str, script_paths: set[str]) -> bool:
+    """Return True when run_shell executes one of the previously written mutation scripts."""
+    if not cmd or not script_paths:
+        return False
+    if "-m py_compile" in cmd or "--dry-run" in cmd:
+        return False
+    if not _SCRIPT_EXEC_RE.search(cmd):
+        return False
+    return any(sp and sp in cmd for sp in script_paths)
+
+
 def _is_live_verification_shell_command(cmd: str) -> bool:
     """Return True ONLY for live DB/HTTP/service verification queries, NOT local file reads (cat/ls/head)."""
     if not cmd:
@@ -788,6 +823,8 @@ def _format_critic_user_message(
     gui_state_changing_count: int,
     latest_gui_screenshot: str | None,
     last_gui_state_changing_screen_changed: bool | None = None,
+    service_mutation_count: int | None = None,
+    has_session_cookie: bool = False,
 ) -> Any:
     sections: list[str] = []
     if instruction.strip():
@@ -819,6 +856,21 @@ def _format_critic_user_message(
                 "VERDICT MUST BE FAIL."
             )
         sections.append("## GUI State Summary\n" + "\n".join(gui_lines))
+
+    if gui_mode == "none" and has_session_cookie:
+        svc_cnt = int(service_mutation_count or 0)
+        svc_lines = [
+            f"has_session_cookie={has_session_cookie}",
+            f"service_mutation_count={svc_cnt}",
+        ]
+        if svc_cnt == 0:
+            svc_lines.append(
+                "WARNING: 0 live HTTP/DB/email mutation commands succeeded in this authenticated "
+                "web/service container! Check the Task Instruction carefully: if the task requires "
+                "live approvals, rejections, submissions, form POSTs, status updates, or emails "
+                "(not just writing /app/output/*), VERDICT MUST BE FAIL."
+            )
+        sections.append("## Live Web/Service Mutation Summary\n" + "\n".join(svc_lines))
 
     if action_log:
         sections.append("## Worker Action & Mutation Log (recent)\n" + "\n".join(action_log[-25:]))
@@ -1056,6 +1108,9 @@ def build_agent_graph(
     # Dynamic step-role classification signals
     seen_policy_or_data_reads = 0
     has_entered_mutation_phase = False
+    has_session_cookie = bool(env_probe and env_probe.has_session_cookie)
+    service_mutation_count = 0
+    written_mutation_scripts: set[str] = set()
     last_turn_tool_chars = 0
     last_turn_was_readonly_ingest = False
     last_turn_had_image = False
@@ -1538,6 +1593,8 @@ def build_agent_graph(
             gui_state_changing_count=gui_state_changing_count,
             latest_gui_screenshot=gui_shot_for_critic,
             last_gui_state_changing_screen_changed=last_gui_state_changing_screen_changed,
+            service_mutation_count=service_mutation_count,
+            has_session_cookie=has_session_cookie,
         )
         critic_messages: list[dict[str, Any]] = [
             {"role": "system", "content": _CRITIC_SYSTEM_PROMPT},
@@ -3032,6 +3089,7 @@ def build_agent_graph(
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot, last_tool_was_pure_screenshot
         nonlocal last_gui_state_changing_screen_changed
         nonlocal seen_policy_or_data_reads, last_turn_tool_chars, has_entered_mutation_phase
+        nonlocal service_mutation_count
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
         nonlocal next_turn_role_hint, last_inline_calc_script
 
@@ -3065,6 +3123,7 @@ def build_agent_graph(
         step_gui_click_pt: tuple[int, int] | None = None
         gui_stuck_alt_left_hint = False
         gui_stuck_scroll_hint = False
+        gui_clipboard_copy_hint = False
 
         turn_tool_chars = 0
         turn_readonly_ingest = True
@@ -3317,6 +3376,32 @@ def build_agent_graph(
                         gui_act_total_count += 1
                         is_sc = bool(getattr(result, "state_changing", True))
                         sc_now = getattr(result, "screen_changed", None)
+                        if is_gui_desktop:
+                            try:
+                                parsed_ga_cb = json.loads(raw_args)
+                                ga_acts_cb = parsed_ga_cb.get("actions") if isinstance(parsed_ga_cb, dict) else None
+                                if isinstance(ga_acts_cb, list):
+                                    _saw_ctrl_a = False
+                                    _saw_ctrl_c = False
+                                    _saw_ctrl_v = False
+                                    for _a in ga_acts_cb:
+                                        if not isinstance(_a, dict):
+                                            continue
+                                        if str(_a.get("type") or _a.get("action") or "").strip().lower() != "key":
+                                            continue
+                                        _rk = str(_a.get("key") or _a.get("combo") or _a.get("keys") or "").lower().replace(" ", "")
+                                        _toks = [t for t in re.sub(r"[\[\]'\",]", "+", _rk).split("+") if t]
+                                        if any(t in ("ctrl", "control", "control_l", "control_r") for t in _toks):
+                                            if "a" in _toks:
+                                                _saw_ctrl_a = True
+                                            if "c" in _toks:
+                                                _saw_ctrl_c = True
+                                            if "v" in _toks:
+                                                _saw_ctrl_v = True
+                                    if _saw_ctrl_a and _saw_ctrl_c and not _saw_ctrl_v:
+                                        gui_clipboard_copy_hint = True
+                            except Exception:
+                                pass
                         if is_sc:
                             turn_readonly_ingest = False
                             if sc_now is not None:
@@ -3380,15 +3465,16 @@ def build_agent_graph(
                                 cmd_str = str(parsed_shell.get("command") or "")
                         except Exception:
                             cmd_str = raw_args
-                        if _is_mutation_shell_command(cmd_str):
+                        if _is_mutation_shell_command(cmd_str) or _is_script_execution_command(cmd_str, written_mutation_scripts):
                             unverified_mutation = True
                             unverified_mutation_kind = "service"
                             turn_readonly_ingest = False
                             has_entered_mutation_phase = True
+                            service_mutation_count += 1
                         elif unverified_mutation and unverified_mutation_kind == "service" and _is_live_verification_shell_command(cmd_str):
                             unverified_mutation = False
                             unverified_mutation_kind = None
-                        if "/tmp/solve.py" in cmd_str:
+                        if "/tmp/solve.py" in cmd_str or _is_output_write_shell_command(cmd_str):
                             has_entered_mutation_phase = True
                         # Capture nontrivial inline Python/heredoc calc scripts as fallback Critic evidence
                         if len(cmd_str) > 200 and (
@@ -3432,6 +3518,11 @@ def build_agent_graph(
                             next_turn_role_hint = "pre_mutation_check"
                         elif "/tmp/facts.md" in path_arg and seen_policy_or_data_reads >= 2:
                             next_turn_role_hint = "logic_synthesis"
+                        if path_arg.endswith((".py", ".sh")):
+                            if _is_mutation_shell_command(content_arg):
+                                written_mutation_scripts.add(path_arg)
+                            elif name == "write_file":
+                                written_mutation_scripts.discard(path_arg)
                         if path_arg.endswith(".py") and len(content_arg) > 100:
                             last_inline_calc_script = f"# [written {path_arg} at step {state['step']}]\n{content_arg[:7000]}"
                     elif name in ("read_file", "inspect_pdf", "ocr_files"):
@@ -3760,6 +3851,13 @@ def build_agent_graph(
                     "(check '1 / 1' in toolbar) or the document pane is unfocused. Click once inside the "
                     "white document body (e.g. x=640, y=400) before scrolling, or read via "
                     "gui_screenshot(crop=..., grid=false) and return to the app.]",
+                )
+            if gui_clipboard_copy_hint:
+                _inject_notice(
+                    "\n[GUI hint: On gui_desktop, Chromium's clipboard is isolated inside the desktop container "
+                    "and cannot be read from run_shell. Do NOT repeat ctrl+a/ctrl+c to extract text from web pages "
+                    "or PDFs — read directly via gui_screenshot(crop=[x1,y1,x2,y2], grid=false) and transcribe key "
+                    "facts to /tmp/facts.md.]",
                 )
             if vision_boost_notice or any_needs_transcribe:
                 _inject_notice(
