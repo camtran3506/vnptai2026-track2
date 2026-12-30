@@ -18,3 +18,9 @@ harness/scripts
 harness/ocr_models/htr_convtext_vnondb.onnx
 # Exclude PyTorch checkpoints (e.g., hands-vnondb.pth ~505 MB); container has no torch runtime.
 **/*.pth
+# Exclude optional orientation/layout/table models (matches measured batch environment & saves RAM/image size)
+harness/ocr_models/pp_lcnet_x1_0_doc_ori.onnx
+harness/ocr_models/pp_lcnet_x0_25_textline_ori.onnx
+harness/ocr_models/pp_doclayout_s*
+harness/ocr_models/slanet_plus*
+harness/ocr_models/latin_ppocrv5_*

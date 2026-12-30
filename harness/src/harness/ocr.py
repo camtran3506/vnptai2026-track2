@@ -431,29 +431,165 @@ def is_ocr_available() -> bool:
     return True
 
 
-def _resolve_num_threads() -> int:
-    raw = (
-        os.environ.get("VNPT_OCR_THREADS", "").strip()
-        or os.environ.get("ST_OSV_OCR_THREADS", "").strip()
-        or "2"
-    )
+def _read_cgroup_v2_cpu_max(path: Path) -> int | None:
+    """Parse a cgroup v2 cpu.max file and return conservative floored CPU count."""
     try:
-        return max(1, min(8, int(raw)))
+        if not path.is_file():
+            return None
+        parts = path.read_text(encoding="utf-8").strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota = int(parts[0])
+            period = int(parts[1])
+            if quota > 0 and period > 0:
+                # Floor fractional quotas (e.g. 1.5 vCPU -> 1) to avoid CFS throttling.
+                return max(1, quota // period)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_cgroup_v1_cfs(quota_path: Path, period_path: Path) -> int | None:
+    """Parse cgroup v1 cfs_quota_us/cfs_period_us and return conservative floored CPU count."""
+    try:
+        if not (quota_path.is_file() and period_path.is_file()):
+            return None
+        quota = int(quota_path.read_text(encoding="utf-8").strip())
+        period = int(period_path.read_text(encoding="utf-8").strip())
+        if quota > 0 and period > 0:
+            # Floor fractional quotas (e.g. 1.5 vCPU -> 1) to avoid CFS throttling.
+            return max(1, quota // period)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _iter_cgroup_dirs(root: Path, rel_path: str) -> list[Path]:
+    """Return cgroup directories from leaf up to root, ignoring unsafe path segments."""
+    segments = [seg for seg in rel_path.split("/") if seg and seg not in (".", "..")]
+    dirs: list[Path] = []
+    for end in range(len(segments), -1, -1):
+        dirs.append(root.joinpath(*segments[:end]) if end else root)
+    return dirs
+
+
+def _parse_proc_self_cgroup(proc_cgroup_path: Path) -> tuple[str | None, str | None]:
+    """Return (cgroup_v2_rel, cgroup_v1_cpu_rel) parsed from /proc/self/cgroup."""
+    v2_rel: str | None = None
+    v1_rel: str | None = None
+    try:
+        if not proc_cgroup_path.is_file():
+            return None, None
+        for line in proc_cgroup_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split(":", 2)
+            if len(parts) != 3:
+                continue
+            hier_id, controllers, rel = parts
+            if hier_id == "0" and controllers == "":
+                v2_rel = rel
+            elif "cpu" in controllers.split(","):
+                v1_rel = rel
+    except OSError:
+        return None, None
+    return v2_rel, v1_rel
+
+
+def _detect_effective_cpus(
+    *,
+    cgroup_v2_path: Path | None = None,
+    cgroup_v1_quota_path: Path | None = None,
+    cgroup_v1_period_path: Path | None = None,
+    proc_cgroup_path: Path = Path("/proc/self/cgroup"),
+    cgroup_v2_root: Path = Path("/sys/fs/cgroup"),
+    cgroup_v1_cpu_root: Path = Path("/sys/fs/cgroup/cpu"),
+) -> int:
+    """Return effective CPU limit honoring Linux cgroup v2/v1 quotas inside containers."""
+    try:
+        host_cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        host_cpus = os.cpu_count() or 2
+    host_cpus = max(1, int(host_cpus or 2))
+
+    limits: list[int] = []
+    explicit_flat_override = any(
+        p is not None for p in (cgroup_v2_path, cgroup_v1_quota_path, cgroup_v1_period_path)
+    )
+    if explicit_flat_override:
+        if cgroup_v2_path is not None:
+            lim = _read_cgroup_v2_cpu_max(cgroup_v2_path)
+            if lim is not None:
+                limits.append(lim)
+        if cgroup_v1_quota_path is not None and cgroup_v1_period_path is not None:
+            lim = _read_cgroup_v1_cfs(cgroup_v1_quota_path, cgroup_v1_period_path)
+            if lim is not None:
+                limits.append(lim)
+    else:
+        v2_rel, v1_rel = _parse_proc_self_cgroup(proc_cgroup_path)
+        for d in _iter_cgroup_dirs(cgroup_v2_root, v2_rel or ""):
+            lim = _read_cgroup_v2_cpu_max(d / "cpu.max")
+            if lim is not None:
+                limits.append(lim)
+
+        v1_roots: list[Path] = [cgroup_v1_cpu_root]
+        if (
+            cgroup_v1_cpu_root == Path("/sys/fs/cgroup/cpu")
+            and Path("/sys/fs/cgroup/cpu,cpuacct").is_dir()
+        ):
+            v1_roots.append(Path("/sys/fs/cgroup/cpu,cpuacct"))
+        for v1_root in v1_roots:
+            for d in _iter_cgroup_dirs(v1_root, v1_rel or ""):
+                lim = _read_cgroup_v1_cfs(d / "cpu.cfs_quota_us", d / "cpu.cfs_period_us")
+                if lim is not None:
+                    limits.append(lim)
+
+    if limits:
+        return max(1, min(host_cpus, *limits))
+    return host_cpus
+
+
+def _default_ocr_parallelism(eff_cpus: int | None = None) -> tuple[int, int]:
+    """Choose (workers, intra_op_threads) such that workers * intra_op_threads <= eff_cpus."""
+    cpus = max(1, int(eff_cpus if eff_cpus is not None else _detect_effective_cpus()))
+    if cpus <= 1:
+        return 1, 1
+    if cpus == 2:
+        return 2, 1
+    if cpus == 3:
+        return 3, 1
+    return min(4, max(1, cpus // 2)), 2
+
+
+def _parse_env_int_clamped(primary_key: str, fallback_key: str, lo: int, hi: int) -> int | None:
+    raw = os.environ.get(primary_key, "").strip() or os.environ.get(fallback_key, "").strip()
+    if not raw:
+        return None
+    try:
+        return max(lo, min(hi, int(raw)))
     except ValueError:
-        return 2
+        return None
+
+
+def _resolve_ocr_parallelism(eff_cpus: int | None = None) -> tuple[int, int]:
+    """Resolve (workers, intra_op_threads), keeping auto dimension within eff_cpus."""
+    cpus = max(1, int(eff_cpus if eff_cpus is not None else _detect_effective_cpus()))
+    default_workers, default_threads = _default_ocr_parallelism(cpus)
+    explicit_workers = _parse_env_int_clamped("VNPT_OCR_WORKERS", "ST_OSV_OCR_WORKERS", 1, 6)
+    explicit_threads = _parse_env_int_clamped("VNPT_OCR_THREADS", "ST_OSV_OCR_THREADS", 1, 8)
+    if explicit_workers is not None and explicit_threads is not None:
+        return explicit_workers, explicit_threads
+    if explicit_workers is not None:
+        return explicit_workers, max(1, min(default_threads, cpus // explicit_workers))
+    if explicit_threads is not None:
+        return max(1, min(default_workers, cpus // explicit_threads)), explicit_threads
+    return default_workers, default_threads
+
+
+def _resolve_num_threads() -> int:
+    return _resolve_ocr_parallelism()[1]
 
 
 def resolve_ocr_workers() -> int:
     """Resolve worker thread count for parallel batch OCR execution."""
-    raw = (
-        os.environ.get("VNPT_OCR_WORKERS", "").strip()
-        or os.environ.get("ST_OSV_OCR_WORKERS", "").strip()
-        or "4"
-    )
-    try:
-        return max(1, min(6, int(raw)))
-    except ValueError:
-        return 4
+    return _resolve_ocr_parallelism()[0]
 
 
 def _resolve_rec_mode() -> str:
@@ -1422,6 +1558,13 @@ class LocalOCREngine:
             self._load_models()
 
     def _load_models(self) -> None:
+        try:
+            import cv2
+
+            cv2.setNumThreads(1)
+        except Exception:  # noqa: BLE001
+            pass
+
         import onnxruntime as ort
         from rapidocr_onnxruntime.ch_ppocr_det import TextDetector
 
@@ -1522,10 +1665,9 @@ class LocalOCREngine:
                     HTR_ONNX_INT8_FILE,
                 )
 
-        # Optional orientation, layout, and table models.
-        # Keep doc_ori default ON (fast single 224x224 pass per page); make heavy
-        # per-line/layout/table models opt-in so bulk CPU OCR stays well under time budgets.
-        if _env_flag("VNPT_OCR_ENABLE_ORI", True):
+        # Optional orientation, layout, and table models (all opt-in to match measured batch
+        # environments and keep container image size and CPU/RAM footprint lean).
+        if _env_flag("VNPT_OCR_ENABLE_ORI", False):
             doc_ori_p = self.models_dir / DOC_ORI_MODEL_FILE
             if doc_ori_p.is_file():
                 self._doc_ori = ort.InferenceSession(str(doc_ori_p), so, providers=["CPUExecutionProvider"])
