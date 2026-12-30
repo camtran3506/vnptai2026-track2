@@ -1228,12 +1228,22 @@ def send_key(keys_list):
     ]
     if active_key_mode:
         candidates.sort(key=lambda pair: 0 if pair[0] == active_key_mode else 1)
+    if any(k in ('+', 'plus') for k in lower_keys):
+        eq_keys = ['equal' if k in ('+', 'plus') else k for k in lower_keys]
+        eq_sym_keys = ['=' if k in ('+', 'plus') else k for k in lower_keys]
+        candidates.extend([
+            ('fallback_eq_list', {'type': 'key', 'keys': eq_keys}),
+            ('fallback_eq_str', {'type': 'key', 'key': '+'.join(eq_keys)}),
+            ('fallback_eq_sym_list', {'type': 'key', 'keys': eq_sym_keys}),
+            ('fallback_eq_sym_str', {'type': 'key', 'key': '+'.join(eq_sym_keys)}),
+        ])
 
     last_err = ''
     for mode, body in candidates:
         ok, status, is_4xx, err = post_action(body)
         if ok:
-            active_key_mode = mode
+            if not mode.startswith('fallback_'):
+                active_key_mode = mode
             return True, str(status)
         last_err = err
         if not is_4xx:
@@ -1575,9 +1585,12 @@ for idx, act in enumerate(actions):
                 if r.returncode == 0:
                     time.sleep(0.03)
                     r = run(['xdotool', 'click', '1'])
-                    time.sleep(0.04)
+                    time.sleep(0.06)
             if r is None or r.returncode == 0:
-                for _ck in ('Home', 'ctrl+k', 'End', 'ctrl+u', 'ctrl+slash', 'BackSpace', 'ctrl+a', 'BackSpace'):
+                for _ck in (
+                    'Home', 'ctrl+k', 'End', 'ctrl+u', 'ctrl+slash', 'BackSpace', 'ctrl+a', 'BackSpace',
+                    'End', 'shift+Home', 'BackSpace', 'Home', 'shift+End', 'BackSpace',
+                ):
                     r = run(['xdotool', 'key', '--clearmodifiers', _ck])
                     if r.returncode != 0:
                         break

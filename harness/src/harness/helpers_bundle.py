@@ -663,6 +663,38 @@ def http_get(
         }
 
 
+def _detect_2step_confirm_form(body: str) -> str | None:
+    """Return confirmation title if an HTTP 200 HTML response is a 2-step POST confirmation form."""
+    if not body:
+        return None
+    if not re.search(r"<form\b[^>]*method\s*=\s*['\"]?post['\"]?", body, re.IGNORECASE):
+        return None
+    m_title = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+    title_txt = re.sub(r"\s+", " ", html.unescape(m_title.group(1))).strip() if m_title else ""
+    title_l = title_txt.lower()
+    if any(tok in title_l for tok in ("xác nhận", "xac nhan", "confirm")):
+        return title_txt or "confirmation form"
+    body_l = body.lower()
+    has_confirm_word = any(
+        tok in body_l for tok in ("xác nhận thao tác", "xác nhận", "confirm")
+    )
+    has_hidden_confirm = bool(
+        re.search(
+            r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?[^>]*name\s*=\s*['\"]?(?:[^'\">]*(?:confirm|xac_nhan|xac-nhan|csrf|token|buoc|step))",
+            body,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?",
+            body,
+            re.IGNORECASE,
+        )
+    )
+    if has_confirm_word and has_hidden_confirm:
+        return title_txt or "confirmation form"
+    return None
+
+
 def http_post(
     url: str,
     data: Any = None,
@@ -724,6 +756,16 @@ def http_post(
             raw = resp.read()
             resp_headers = dict(resp.headers.items())
             body = _decode_http_body(raw, resp_headers)
+            if int(resp.status) == 200 and body:
+                confirm_title = _detect_2step_confirm_form(body)
+                if confirm_title:
+                    import sys as _sys
+
+                    _sys.stderr.write(
+                        f"[kit_helpers WARNING] POST {norm_url} returned HTTP 200 with a 2-step confirmation form "
+                        f"({confirm_title!r}) — action is NOT committed yet! Parse resp['body'] with kh.parse_html(...) "
+                        "and submit the confirmation form.\n"
+                    )
             return {
                 "status": int(resp.status),
                 "url": resp.geturl(),

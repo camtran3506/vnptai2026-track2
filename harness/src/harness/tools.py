@@ -491,7 +491,10 @@ GUI_TOOL_SCHEMAS: list[dict[str, Any]] = [
                     },
                     "wait_after_ms": {
                         "type": "integer",
-                        "description": "Wait 100-5000ms after actions before screenshot (default 700).",
+                        "description": (
+                            "Wait 100-5000ms after actions before screenshot (default 700). "
+                            "Omit when your batch already ends with a 'wait' action to avoid double sleeping."
+                        ),
                     },
                     "crop": {
                         "type": "array",
@@ -738,6 +741,38 @@ def _html_pagination_warning(stdout: str) -> str | None:
         "fetch ALL pages (e.g. kh.extract_pagination_links(html, base_url=...)) "
         "before concluding any record is missing.]"
     )
+
+
+_SHELL_POST_CMD_RE = re.compile(
+    r"(?:-X\s*POST|--request\s+POST|\bhttp_post\b|\.post\s*\(|\bcurl\b[^\n]*(?:\s-d\s|\s--data))",
+    re.IGNORECASE,
+)
+_HTML_POST_FORM_RE = re.compile(r"<form\b[^>]*method\s*=\s*['\"]?post['\"]?", re.IGNORECASE)
+_HTML_CONFIRM_TITLE_RE = re.compile(
+    r"<title[^>]*>[^<]*(?:xác nhận|xac nhan|confirm)[^<]*</title>",
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_HIDDEN_INPUT_RE = re.compile(r"<input\b[^>]*type\s*=\s*['\"]?hidden['\"]?", re.IGNORECASE)
+
+
+def _html_2step_confirm_warning(command: str, stdout: str) -> str | None:
+    """Warn when a POST command outputs an HTML 2-step confirmation form (not yet committed)."""
+    if not command or not stdout:
+        return None
+    if not _SHELL_POST_CMD_RE.search(command):
+        return None
+    if not _HTML_POST_FORM_RE.search(stdout):
+        return None
+    out_l = stdout.lower()
+    if _HTML_CONFIRM_TITLE_RE.search(stdout) or (
+        "xác nhận thao tác" in out_l
+        or (_HTML_HIDDEN_INPUT_RE.search(stdout) and ("xác nhận" in out_l or "confirm" in out_l))
+    ):
+        return (
+            "WARNING: POST response contains a 2-step confirmation HTML form — the action is NOT "
+            "committed yet! Parse the form with kh.parse_html(...) and submit the confirmation POST."
+        )
+    return None
 
 
 def _curl_redirect_post_warning(command: str) -> str | None:
@@ -3030,6 +3065,9 @@ class ToolExecutor:
             page_warn = _html_pagination_warning(stdout)
             if page_warn:
                 parts.append(page_warn)
+            confirm_warn = _html_2step_confirm_warning(command, stdout)
+            if confirm_warn:
+                parts.append(confirm_warn)
         if self._gui_mode == "gui_desktop":
             local_hint = _gui_desktop_local_curl_hint(command, res.return_code, stdout, stderr)
             if local_hint:
@@ -3222,6 +3260,12 @@ class ToolExecutor:
                             f"view_image({path}#page={pnum}/{total}, auto_bands={len(boxes)}): "
                             f"sent={banded.width}x{banded.height}, format={mime}, bytes={nbytes}"
                         )
+                        if len(boxes) == 1 and max(pil_img.width, pil_img.height) >= 600:
+                            desc += (
+                                "\n[Note: auto_bands detected 1 full-page band (lines were not split). "
+                                "If any handwritten digit or written-out amount ('Bằng chữ') is ambiguous, "
+                                "call view_image with a tight crop=[x1,y1,x2,y2] on that specific line.]"
+                            )
                     else:
                         img_tmp = tmp_path.with_suffix(".png")
                         try:
@@ -3265,6 +3309,12 @@ class ToolExecutor:
                     f"orig={pil_img.width}x{pil_img.height}, sent={banded.width}x{banded.height}, "
                     f"format={mime}, bytes={nbytes}"
                 )
+                if len(boxes) == 1 and max(pil_img.width, pil_img.height) >= 600:
+                    desc += (
+                        "\n[Note: auto_bands detected 1 full-page band (lines were not split). "
+                        "If any handwritten digit or written-out amount ('Bằng chữ') is ambiguous, "
+                        "call view_image with a tight crop=[x1,y1,x2,y2] on that specific line.]"
+                    )
                 return ToolResult(
                     text=f"{desc}{IMAGE_TRANSCRIBE_REMINDER}",
                     image_data_uri=data_uri,

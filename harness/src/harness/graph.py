@@ -96,7 +96,7 @@ GUI Rules:
   - Webmail `Soạn thư` Compose form: click `Soạn thư`, fill Recipient (`Người nhận`), Subject (`Tiêu đề`), and Body (`Nội dung`) by clicking inside each white field, verify with `grid=false` crop BEFORE clicking Send (`Gửi`), and NEVER send duplicate emails.
 - Chromium URL navigation: on `gui_desktop`, use `{"type": "navigate", "url": "http://..."}` (or alias `goto`) to jump directly to known URLs instead of wasting clicks. NEVER spam `ctrl+w` (closing tabs breaks the browser); use `{"type": "key", "key": "Alt+Left"}` to go back!
 - **In-browser PDFs**: before clicking a PDF link in Chromium, check if the file already exists under `/app/files/` (read it in 1 step via `inspect_pdf`/`read_file`!). If it only exists in the browser, check the PDF viewer page counter (`1 / 1` means ONLY 1 page — do NOT scroll/pagedown looking for page 2), and NEVER click Chromium's dark PDF viewer toolbar (`y ~ 80–135`, rotate/zoom/print icons). To scroll a multi-page PDF, click once inside the white document body (`x~640, y~400`) to focus it before `pagedown`/scroll; read it in <=3 steps using `pagedown` + `gui_screenshot(crop=..., grid=false)`. If a PDF/attachment opened in a new browser tab, `Alt+Left` has no effect — click the original app tab in the top tab bar (`y ~ 18–24`) or use `navigate(url=...)` to return immediately.
-- Replacing input text: prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) or `triple_click` over `ctrl+a` so Linux Tkinter/web fields never concatenate old and new text.
+- Replacing input text: on Linux Tkinter/X11 forms, always prefer `clear_field` (`{"type": "clear_field", "x": ..., "y": ..., "text": "..."}`) over `triple_click` or `ctrl+a` so multi-word text is cleared completely and old/new values never concatenate.
 - Scrolling: **POSITIVE `dy` scrolls DOWN**, negative `dy` scrolls UP (keep `|dy| <= 10` on `gui_desktop`). For long pages or PDF viewers in Chromium, clicking inside the content pane and pressing `pagedown`/`pageup`/`home`/`end` is also reliable. Before saving/finishing a form, crop the filled form with `grid=false` to verify EVERY required input field has the exact value.
 - Check `screen_changed`, `pixel_diff_ratio`, and `roi_diff_ratio` after every `gui_act`: if `screen_changed=False`, check the red crosshair offset or crop the target area with `grid=true` to re-locate before retrying—do NOT repeat blind clicks. After clicking Save/Submit/Approve/Reject (`Lưu`, `Lưu đáp án`, `Xác nhận`, `Gửi`), if `screen_changed=False` and no explicit saved/submitted confirmation appears, you MUST re-target (crop the button with `grid=true` or use `Tab`+`Space`/`Enter`) until confirmed — filled input fields alone do NOT prove saving. If `Alt+Left` reports `screen_changed=False`, stop pressing it and use `navigate(url=...)` directly. On multi-voucher/form tasks, verify every policy clause (including secondary tabs such as balances/limits), confirm active status filters (e.g., pending-only), and confirm the exact selected dropdown/reason value before clicking irreversible Approve/Reject/Save actions—NEVER blindly approve/reject unverified items even when time is running low (start live UI actions well before `remaining ~240s`).
 - 100% screen-only for GUI tasks: never invoke raw `xdotool` or `DISPLAY=:99` directly (neither in `gui_desktop` nor `gui_x11`)—use `gui_screenshot` and `gui_act` exclusively for GUI interaction.
@@ -1055,6 +1055,7 @@ def build_agent_graph(
 
     # Dynamic step-role classification signals
     seen_policy_or_data_reads = 0
+    has_entered_mutation_phase = False
     last_turn_tool_chars = 0
     last_turn_was_readonly_ingest = False
     last_turn_had_image = False
@@ -1324,6 +1325,7 @@ def build_agent_graph(
         current_role: StepRole,
         allow_failover_to_swift: bool,
         forbid_flash: bool = False,
+        remaining_sec: float | None = None,
     ) -> tuple[str, str, str, int | None] | None:
         """Pick an alternate allowed tier with headroom when current tier is rate-limited/waiting."""
         if rate_limiter is not None and bool(getattr(rate_limiter, "shared_bucket", False)):
@@ -1332,9 +1334,12 @@ def build_agent_graph(
             return None
 
         # NEVER switch directly from v-pro to v-flash, and never switch vision_boost,
-        # GUI, escalated, audit_patching, logic_synthesis, or pre_mutation_check to v-flash.
+        # GUI, escalated, audit_patching, logic_synthesis, pre_mutation_check, mutation-phase,
+        # or low-remaining-budget turns to v-flash.
         allow_flash = (
             not forbid_flash
+            and not has_entered_mutation_phase
+            and (remaining_sec is None or remaining_sec > 150.0)
             and current_role in ("cli_routine", "bulk_ingest")
             and not is_gui
             and not escalated
@@ -1892,9 +1897,30 @@ def build_agent_graph(
         elif apply_role_router and not switched_long_context:
             _clear_sticky_failover()
             role_est_tokens = est_prompt_tokens + (1500 if current_role in ("logic_synthesis", "pre_mutation_check") else 600)
+            block_flash_now = (
+                has_entered_mutation_phase
+                and current_role in ("cli_routine", "bulk_ingest")
+                and roster.swift is not None
+                and est_prompt_tokens <= BULK_PROMPT_TOKEN_THRESHOLD
+            )
+            role_roster = (
+                ModelRoster(
+                    allowed=tuple(f for f in roster.allowed if model_tier(f) != "flash"),
+                    by_short={k: v for k, v in roster.by_short.items() if model_tier(v) != "flash"},
+                    by_tier={k: v for k, v in roster.by_tier.items() if k != "flash"},
+                    flash=None,
+                    swift=roster.swift,
+                    pro=roster.pro,
+                    primary=roster.swift,
+                    escalation=roster.escalation,
+                    long_context=None,
+                )
+                if block_flash_now
+                else roster
+            )
             role_cfg, role_opts = select_model_for_role(
                 current_role,
-                roster,
+                role_roster,
                 rate_limiter,
                 est_tokens=role_est_tokens,
                 prompt_tokens=est_prompt_tokens,
@@ -2001,6 +2027,7 @@ def build_agent_graph(
                         current_role=current_role,
                         allow_failover_to_swift=role_allow_failover_to_swift,
                         forbid_flash=is_vision_boost_turn,
+                        remaining_sec=remaining,
                     )
                     if alt_preview is not None:
                         alt_fid = alt_preview[0]
@@ -2029,6 +2056,7 @@ def build_agent_graph(
                             current_role=current_role,
                             allow_failover_to_swift=role_allow_failover_to_swift,
                             forbid_flash=is_vision_boost_turn,
+                            remaining_sec=remaining,
                         )
                     )
                     if switched is not None:
@@ -2445,6 +2473,7 @@ def build_agent_graph(
                                 est_tokens=max(1, est_tokens or 4_000),
                                 current_role=current_role,
                                 allow_failover_to_swift=role_allow_failover_to_swift,
+                                remaining_sec=remaining,
                             )
                             if switched is not None:
                                 next_fid, next_short, next_r, next_mt = switched
@@ -3002,7 +3031,7 @@ def build_agent_graph(
         nonlocal pro_progress_steps, gui_interactive_progress_steps
         nonlocal gui_act_total_count, gui_state_changing_count, latest_gui_screenshot, last_tool_was_pure_screenshot
         nonlocal last_gui_state_changing_screen_changed
-        nonlocal seen_policy_or_data_reads, last_turn_tool_chars
+        nonlocal seen_policy_or_data_reads, last_turn_tool_chars, has_entered_mutation_phase
         nonlocal last_turn_was_readonly_ingest, last_turn_had_image, last_turn_was_local_non_gui
         nonlocal next_turn_role_hint, last_inline_calc_script
 
@@ -3355,9 +3384,12 @@ def build_agent_graph(
                             unverified_mutation = True
                             unverified_mutation_kind = "service"
                             turn_readonly_ingest = False
+                            has_entered_mutation_phase = True
                         elif unverified_mutation and unverified_mutation_kind == "service" and _is_live_verification_shell_command(cmd_str):
                             unverified_mutation = False
                             unverified_mutation_kind = None
+                        if "/tmp/solve.py" in cmd_str:
+                            has_entered_mutation_phase = True
                         # Capture nontrivial inline Python/heredoc calc scripts as fallback Critic evidence
                         if len(cmd_str) > 200 and (
                             "python3 <<" in cmd_str
@@ -3392,6 +3424,10 @@ def build_agent_graph(
                             pass
                         if "/tmp/solve.py" in path_arg or "/tmp/pre_state.json" in path_arg:
                             next_turn_role_hint = "pre_mutation_check"
+                            if "/tmp/solve.py" in path_arg:
+                                has_entered_mutation_phase = True
+                        elif "/app/output/" in path_arg:
+                            has_entered_mutation_phase = True
                         elif path_arg.endswith(".py") and _SOLVE_OR_MUTATION_SCRIPT_RE.search(content_arg):
                             next_turn_role_hint = "pre_mutation_check"
                         elif "/tmp/facts.md" in path_arg and seen_policy_or_data_reads >= 2:
@@ -3755,7 +3791,8 @@ def build_agent_graph(
                     f"\n[System notice: URGENT — ~{max(0, int(remaining))}s remaining! Stop ALL new exploration. "
                     "Verify existing output files/live state immediately (NEVER perform irreversible Approve/Reject/POST/email "
                     "actions without verifying target status and selected dropdown/reason value, even when time is almost up) "
-                    "and call finish(summary) NOW before timeout.]",
+                    "and call finish(summary) NOW before timeout. If all target items are already updated and required "
+                    "/app/output/* files match live state, stop re-checking and call finish(summary) immediately.]",
                 )
             elif remaining <= 90 and not warned_90:
                 warned_90 = True
@@ -3764,7 +3801,9 @@ def build_agent_graph(
                     f"\n[System notice: ~{max(0, int(remaining))}s remaining! Stop exploring new files/pages — "
                     "write all required output files and complete ONLY verified live mutations NOW "
                     "(NEVER perform irreversible Approve/Reject/POST/email actions without first verifying target status "
-                    "and selected dropdown/reason value, even when short on time), verify them, and call finish(summary).]",
+                    "and selected dropdown/reason value, even when short on time), verify them, and call finish(summary). "
+                    "If all target items are already updated and required /app/output/* files match live state, "
+                    "stop re-checking and call finish(summary) immediately.]",
                 )
             elif remaining <= 180 and not warned_180:
                 warned_180 = True
