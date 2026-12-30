@@ -5,8 +5,10 @@ import asyncio
 import base64
 import concurrent.futures
 import fnmatch
+import hashlib
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -58,6 +60,7 @@ MAX_STDERR_CHARS = 2_000
 MAX_PNG_BYTES = 300_000
 DEFAULT_IMAGE_MAX_SIDE = 1024
 DEFAULT_GRID_MAX_SIDE = 1600
+MAX_OCR_PAGE_CACHE_ENTRIES = 500
 MAX_CONTACT_SHEET_ITEMS = 6
 MAX_PDF_RENDER_PAGES = 16
 MAX_PDF_BATCH_FILES = 16
@@ -2480,6 +2483,178 @@ def _check_dummy_probe_mutation(command: str) -> str | None:
     return None
 
 
+def _is_mail_send_timeout_outcome(
+    return_code: int,
+    stdout: str,
+    stderr: str,
+    *,
+    command: str = "",
+) -> bool:
+    """Return True when a mail-send shell call timed out or ended indeterminately."""
+    if return_code == 124:
+        return True
+    if return_code == 28 and re.search(r"\bcurl\b", command or ""):
+        return True
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    return bool(
+        re.search(
+            r"curl:\s*\(28\)|TimeoutExpired|ReadTimeout|ConnectTimeout|\btimed out\b"
+            r"|Gateway\s+Time-?out|\bHTTP/\d(?:\.\d)?\s+50[234]\b"
+            r"|HTTPError:\s*(?:HTTP Error\s+)?50[234]\b",
+            combined,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _is_clear_mail_send_error(
+    stdout: str,
+    stderr: str,
+    *,
+    command: str = "",
+    return_code: int = 0,
+) -> bool:
+    """Return True ONLY when a mail-send response unambiguously proves no email was sent."""
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    if _looks_binary_text(combined):
+        return False
+
+    # Fail-safe: any 2xx/3xx status, ok/success/sent=true, or non-empty message id means
+    # at least one send may have succeeded (e.g. PRG redirect or partial multi-email batch).
+    if re.search(r"(?m)^(?:<\s*)?HTTP/\d(?:\.\d)?\s+[23]\d{2}\b", combined):
+        return False
+    if re.search(r"""['"]status(?:_code)?['"]\s*:\s*[23]\d{2}\b""", combined):
+        return False
+    if re.search(r"""['"](?:ok|success|sent)['"]\s*:\s*(?:true|True)\b""", combined):
+        return False
+    if re.search(
+        r"""['"](?:id|message_id|mail_id)['"]\s*:\s*(?!null\b|None\b|""|'')(?:['"][^'"]+['"]|\d+)""",
+        combined,
+    ):
+        return False
+
+    # Fail-safe: curl -L combined with POST commonly sends on 302 then re-POSTs to 404/405.
+    if command and _curl_redirect_post_warning(command):
+        return False
+
+    # Exclude 502/503/504 from unambiguous errors: server may have queued/sent before dropping.
+    if re.search(r"(?m)^(?:<\s*)?HTTP/\d(?:\.\d)?\s+(?:4\d{2}|50[015-9]|5[1-9]\d)\b", combined):
+        return True
+
+    stripped = (stdout or "").strip()
+    candidates: list[str] = []
+    if stripped.startswith("{") and stripped.endswith("}"):
+        candidates.append(stripped)
+    for ln in reversed(stripped.splitlines()):
+        s = ln.strip()
+        if s.startswith("{") and s.endswith("}"):
+            if s not in candidates:
+                candidates.append(s)
+            break
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            if obj.get("error"):
+                return True
+            if obj.get("ok") is False or obj.get("success") is False:
+                return True
+            for key in ("status", "status_code"):
+                code = obj.get(key)
+                if isinstance(code, int) and not isinstance(code, bool):
+                    if 400 <= code < 600 and code not in (502, 503, 504):
+                        return True
+
+    if re.search(
+        r"(?:HTTPError:\s*HTTP Error\s+(?:4\d{2}|50[015-9]|5[1-9]\d)\b"
+        r"|HTTPError:\s*(?:4\d{2}|50[015-9]|5[1-9]\d)\s+(?:Client|Server)\s+Error"
+        r"|HTTPStatusError:.*\b(?:4\d{2}|50[015-9]|5[1-9]\d)\b)",
+        combined,
+    ):
+        return True
+    if re.search(r"""['"]status(?:_code)?['"]\s*:\s*(?:4\d{2}|50[015-9]|5[1-9]\d)\b""", combined):
+        return True
+    if re.search(r"curl:\s*\((?:6|7|22)\)", combined) and not re.search(r"\b50[234]\b", combined):
+        return True
+    if return_code != 0 and not (stdout or "").strip() and re.search(
+        r"\b(?:SyntaxError|IndentationError|ImportError|ModuleNotFoundError|ConnectionRefusedError|gaierror)\b"
+        r"|Name or service not known|command not found",
+        combined,
+    ):
+        return True
+    # Also treat pure Python/bash pre-send errors printed to merged stdout (when no HTTP response body).
+    if return_code != 0 and re.search(
+        r"(?m)^(?:(?:bash:.*command not found)|(?:.*(?:SyntaxError|IndentationError|ImportError|ModuleNotFoundError):))",
+        combined,
+    ):
+        err_prefix = re.split(r"SyntaxError|IndentationError|ImportError|ModuleNotFoundError", combined, maxsplit=1)[0]
+        if not re.search(r"HTTP/\d|\{[^}]+\}", err_prefix):
+            return True
+    return False
+
+
+def _hash_file_blake2b(path: Path) -> str | None:
+    """Compute a 16-byte blake2b hex digest streaming in 64KB chunks; return None on OSError."""
+    try:
+        h = hashlib.blake2b(digest_size=16)
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _ocr_engine_params_signature(engine: Any) -> tuple[Any, ...]:
+    """Build a deterministic signature of all OCR engine parameters that can affect output."""
+    return (
+        str(getattr(engine, "pipeline_summary", "") or ""),
+        str(getattr(engine, "rec_mode", "") or ""),
+        str(getattr(engine, "models_dir", "") or ""),
+        bool(getattr(engine, "has_vietocr_model", False)),
+        bool(getattr(engine, "has_htr_model", False)),
+        getattr(engine, "_latin_rec", None) is not None,
+        getattr(engine, "_doc_ori", None) is not None,
+        getattr(engine, "_textline_ori", None) is not None,
+        getattr(engine, "_doc_layout", None) is not None,
+        getattr(engine, "_slanet", None) is not None,
+    )
+
+
+def _is_cacheable_ocr_result(ores: OCRResult | None) -> bool:
+    """Return True only for successful, non-fallback OCR results safe to cache per trial."""
+    if ores is None or bool(getattr(ores, "is_fallback", False)):
+        return False
+    recs = list(getattr(ores, "recognizers_used", None) or [])
+    if not recs:
+        return False
+    for r in recs:
+        rl = str(r).lower()
+        if any(bad in rl for bad in ("fallback", "error", "timeout", "latin")):
+            return False
+    return True
+
+
+def _ocr_cache_put(
+    cache: dict[tuple[Any, ...], OCRResult],
+    key: tuple[Any, ...],
+    value: OCRResult,
+    *,
+    max_entries: int = MAX_OCR_PAGE_CACHE_ENTRIES,
+) -> None:
+    """Insert into bounded FIFO dict without evicting an unrelated entry on key overwrite."""
+    if max_entries <= 0:
+        return
+    if key not in cache and len(cache) >= max_entries:
+        cache.pop(next(iter(cache)))
+    cache[key] = value
+
+
+logger = logging.getLogger(__name__)
+
+
 class ToolExecutor:
     """Executes the harness tools (core + optional 2 GUI) inside a Harbor Docker container."""
 
@@ -2491,6 +2666,9 @@ class ToolExecutor:
         self.inspected_files: set[str] = set()
         self.inspected_patterns: set[str] = set()
         self.sent_email_targets: set[tuple[str, str]] = set()
+        self._ocr_page_cache: dict[tuple[Any, ...], OCRResult] = {}
+        self.ocr_cache_hits: int = 0
+        self.ocr_cache_misses: int = 0
 
     def _check_duplicate_email(self, command: str) -> tuple[bool, list[tuple[str, str]], str | None]:
         """Return (is_mail_send, targets, block_message_or_none)."""
@@ -2670,7 +2848,7 @@ class ToolExecutor:
                     )
                 return await self._gui.act(
                     actions=args["actions"],
-                    wait_after_ms=int(args.get("wait_after_ms") or 700),
+                    wait_after_ms=args.get("wait_after_ms"),
                     crop=args.get("crop"),
                     grid=bool(args.get("grid", True)),
                     max_side=int(args.get("max_side") or DEFAULT_GUI_MAX_SIDE),
@@ -2702,7 +2880,18 @@ class ToolExecutor:
             and "PYTHONPATH=" not in command
         ):
             exec_command = f'export PYTHONPATH="/tmp/work${{PYTHONPATH:+:$PYTHONPATH}}"\n{command}'
-        res = await self._env.exec(command=exec_command, timeout_sec=clamped)
+        try:
+            res = await self._env.exec(command=exec_command, timeout_sec=clamped)
+        except Exception:
+            if is_mail_send and mail_targets:
+                # Fail-safe: Harbor raises RuntimeError on exec timeout; treat any
+                # exception after dispatch as indeterminate to prevent duplicate emails.
+                self.sent_email_targets.update(mail_targets)
+                logger.info(
+                    "duplicate_email_guard: recorded target on exec exception for %s",
+                    mail_targets,
+                )
+            raise
         stdout = res.stdout or ""
         stderr = res.stderr or ""
 
@@ -2710,11 +2899,28 @@ class ToolExecutor:
             sh_files, sh_pats = _extract_shell_inspected_paths(command)
             self.inspected_files.update(sh_files)
             self.inspected_patterns.update(sh_pats)
-            if is_mail_send and mail_targets:
-                # Only record sent target if HTTP status didn't obviously report 4xx/5xx error.
-                http_err = bool(re.search(r"HTTP/\d(?:\.\d)?\s+[45]\d{2}\b", stdout[:400]))
-                if not http_err:
-                    self.sent_email_targets.update(mail_targets)
+
+        if is_mail_send and mail_targets:
+            if _is_mail_send_timeout_outcome(res.return_code, stdout, stderr, command=command):
+                self.sent_email_targets.update(mail_targets)
+                logger.info(
+                    "duplicate_email_guard: recorded target on timeout outcome rc=%s for %s",
+                    res.return_code,
+                    mail_targets,
+                )
+            elif _is_clear_mail_send_error(
+                stdout,
+                stderr,
+                command=command,
+                return_code=res.return_code,
+            ):
+                logger.info(
+                    "duplicate_email_guard: skipped recording clear error rc=%s for %s",
+                    res.return_code,
+                    mail_targets,
+                )
+            else:
+                self.sent_email_targets.update(mail_targets)
 
         parts = [f"exit_code: {res.return_code}"]
         if stdout:
@@ -4245,7 +4451,7 @@ class ToolExecutor:
                 await asyncio.gather(*(_download_one(i, p) for i, p in enumerate(batch_paths)))
             )
 
-            def _run_batch_sync() -> list[dict[str, Any]]:
+            def _run_batch_sync() -> tuple[list[dict[str, Any]], int, int]:
                 records: list[dict[str, Any]] = [
                     {
                         "path": cpath,
@@ -4258,13 +4464,20 @@ class ToolExecutor:
                     for _, cpath, _, err in downloaded
                 ]
 
-                # Work units: (file_idx, container_path, page_num_or_none, kind, payload)
-                work_units: list[tuple[int, str, int | None, str, Any]] = []
+                ocr_sig = _ocr_engine_params_signature(engine)
+                call_cache_hits = 0
+                call_cache_misses = 0
+                inflight_targets: dict[tuple[Any, ...], list[tuple[int, int | None]]] = {}
+
+                # Work units: (file_idx, container_path, page_num_or_none, kind, payload, cache_key)
+                work_units: list[tuple[int, str, int | None, str, Any, tuple[Any, ...] | None]] = []
                 for idx, cpath, local_path, err in downloaded:
                     if err is not None or local_path is None:
                         continue
                     ext = posixpath.splitext(cpath)[1].lower()
+                    file_hash = _hash_file_blake2b(local_path)
                     if ext == ".pdf":
+                        uncached_keys: dict[int, tuple[Any, ...] | None] = {}
                         try:
                             total_p, text_layer_pages, scan_page_nums = _extract_pdf_text_and_scan_pages(
                                 local_path
@@ -4272,36 +4485,81 @@ class ToolExecutor:
                             records[idx]["total_pages"] = total_p
                             if text_layer_pages:
                                 records[idx]["pages"].extend(text_layer_pages)
-                            if scan_page_nums:
+                            uncached_scan_nums: list[int] = []
+                            deduped_pdf_pages = 0
+                            for pnum in scan_page_nums:
+                                source_label = f"{cpath}#page={pnum}"
+                                cache_key: tuple[Any, ...] | None = (
+                                    (file_hash, source_label, "pdf_ocr", pnum, DEFAULT_OCR_PDF_DPI, None, ocr_sig)
+                                    if file_hash is not None
+                                    else None
+                                )
+                                if cache_key is not None and cache_key in self._ocr_page_cache:
+                                    records[idx]["pages"].append((pnum, self._ocr_page_cache[cache_key]))
+                                    call_cache_hits += 1
+                                elif cache_key is not None and cache_key in inflight_targets:
+                                    inflight_targets[cache_key].append((idx, pnum))
+                                    call_cache_hits += 1
+                                    deduped_pdf_pages += 1
+                                else:
+                                    uncached_scan_nums.append(pnum)
+                                    uncached_keys[pnum] = cache_key
+                                    call_cache_misses += 1
+                                    if cache_key is not None:
+                                        inflight_targets[cache_key] = [(idx, pnum)]
+                            if uncached_scan_nums:
                                 _, rendered = render_pdf_pages_bgr(
                                     local_path,
                                     dpi=DEFAULT_OCR_PDF_DPI,
-                                    pages=scan_page_nums,
+                                    pages=uncached_scan_nums,
                                 )
+                                rendered_nums = {p for p, _ in rendered}
                                 for pnum, img_bgr in rendered:
-                                    work_units.append((idx, cpath, pnum, "bgr", img_bgr))
-                            elif not text_layer_pages:
+                                    work_units.append(
+                                        (idx, cpath, pnum, "bgr", img_bgr, uncached_keys.get(pnum))
+                                    )
+                                for pnum in uncached_scan_nums:
+                                    if pnum not in rendered_nums:
+                                        ck = uncached_keys.get(pnum)
+                                        if ck is not None:
+                                            inflight_targets.pop(ck, None)
+                            elif not text_layer_pages and not records[idx]["pages"] and deduped_pdf_pages == 0:
                                 records[idx]["error"] = "PDF has 0 renderable pages"
                         except Exception as exc:
+                            for ck in uncached_keys.values():
+                                if ck is not None:
+                                    inflight_targets.pop(ck, None)
                             records[idx]["error"] = f"PDF render error: {type(exc).__name__}: {exc}"
-                    elif ext in _OCR_IMAGE_EXTENSIONS or not ext:
-                        work_units.append((idx, cpath, None, "image", local_path))
                     else:
-                        # Attempt image decode for unusual extensions; record clean error if unsupported.
-                        work_units.append((idx, cpath, None, "image", local_path))
+                        cache_key = (
+                            (file_hash, cpath, "image_ocr", None, 0, None, ocr_sig)
+                            if file_hash is not None
+                            else None
+                        )
+                        if cache_key is not None and cache_key in self._ocr_page_cache:
+                            records[idx]["pages"].append((None, self._ocr_page_cache[cache_key]))
+                            call_cache_hits += 1
+                        elif cache_key is not None and cache_key in inflight_targets:
+                            inflight_targets[cache_key].append((idx, None))
+                            call_cache_hits += 1
+                        else:
+                            call_cache_misses += 1
+                            if cache_key is not None:
+                                inflight_targets[cache_key] = [(idx, None)]
+                            work_units.append((idx, cpath, None, "image", local_path, cache_key))
 
                 def _exec_unit(
-                    unit: tuple[int, str, int | None, str, Any],
-                ) -> tuple[int, int | None, OCRResult | None, str | None]:
-                    f_idx, cpath, pnum, kind, payload = unit
+                    unit: tuple[int, str, int | None, str, Any, tuple[Any, ...] | None],
+                ) -> tuple[int, int | None, OCRResult | None, str | None, tuple[Any, ...] | None]:
+                    f_idx, cpath, pnum, kind, payload, cache_key = unit
                     try:
                         if kind == "bgr":
                             res = engine.ocr_bgr(payload, source_label=f"{cpath}#page={pnum}")
                         else:
                             res = engine.ocr_image(payload, source_label=cpath)
-                        return f_idx, pnum, res, None
+                        return f_idx, pnum, res, None, cache_key
                     except Exception as exc:
-                        return f_idx, pnum, None, f"{type(exc).__name__}: {exc}"
+                        return f_idx, pnum, None, f"{type(exc).__name__}: {exc}", cache_key
 
                 if work_units:
                     workers = min(resolve_ocr_workers(), len(work_units))
@@ -4311,21 +4569,40 @@ class ToolExecutor:
                         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                             unit_results = list(pool.map(_exec_unit, work_units))
 
-                    for f_idx, pnum, ores, uerr in unit_results:
-                        rec = records[f_idx]
+                    for f_idx, pnum, ores, uerr, cache_key in unit_results:
+                        targets = (
+                            inflight_targets.get(cache_key)
+                            if cache_key is not None and cache_key in inflight_targets
+                            else [(f_idx, pnum)]
+                        )
                         if uerr is not None or ores is None:
-                            if not rec["error"]:
-                                rec["error"] = uerr or "OCR failed"
+                            err_msg = uerr or "OCR failed"
+                            for t_idx, _ in targets:
+                                if not records[t_idx]["error"]:
+                                    records[t_idx]["error"] = err_msg
                         else:
-                            rec["pages"].append((pnum, ores))
+                            for t_idx, t_pnum in targets:
+                                records[t_idx]["pages"].append((t_pnum, ores))
+                            # Order-independent per-unit caching: never cache errors, timeouts, or fallbacks.
+                            if cache_key is not None and _is_cacheable_ocr_result(ores):
+                                _ocr_cache_put(self._ocr_page_cache, cache_key, ores)
 
                 for rec in records:
                     if rec["pages"]:
                         rec["pages"].sort(key=lambda t: (t[0] or 0))
                         rec["ok"] = True
-                return records
+                return records, call_cache_hits, call_cache_misses
 
-            records = await asyncio.to_thread(_run_batch_sync)
+            records, call_cache_hits, call_cache_misses = await asyncio.to_thread(_run_batch_sync)
+
+        self.ocr_cache_hits += call_cache_hits
+        self.ocr_cache_misses += call_cache_misses
+        logger.info(
+            "ocr_files cache_hits=%d misses=%d trial_hits=%d",
+            call_cache_hits,
+            call_cache_misses,
+            self.ocr_cache_hits,
+        )
 
         for rec in records:
             if rec.get("ok") and rec.get("path"):
@@ -4354,9 +4631,10 @@ class ToolExecutor:
                 if ores.checkbox_count > 0 or ores.has_checkbox_hint:
                     cb_refs.append(ref)
 
+        cache_note = f", cache_hits={call_cache_hits}" if call_cache_hits > 0 else ""
         header_lines = [
             f"ocr_files({ok_files}/{len(batch_paths)} files OK, {total_units} pages/images OCR'd offline, "
-            f"0 VLM tokens, {elapsed:.2f}s):"
+            f"0 VLM tokens, {elapsed:.2f}s{cache_note}):"
         ]
         if cb_refs:
             shown = ", ".join(cb_refs[:20]) + (f" (+{len(cb_refs) - 20} more)" if len(cb_refs) > 20 else "")

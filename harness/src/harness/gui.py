@@ -1384,7 +1384,8 @@ for idx, act in enumerate(actions):
         failed = True
         break
 
-time.sleep(wait_after_ms / 1000.0)
+if wait_after_ms > 0:
+    time.sleep(wait_after_ms / 1000.0)
 print(json.dumps({'ok': not failed, 'results': results, 'key_mode': active_key_mode}))
 if failed:
     sys.exit(1)
@@ -1616,7 +1617,8 @@ for idx, act in enumerate(actions):
         failed = True
         break
 
-time.sleep(wait_after_ms / 1000.0)
+if wait_after_ms > 0:
+    time.sleep(wait_after_ms / 1000.0)
 print(json.dumps({'ok': not failed, 'results': results, 'warnings': warnings}))
 if failed:
     sys.exit(1)
@@ -1863,7 +1865,7 @@ class GuiController:
         *,
         actions: list[dict[str, Any]] | dict[str, Any] | None = None,
         action: dict[str, Any] | None = None,
-        wait_after_ms: int = 700,
+        wait_after_ms: int | None = None,
         crop: list[int | float] | None = None,
         grid: bool = True,
         max_side: int = DEFAULT_GUI_MAX_SIDE,
@@ -1907,7 +1909,9 @@ class GuiController:
                 is_error=True,
             )
 
-        wait_clamped = max(100, min(int(wait_after_ms), 5000))
+        explicit_wait_after_ms = wait_after_ms is not None
+        raw_wait_ms = 700 if wait_after_ms is None else int(wait_after_ms)
+        wait_clamped = max(100, min(raw_wait_ms, 5000))
 
         try:
             unpacked = [_unpack_xy_pairs(a) for a in raw_actions]
@@ -1929,6 +1933,7 @@ class GuiController:
                 "state_changing": False,
                 "ctrl_w_capped": False,
                 "ctrl_w_count": self._ctrl_w_count,
+                "trailing_wait_deduped": False,
             }
             self._last_action_metadata = dict(meta)
             out_shot = ToolResult(
@@ -1990,9 +1995,17 @@ class GuiController:
         if batch_click_xy is not None:
             self._last_click_xy = batch_click_xy
 
+        ends_with_explicit_wait = (
+            bool(guarded_actions)
+            and guarded_actions[-1].get("type") == "wait"
+            and float(guarded_actions[-1].get("seconds") or 0.0) > 0.0
+        )
+        trailing_wait_deduped = ends_with_explicit_wait and not explicit_wait_after_ms
+        effective_wait_after_ms = 0 if trailing_wait_deduped else wait_clamped
+
         payload_obj: dict[str, Any] = {
             "actions": guarded_actions,
-            "wait_after_ms": wait_clamped,
+            "wait_after_ms": effective_wait_after_ms,
         }
         if self._gui_mode == "gui_desktop" and self._desktop_key_mode:
             payload_obj["preferred_key_mode"] = self._desktop_key_mode
@@ -2003,7 +2016,20 @@ class GuiController:
 
         runner = _DESKTOP_ACTION_RUNNER if self._gui_mode == "gui_desktop" else _X11_ACTION_RUNNER
         cmd = f"ACTIONS_B64={shlex.quote(payload_b64)} python3 - <<'PY'\n{runner}\nPY"
-        exec_timeout = max(30, min(150, 15 + len(guarded_actions) * 3 + (wait_clamped // 1000)))
+        explicit_wait_s = math.ceil(
+            sum(
+                float(a.get("seconds") or 0.0)
+                for a in guarded_actions
+                if a.get("type") == "wait"
+            )
+        )
+        exec_timeout = max(
+            30,
+            min(
+                150,
+                15 + len(guarded_actions) * 3 + explicit_wait_s + (effective_wait_after_ms // 1000),
+            ),
+        )
         res = await self._env.exec(command=cmd, timeout_sec=exec_timeout)
 
         action_ok = res.return_code == 0
@@ -2071,6 +2097,7 @@ class GuiController:
             "state_changing": state_changing,
             "ctrl_w_capped": ctrl_w_capped,
             "ctrl_w_count": self._ctrl_w_count,
+            "trailing_wait_deduped": trailing_wait_deduped,
         }
         self._last_action_metadata = dict(meta)
 
